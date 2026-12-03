@@ -28,7 +28,10 @@ python3 scripts/fetch_inputs.py --app llama --profile smoke
 [The input manifest](../scripts/input_sources.json) records source URLs,
 sizes, available upstream checksums, and the full Wordcount output SHA-256.
 The Wordcount downloader verifies the reconstructed output before publishing
-it. For Friendster, SNAP provides row counts and a download but does not
+it. The full MG runner checks both residuals against the archived default-workload
+reference (`rnm2=1.53587137116806717e-05`, `rnmu=9.88992103639334819e-02`),
+even though NPB labels this custom size as class U. For Friendster,
+SNAP provides row counts and a download but does not
 publish an archive checksum. The downloader checks the archive size and
 edge row count and records the observed archive SHA-256 in
 `graph/source.json`. The new Friendster shards use round-robin partitioning.
@@ -86,7 +89,12 @@ python3 scripts/reproduce.py --site scripts/reproduce.site.json --app bfs --prof
 
 Choose `--app wordcount`, `--app mg`, `--app bfs` or `--app llama`. The
 runner prepares missing inputs and saves the effective configs and client
-and server logs. The smoke presets reserve 16 MiB of local cache for BFS
+and server logs in the printed run directory. It saves download/build output
+in `inputs.log` and `build.log`, then prints a short result on success. On
+failure it prints the last 12 lines, the latest error it recognizes, and
+the full log path. Pass
+`--runtime-diagnostics` to include detailed cache teardown diagnostics in
+`client.log`. The smoke presets reserve 16 MiB of local cache for BFS
 and LLaMA, 64 MiB for Wordcount, and 2 GiB for MG. Their remote allocations
 are 256 MiB each for BFS, LLaMA, and Wordcount and 32 GiB for MG.
 

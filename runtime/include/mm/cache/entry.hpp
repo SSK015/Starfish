@@ -304,6 +304,15 @@ class FarObjectEntry {
             RecomputeRecipeBound) != 0;
   }
 
+  // With invalid=1 held, route an input-mutation protection write through the
+  // ordinary EC candidate path while retaining the recipe until the EC commit
+  // is visible. Recovery still uses RecomputeRecipeBound during this window.
+  void mark_recompute_recipe_protection_locked() noexcept {
+    assert(load_state(std::memory_order_relaxed).invalid);
+    assert(has_recompute_recipe());
+    update_placement_flag(Recomputable, false);
+  }
+
   // Caller must hold invalid=1. The returned reference is transferred to the
   // caller, which releases it after publishing the unlocked entry state.
   recompute::InputState *detach_recompute_recipe_locked() noexcept {
@@ -313,6 +322,21 @@ class FarObjectEntry {
         current.state != MARKED) {
       return nullptr;
     }
+    recompute::InputState *input_state = recompute_binding_.inputs;
+    if (input_state == nullptr) return nullptr;
+    recompute_binding_ = {};
+    update_routing_flag(RecomputeRecipeBound, false);
+    update_placement_flag(Recomputable, false);
+    return input_state;
+  }
+
+  // Input mutation may detach only after a committed EC backing is verified.
+  // This variant deliberately accepts REMOTE; the caller validates that the
+  // remote address belongs to the active EC layout while holding invalid=1.
+  recompute::InputState *detach_recompute_recipe_remote_locked() noexcept {
+    const auto current = load_state(std::memory_order_relaxed);
+    assert(current.invalid);
+    if (current.state != REMOTE) return nullptr;
     recompute::InputState *input_state = recompute_binding_.inputs;
     if (input_state == nullptr) return nullptr;
     recompute_binding_ = {};

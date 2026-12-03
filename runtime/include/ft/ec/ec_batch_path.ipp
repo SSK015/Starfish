@@ -950,14 +950,16 @@ inline bool ConcurrentArrayCache::ec_batch_staging_ready() {
 
 inline bool ConcurrentArrayCache::stage_ec_batch_object(
     EvictBufferSet &buffers, void *local_addr, size_t size,
-    FarObjectEntry *entry, uint32_t behavior_group, bool direct_split_write) {
+    FarObjectEntry *entry, uint32_t behavior_group, bool direct_split_write,
+    bool force_fresh_ec) {
   buffers.last_stage_owns_old_remote = false;
   if (direct_split_write) {
     return stage_ec_split_object(buffers, local_addr, size, entry,
                                  behavior_group, true);
   }
   // Route once on admission; already-started batches keep their protocol.
-  if (::starfish::ec_benchmark_phase::enabled() && !ec_batch_uses_split(size) &&
+  if (!force_fresh_ec && ::starfish::ec_benchmark_phase::enabled() &&
+      !ec_batch_uses_split(size) &&
       size <= rdma::ec_rmw::kMaxBytes) {
     if (!buffers.direct_builder ||
         !::starfish::allocator::ec_write_source_borrowed(
@@ -972,15 +974,15 @@ inline bool ConcurrentArrayCache::stage_ec_batch_object(
           "ec_benchmark_phase: incremental admission rejected after first Work");
     return true;
   }
-  if (::starfish::get_config().ft_incremental_one_sided &&
+  if (!force_fresh_ec && ::starfish::get_config().ft_incremental_one_sided &&
       stage_ec_rmw_object(buffers, local_addr, size, entry, behavior_group))
     return true;
-  if (::starfish::get_config().ft_incremental_update &&
+  if (!force_fresh_ec && ::starfish::get_config().ft_incremental_update &&
       !::starfish::get_config().ft_incremental_one_sided &&
       stage_ec_incremental_object(buffers, local_addr, size, entry,
                                   behavior_group))
     return true;
-  if (buffers.direct_builder &&
+  if (!force_fresh_ec && buffers.direct_builder &&
       ::starfish::allocator::ec_write_source_borrowed(
           static_cast<::starfish::allocator::BlockHead *>(local_addr) - 1))
     return stage_ec_direct_object(buffers, local_addr, size, entry,

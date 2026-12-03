@@ -2,9 +2,11 @@
 """Prepare and run one Starfish workload across a compute and memory host."""
 
 import argparse
+from collections import deque
 from contextlib import contextmanager
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import shlex
@@ -195,13 +197,91 @@ def paths_for_input(app, data, profile):
     return [data / profile / name for name in paths[app]]
 
 
-def launch(command, out, env, run, timeout, input_text=None):
-    print(f"  {command[0]} → {out}", flush=True)
+def log_excerpt(path, count=12):
+    tail = deque(maxlen=count)
+    key_error = None
+    try:
+        with path.open(errors="replace") as stream:
+            for line in stream:
+                line = line.rstrip("\r\n")
+                tail.append(line)
+                lowered = line.lstrip().casefold()
+                if (lowered.startswith(("error:", "fatal:", "traceback "))
+                        or " status=fail" in lowered
+                        or "_error detail=" in lowered
+                        or ("assertion " in lowered and " failed" in lowered)):
+                    key_error = line
+    except OSError:
+        return "(log is not available)"
+    if key_error and key_error not in tail:
+        return "\n".join([key_error, *tail])
+    return "\n".join(tail)
+
+
+def run_logged(command, out, *, cwd, env=None, timeout=600, input_text=None):
     with out.open("w") as stream:
-        subprocess.run(list(map(str, command)), cwd=run, env=env, input=input_text,
-                       text=True, stdout=stream, stderr=subprocess.STDOUT,
-                       timeout=timeout, check=True)
+        try:
+            result = subprocess.run(
+                list(map(str, command)), cwd=cwd, env=env, input=input_text,
+                text=True, stdout=stream, stderr=subprocess.STDOUT,
+                timeout=timeout, check=False)
+        except subprocess.TimeoutExpired:
+            excerpt = log_excerpt(out)
+            raise ValueError(
+                f"{command[0]} timed out after {timeout}s. "
+                f"Output excerpt from {out}:\n{excerpt}\nFull log: {out}")
+    if result.returncode:
+        excerpt = log_excerpt(out)
+        raise ValueError(
+            f"{command[0]} exited with status {result.returncode}. "
+            f"Output excerpt from {out}:\n{excerpt}\nFull log: {out}")
     return out.read_text(errors="replace")
+
+
+def launch(command, out, env, run, timeout, input_text=None):
+    return run_logged(command, out, cwd=run, env=env, timeout=timeout,
+                      input_text=input_text)
+
+
+def mg_residuals(text):
+    line = next((line for line in text.splitlines()
+                 if line.startswith("FINAL_RESIDUAL ")), None)
+    if line is None:
+        raise ValueError("MG final residual is missing")
+    fields = dict(field.split("=", 1) for field in line.split() if "=" in field)
+    try:
+        return float(fields["rnm2"]), float(fields["rnmu"])
+    except (KeyError, ValueError) as error:
+        raise ValueError("MG final residual is malformed") from error
+
+
+def result_summary(app, profile, text, transcript=None):
+    if app == "wordcount":
+        line = next(line for line in text.splitlines()
+                    if line.startswith("wordcount_") and "checksum=" in line)
+        fields = dict(field.split("=", 1) for field in line.split() if "=" in field)
+        return (f"words={fields['total_words']} unique={fields['unique_words']} "
+                f"checksum={fields['checksum']}")
+    if app == "mg":
+        if profile == "smoke":
+            return "NPB Class C verification successful"
+        workload = next((line.strip() for line in text.splitlines()
+                         if line.startswith(" MG workload")), "custom MG workload")
+        rnm2, rnmu = mg_residuals(text)
+        return (f"{workload}; residual rnm2={rnm2:.8e} rnmu={rnmu:.8e}; "
+                "archive reference=match")
+    if app == "bfs":
+        line = next(line for line in text.splitlines()
+                    if line.startswith("gapbs_bfs_verify "))
+        fields = dict(field.split("=", 1) for field in line.split() if "=" in field)
+        return f"visited={fields['visited']} max_depth={fields['max_depth']} status={fields['status']}"
+    marker = "Once upon a time" if profile == "smoke" else "Assistant:"
+    response = (transcript if transcript is not None
+                else text.partition(marker)[2].partition("achieved tok/s:")[0])
+    rate = next((line.split(":", 1)[1].strip() for line in text.splitlines()
+                 if line.startswith("achieved tok/s:")), "reported")
+    response = " ".join(response.split())[:96]
+    return f"reply={response!r} speed={rate} tok/s"
 
 
 def words_result(log):
@@ -220,9 +300,22 @@ def verify_result(app, profile, text, native=None):
         if actual != words_result(native) or actual != expected:
             raise ValueError("Wordcount disagrees with the reference counts or checksum")
     elif app == "mg":
-        expected = "VERIFICATION SUCCESSFUL" if profile == "smoke" else "Custom workload (class U)"
-        if expected not in text or "VERIFICATION FAILED" in text:
-            raise ValueError("MG verification or workload check failed")
+        if profile == "smoke":
+            if "VERIFICATION SUCCESSFUL" not in text or "VERIFICATION FAILED" in text:
+                raise ValueError("MG NPB Class C verification failed")
+        else:
+            if ("Custom workload (class U)" not in text or
+                    "NO VERIFICATION PERFORMED" not in text or
+                    "VERIFICATION FAILED" in text):
+                raise ValueError("MG full workload identification failed")
+            actual = mg_residuals(text)
+            expected = (1.53587137116806717e-05, 9.88992103639334819e-02)
+            if not all(math.isclose(value, reference, rel_tol=1e-10, abs_tol=0.0)
+                       for value, reference in zip(actual, expected)):
+                raise ValueError(
+                    "MG full residual mismatch: "
+                    f"got rnm2={actual[0]:.17e} rnmu={actual[1]:.17e}; "
+                    f"expected rnm2={expected[0]:.17e} rnmu={expected[1]:.17e}")
     elif app == "bfs":
         if "gapbs_bfs_verify status=pass " not in text:
             raise ValueError("BFS parent/depth verification failed")
@@ -247,7 +340,10 @@ def main():
     parser.add_argument("--profile", choices=("smoke", "full"), default="smoke")
     parser.add_argument("--data-dir", type=Path)
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--skip-build", action="store_true", help="use compatible binaries already in build_dir")
+    parser.add_argument("--skip-build", action="store_true",
+                        help="use compatible binaries already in build_dir")
+    parser.add_argument("--runtime-diagnostics", action="store_true",
+                        help="include detailed runtime teardown diagnostics")
     args = parser.parse_args()
     app, profile = args.app, args.profile
     compute, memory, paths, local, remote_bytes, references, recipes, port = read_site(args.site, app, profile)
@@ -302,16 +398,20 @@ def main():
         config["local_resident_budget_bytes"] = local * 4 // 5
 
     check_memory("client", node, config)
+    output.mkdir(parents=True, exist_ok=True)
+    run = Path(tempfile.mkdtemp(prefix=f"{app}-{profile}-", dir=output))
+    print(f"Running {app} ({profile}); logs: {run}", flush=True)
     if any(not path.exists() for path in inputs):
-        subprocess.run([sys.executable, str(ROOT / "scripts/fetch_inputs.py"), "--app", app,
-                        "--profile", profile, "--data-dir", str(data)], check=True)
+        fetch = [sys.executable, str(ROOT / "scripts/fetch_inputs.py"),
+                 "--app", app, "--profile", profile, "--data-dir", str(data)]
+        run_logged(fetch, run / "inputs.log", cwd=ROOT, timeout=3600)
     targets = [target] + (["wordcount_native"] if app == "wordcount" else [])
     build_command = ["bash", str(ROOT / "scripts/build.sh"), "--build-dir", str(build),
                      "--targets", ",".join(targets)]
     if app == "mg":
         build_command.extend(["--", f"-DMG_UTHREAD_COUNT={len(app_cpus)}"])
     if not args.skip_build:
-        subprocess.run(build_command, cwd=ROOT, check=True)
+        run_logged(build_command, run / "build.log", cwd=ROOT, timeout=3600)
     binary = build / "benchmark" / relative
     required = [binary]
     if app == "wordcount":
@@ -319,10 +419,8 @@ def main():
     for executable in required:
         if not executable.is_file() or not os.access(executable, os.X_OK):
             raise ValueError(f"build the executable first: {executable}")
-    output.mkdir(parents=True, exist_ok=True)
-    run = Path(tempfile.mkdtemp(prefix=f"{app}-{profile}-", dir=output))
-    print(f"Logs and configs: {run}", flush=True)
-    print(f"Application CPUs: {app_cpus}; background CPUs: {bg_cpus} ({marks} mark workers)", flush=True)
+    print(f"CPU pools: app={len(app_cpus)} background={len(bg_cpus)} "
+          f"mark={marks} numa={node}", flush=True)
     conf = run / "client.config"
     conf.write_text(config_text(config))
     env = {key: value for key, value in os.environ.items()
@@ -330,6 +428,11 @@ def main():
     env.update(FibreWorkerCount=str(len(app_cpus)), FibreCpuSet=",".join(map(str, app_cpus)),
                FARLIB_SEPARATE_BACKGROUND_CLUSTER="1", FARLIB_BACKGROUND_CPU_BASE=str(bg_cpus[0]),
                FARLIB_PIN_RDMA_THREAD="0", FARLIB_RDMA_DEVICE=device)
+    if args.runtime_diagnostics:
+        env["FARLIB_RUNTIME_DIAGNOSTICS"] = "1"
+    chat_capture = run / "chat-response.txt"
+    if app == "llama" and profile == "full":
+        env["FARLIB_CAPTURE_CHAT_OUTPUT"] = str(chat_capture)
     cpus = ",".join(map(str, app_cpus + bg_cpus))
     prefix = ["numactl", f"--membind={node}", f"--physcpubind={cpus}"]
     command = prefix + [binary, conf]
@@ -360,10 +463,19 @@ def main():
     (run / "command.json").write_text(json.dumps(list(map(str, command)), indent=2) + "\n")
     with server_group(memory, port, count, remote_bytes, run):
         text = launch(command, run / "client.log", env, run, timeout, input_text)
-        if app == "mg" and f"MG_PARALLELISM fibres={len(app_cpus)} " not in text:
-            raise ValueError(f"build MG with -DMG_UTHREAD_COUNT={len(app_cpus)} for this site")
-        verify_result(app, profile, text, native)
-    print(f"PASS {app} {profile}: {run / 'client.log'}")
+        try:
+            if app == "mg" and f"MG_PARALLELISM fibres={len(app_cpus)} " not in text:
+                raise ValueError(f"build MG with -DMG_UTHREAD_COUNT={len(app_cpus)} for this site")
+            verify_result(app, profile, text, native)
+        except ValueError as error:
+            client_log = run / "client.log"
+            raise ValueError(
+                f"{error}\nOutput excerpt from {client_log}:\n"
+                f"{log_excerpt(client_log)}\nFull log: {client_log}") from error
+    transcript = (chat_capture.read_text(errors="replace")
+                  if chat_capture.is_file() else None)
+    print(f"PASS {app} {profile}: "
+          f"{result_summary(app, profile, text, transcript)}")
 
 
 if __name__ == "__main__":

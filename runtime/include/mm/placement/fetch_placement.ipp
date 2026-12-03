@@ -140,7 +140,8 @@ ConcurrentArrayCache::prepare_remote_fetch_placement(FarObjectEntry &entry,
       placement.requested_placement != RegionPlacement::Resident;
   if (segmented_backup_enabled() && placement.backup_policy_admitted &&
       requested_placement_allows_backup) {
-    placement.backup_reserved = reserve_segmented_remote_backup(size, scope);
+    placement.backup_reserved =
+        reserve_segmented_remote_backup(size, scope, entry);
     if (!profiled_backup_enabled()) {
       ASSERT(placement.backup_reserved);
     }
@@ -279,7 +280,7 @@ inline void ConcurrentArrayCache::handle_region_placement_transition_backup(
   }
   const uint64_t remote_addr = entry.remote_addr();
   ASSERT(remote_addr != FarObjectEntry::RemoteAddrInvalid48);
-  entry.set_remote_backup_reservation(false);
+  update_remote_backup_reservation(entry, false, bytes);
   entry.set_remote_invalid();
   release_remote_backup_budget(bytes);
   resident_profile_released_backup_bytes.fetch_add(bytes,

@@ -431,7 +431,9 @@ bool read_graph(const std::string &input_name,
         adjacency.resize(all_vertices.size() + 1);
         progress("adjacency_resize_done",
                  "adjacency_lists=" + std::to_string(adjacency.size()));
-        std::cout << "Creating locks" << std::endl;
+        if (graph_progress_enabled()) {
+            std::cout << "Creating locks" << std::endl;
+        }
         std::vector<std::atomic_flag> locks(adjacency.size());
         for (std::atomic_flag &lock : locks) lock.clear();
         progress("locks_ready", "locks=" + std::to_string(locks.size()));

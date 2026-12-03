@@ -2002,7 +2002,6 @@ static void do_work(int nit, char class_npb) {
         }
     } else {
         verified = FALSE;
-        printf(" Problem size unknown\n");
         printf(" NO VERIFICATION PERFORMED\n");
     }
 

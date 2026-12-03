@@ -118,7 +118,8 @@ inline bool ec_split_direct_write_mr_eligible(void *local_addr,
 }
 
 inline EntryState ConcurrentArrayCache::try_evict(
-    ::starfish::allocator::BlockHead *block, EvictBufferSet &buffer_set) {
+    ::starfish::allocator::BlockHead *block, EvictBufferSet &buffer_set,
+    bool entry_lock_held, far_obj_t expected_obj) {
   profile::count_evac_try_evict();
   struct TryEvictCycleGuard {
     bool enabled;
@@ -146,20 +147,28 @@ retry:
   }
   far_obj_t obj = block->obj_meta_data.load();
   if (obj.is_null()) {
+    if (entry_lock_held)
+      ERROR("recipe protection lost its block identity under move lock");
     // this object is deallocated by user
     profile::count_evac_try_evict_free_or_mismatch();
     return FREE;
   }
+  if (entry_lock_held && obj != expected_obj)
+    ERROR("recipe protection block was reused under move lock");
   auto entry = &get_entry_of(obj);
   auto old_state = entry->load_state();
-  // Pending-Resident unmarking must also respect the placement move lock.
-  if (old_state.invalid) [[unlikely]] {
+  // Targeted recipe protection may arrive with the entry move lock already
+  // held. In that case the matching object identity and lock stay valid until
+  // this call publishes EVICTING or explicitly releases the lock.
+  if ((old_state.invalid && !entry_lock_held) ||
+      (entry_lock_held && !old_state.invalid)) [[unlikely]] {
     return BUSY;
   }
   if (::starfish::allocator::block_to_region(block)
           ->profile_pending_resident()) {
     if (old_state.state == MARKED) {
       auto local_state = old_state;
+      local_state.invalid = 0;
       local_state.state = LOCAL;
       if (!entry->cas_state_weak(old_state, local_state)) [[unlikely]] {
         goto retry;
@@ -174,11 +183,18 @@ retry:
     return old_state.state;
   }
   if (old_state.state == PINNED) {
+    if (entry_lock_held) {
+      auto unlocked = old_state;
+      unlocked.invalid = 0;
+      (void)entry->cas_state_strong(old_state, unlocked);
+    }
     profile::count_evac_try_evict_pinned();
     return PINNED;
   }
   if (old_state.state == FREE || entry->local_addr() != block->get_object_ptr())
       [[unlikely]] {
+    if (entry_lock_held)
+      ERROR("recipe protection entry lost its local block under move lock");
     profile::count_evac_try_evict_free_or_mismatch();
     return FREE;
   }
@@ -190,9 +206,11 @@ retry:
         // Acquire move-lock (invalid bit) to serialize remote_addr mutation and
         // to prevent "interrupt eviction" once remote allocation begins.
         auto lock_state = old_state;
-        lock_state.invalid = 1;
-        if (!entry->cas_state_weak(old_state, lock_state)) [[unlikely]] {
-          goto retry;
+        if (!entry_lock_held) {
+          lock_state.invalid = 1;
+          if (!entry->cas_state_weak(old_state, lock_state)) [[unlikely]] {
+            goto retry;
+          }
         }
         // Read the annotation under the SAME move lock as its publication.
         // Ordinary protected objects still cannot fall back to flat writes
@@ -200,6 +218,8 @@ retry:
         const bool recomputable = entry->is_recomputable();
         const bool ec_batch_candidate =
             ft_config.is_ec_batch_mode() && !recomputable;
+        const bool recipe_protection =
+            ec_batch_candidate && entry->has_recompute_recipe();
         const auto behavior_group =
             remote_behavior_group(*entry, reinterpret_cast<uintptr_t>(block));
         uint64_t remote_addr = entry->remote_addr();
@@ -225,11 +245,14 @@ retry:
                 selective_backup_enabled(), lock_state.dirty,
                 remote_addr != FarObjectEntry::RemoteAddrInvalid48,
                 entry->has_remote_backup_reservation())) {
-          if (!reuse_ec_recovery_endpoint_is_dead(remote_addr, obj.size)) {
+          if (!reuse_ec_recovery_endpoint_is_dead(remote_addr, obj.size) &&
+              (!recipe_protection ||
+               remote_allocator.small_object_stripe_manager().owns(
+                   remote_addr))) {
             auto remote_state = lock_state;
             remote_state.invalid = 0;
             remote_state.state = REMOTE;
-            entry->set_remote_backup_reservation(false);
+            update_remote_backup_reservation(*entry, false, obj.size);
             six_commit_evict(*entry, obj.size, false);
             auto expected = lock_state;
             ASSERT(entry->cas_state_strong(expected, remote_state));
@@ -250,12 +273,22 @@ retry:
           // Release it once, then let the already-held move-lock carry
           // the object into normal writeback without reacquiring it or
           // changing the object to dirty merely because the endpoint died.
-          entry->set_remote_backup_reservation(false);
+          update_remote_backup_reservation(*entry, false, obj.size);
           release_remote_backup_budget(obj.size);
           profile::count_remote_backup_invalidated(obj.size);
           entry->set_remote_invalid();
           remote_allocator.deallocate(remote_addr);
           remote_addr = FarObjectEntry::RemoteAddrInvalid48;
+        }
+
+        // A live recipe whose recomputable bit was cleared for input mutation
+        // must use a fresh EC group. Retire any old flat backup reservation
+        // before staging; its address is replaced only after the fresh group
+        // has accepted the object.
+        if (recipe_protection && entry->has_remote_backup_reservation()) {
+          update_remote_backup_reservation(*entry, false, obj.size);
+          release_remote_backup_budget(obj.size);
+          profile::count_remote_backup_invalidated(obj.size);
         }
 
         // Recipe objects use the flat allocator, not an EC group.  If a
@@ -268,7 +301,7 @@ retry:
             remote_addr != FarObjectEntry::RemoteAddrInvalid48 &&
             reuse_ec_recovery_endpoint_is_dead(remote_addr, obj.size)) {
           if (entry->has_remote_backup_reservation()) {
-            entry->set_remote_backup_reservation(false);
+            update_remote_backup_reservation(*entry, false, obj.size);
             release_remote_backup_budget(obj.size);
             profile::count_remote_backup_invalidated(obj.size);
           }
@@ -316,12 +349,14 @@ retry:
               ::starfish::simple_region_heat::is_hot(behavior_group));
         }
         const bool direct_source =
-            ec_batch_candidate && buffer_set.direct_builder &&
+            ec_batch_candidate && !recipe_protection &&
+            buffer_set.direct_builder &&
             !ec_batch_uses_split(obj.size) && obj.size <= 4096 &&
             ::starfish::allocator::try_borrow_ec_write_source(
                 block, ft_config.ft_rmw_read_failure_fallback);
         const bool split_direct_eligible =
-            ec_batch_candidate && ec_batch_uses_split(obj.size) &&
+            ec_batch_candidate && !recipe_protection &&
+            ec_batch_uses_split(obj.size) &&
             ec_split_direct_write_mr_eligible(block->get_object_ptr(),
                                               obj.size);
         const bool split_direct_source =
@@ -334,7 +369,8 @@ retry:
           return BUSY;
         }
         if (ft_config.ft_rmw_read_failure_fallback && ec_batch_candidate &&
-            buffer_set.direct_builder && !ec_batch_uses_split(obj.size) &&
+            !recipe_protection && buffer_set.direct_builder &&
+            !ec_batch_uses_split(obj.size) &&
             obj.size <= 4096 && !direct_source) {
           // An active recovery owner/READ still pins this local source.
           // Retain MARKED and retry later; never admit an unowned source
@@ -384,7 +420,8 @@ retry:
         const bool ec_batch_grouped =
             ec_batch_candidate &&
             stage_ec_batch_object(buffer_set, block->get_object_ptr(), obj.size,
-                                  entry, behavior_group, split_direct_source);
+                                  entry, behavior_group, split_direct_source,
+                                  recipe_protection);
         // Diagnostics only: candidate true, but staging/grouping failed.
         if (ec_batch_candidate && !ec_batch_grouped) {
           ec_diag_stage_failed_.fetch_add(1, std::memory_order_relaxed);
@@ -503,7 +540,7 @@ retry:
             goto retry;
           }
           if (entry->has_remote_backup_reservation()) {
-            entry->set_remote_backup_reservation(false);
+            update_remote_backup_reservation(*entry, false, obj.size);
             release_remote_backup_budget(obj.size);
             profile::count_remote_backup_invalidated(obj.size);
           }

@@ -82,7 +82,7 @@ CONFIG(bool, exclusive_cache, true)
 CONFIG(bool, enable_selective_backup, false)
 CONFIG(size_t, remote_backup_budget_bytes, 0)
 CONFIG(size_t, remote_backup_budget_pct, 10)
-CONFIG(std::string, remote_backup_mode, "greedy")  // greedy | segmented | profiled | object_profiled
+CONFIG(std::string, remote_backup_mode, "greedy")  // greedy | segmented | profiled | object_profiled | ranked
 // Physical local-allocation bytes reserved for non-evictable resident objects.
 CONFIG(size_t, local_resident_budget_bytes, 0)
 // Profiled mode publishes one behavior-group score per eviction window.

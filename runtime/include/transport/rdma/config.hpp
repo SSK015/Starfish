@@ -395,7 +395,6 @@ struct Configure {
   }
 
   void self_check() {
-    std::cerr << max_thread_cnt * qp_count * qp_send_cap << std::endl;
     post_process_config();
     if (ft_incremental_update && (!behavior_group || !exclusive_cache ||
                                   qp_recv_cap < 64 || qp_send_cap < 64)) {

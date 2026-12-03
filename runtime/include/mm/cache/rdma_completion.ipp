@@ -205,7 +205,7 @@ retry:
                           (entry.has_remote_backup_reservation() ||
                            try_reserve_remote_backup(obj.size));
         if (keep) {
-          entry.set_remote_backup_reservation(true);
+          update_remote_backup_reservation(entry, true, obj.size);
           nonresident_interrupted_keep_count.fetch_add(
               1, std::memory_order_relaxed);
           nonresident_interrupted_keep_bytes.fetch_add(
@@ -213,7 +213,7 @@ retry:
         } else {
           if ((all_nonresident_backup_mode || remote_endpoint_dead) &&
               entry.has_remote_backup_reservation()) {
-            entry.set_remote_backup_reservation(false);
+            update_remote_backup_reservation(entry, false, obj.size);
             release_remote_backup_budget(obj.size);
             if (remote_endpoint_dead) {
               profile::count_remote_backup_invalidated(obj.size);
@@ -380,7 +380,7 @@ retry:
         [&entry] { return entry.take_six_pending_evict(); });
     if (six_dirty_routing_enabled()) ASSERT(consumed);
     if (entry.has_remote_backup_reservation()) {
-      entry.set_remote_backup_reservation(false);
+      update_remote_backup_reservation(entry, false, obj.size);
       release_remote_backup_budget(obj.size);
       profile::count_remote_backup_invalidated(obj.size);
     }
@@ -592,14 +592,14 @@ retry:
     // clean; endpoint failure is not a user write.
     if (remote_endpoint_dead) {
       if (retain_backup) {
-        entry.set_remote_backup_reservation(false);
+        update_remote_backup_reservation(entry, false, obj.size);
         release_remote_backup_budget(obj.size);
         profile::count_remote_backup_invalidated(obj.size);
       }
       retain_backup = false;
     } else if (retain_backup &&
                (lock_state.dirty || !placement_allows_backup)) {
-      entry.set_remote_backup_reservation(false);
+      update_remote_backup_reservation(entry, false, obj.size);
       release_remote_backup_budget(obj.size);
       if (lock_state.dirty) {
         profile::count_remote_backup_invalidated(obj.size);
@@ -611,7 +611,7 @@ retry:
     } else if (!retain_backup && !lock_state.dirty && placement_allows_backup &&
                selective_backup_enabled() && !segmented_backup_enabled()) {
       retain_backup = try_reserve_remote_backup(obj.size);
-      entry.set_remote_backup_reservation(retain_backup);
+      update_remote_backup_reservation(entry, retain_backup, obj.size);
     }
     if (all_nonresident_backup_mode && !remote_endpoint_dead &&
         !lock_state.dirty && placement_allows_backup) {
@@ -619,7 +619,7 @@ retry:
       ASSERT(retain_backup);
     }
     if (!retain_backup) {
-      entry.set_remote_backup_reservation(false);
+      update_remote_backup_reservation(entry, false, obj.size);
       entry.set_remote_invalid();
     }
 

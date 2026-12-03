@@ -51,6 +51,9 @@ target counts, the launcher reduces the pools automatically. Add
 background pool and memory allocation remain local to the NIC. Select an
 active port with `--device` and `--ib-port` when the host has multiple.
 
+The terminal shows the prompt, streamed reply and generated speed. Model
+loading, runtime setup and detailed metrics go to the run's `runtime.log`.
+
 At `User:`, ask a question and wait for the reply. In the recording, the first
 prompt names a submarine, and the follow-up asks for a message from its first
 dive without repeating the name. Press Ctrl-D or type `<end>` at the next

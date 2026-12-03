@@ -197,6 +197,46 @@ inline void ConcurrentArrayCache::print_design1_diagnostics() const {
             << profiled_backup_budget_full_reject_bytes.load(
                    std::memory_order_relaxed)
             << std::endl;
+  if (ranked_backup_mode) {
+    uint64_t indexed_candidates = 0;
+    if (ranked_backup_candidates) {
+      for (auto &shard : ranked_backup_candidates->shards) {
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        indexed_candidates += shard.entries.size();
+      }
+    }
+    std::cout << "ranked backup candidate sample shift: "
+              << (ranked_backup_policy_enabled()
+                      ? ranked_backup_candidate_sample_shift()
+                      : size_t{0})
+              << std::endl;
+    std::cout << "ranked backup indexed candidates: "
+              << indexed_candidates << std::endl;
+    std::cout << "ranked backup active profile keys: "
+              << (ranked_backup_candidates
+                      ? ranked_backup_candidates->active_profile_count.load(
+                            std::memory_order_relaxed)
+                      : 0)
+              << std::endl;
+    std::cout << "ranked backup budget pressure count: "
+              << ranked_backup_budget_pressure_count.load() << std::endl;
+    std::cout << "ranked backup scan count: "
+              << ranked_backup_scan_count.load() << std::endl;
+    std::cout << "ranked backup scan throttled count: "
+              << ranked_backup_scan_throttled_count.load() << std::endl;
+    std::cout << "ranked backup scan entries: "
+              << ranked_backup_scan_entries.load() << std::endl;
+    std::cout << "ranked backup reclaimed count: "
+              << ranked_backup_reclaim_count.load() << std::endl;
+    std::cout << "ranked backup reclaimed bytes: "
+              << ranked_backup_reclaim_bytes.load() << std::endl;
+    std::cout << "ranked backup victim byte-equivalent score sum q16: "
+              << ranked_backup_reclaim_score_sum_q16.load() << std::endl;
+    std::cout << "ranked backup forced admission count: "
+              << ranked_backup_forced_admission_count.load() << std::endl;
+    std::cout << "ranked backup forced admission bytes: "
+              << ranked_backup_forced_admission_bytes.load() << std::endl;
+  }
   std::cout << "quiesce recovered stale local refs: "
             << quiesce_recovered_stale_local_ref_count.load(
                    std::memory_order_relaxed)

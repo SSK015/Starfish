@@ -874,6 +874,11 @@ int main(int argc, char *argv[]) {
     std::string config_path = argv[1];
     std::string graph_path = argv[2];
 
+    // Keep loading quiet by default. The existing environment switch enables
+    // detailed per-shard and per-vertex progress when requested.
+    if (std::getenv("NHOP_GRAPH_PROGRESS") == nullptr)
+        setenv("NHOP_GRAPH_PROGRESS", "0", 0);
+
     // Preserve taskset/cgroup restrictions before runtime_init narrows each
     // fibre worker to one CPU. Only native read/fill threads use this snapshot.
     const GraphLoadAffinity loader_affinity;
@@ -1002,10 +1007,12 @@ int main(int argc, char *argv[]) {
         const int64_t measured_stw_mutator_cycles =
             profile::collect_stw_mutator_cycles() -
             phase_before.stw_mutator_cycles;
-        perf_result.print(worker_count, measured_stw_mutator_cycles);
-        print_cycle_breakdown(
-            collect_cycle_breakdown() - cycle_before, perf_result,
-            worker_count);
+        if (graph_input::graph_progress_enabled()) {
+            perf_result.print(worker_count, measured_stw_mutator_cycles);
+            print_cycle_breakdown(
+                collect_cycle_breakdown() - cycle_before, perf_result,
+                worker_count);
+        }
         if (phase_replan && !placement_frozen &&
             iteration + 1 < repetitions) {
             if (iteration == freeze_after_iteration) {

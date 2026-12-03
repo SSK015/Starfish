@@ -2,6 +2,7 @@
 #include "profiling/benchmark_memory.hpp"
 #include "mm/placement/backup_usage_shards.hpp"
 #include "mm/placement/batched_backup_budget.hpp"
+#include "mm/placement/backup_policy.hpp"
 #include <x86intrin.h>
 
 #include <array>
@@ -325,6 +326,54 @@ class ConcurrentArrayCache {
   static constexpr size_t kBackupBehaviorGroupCount =
       ::starfish::allocator::RegionBinCount;
   static constexpr size_t kMaxLogicalObjectCount = 4096;
+  static constexpr size_t kRankedBackupBaseProfileCount =
+      kBackupBehaviorGroupCount + kMaxLogicalObjectCount;
+  static constexpr size_t kRankedBackupProfileCount =
+      2 * kRankedBackupBaseProfileCount;
+  static constexpr size_t kRankedBackupCandidateShardCount = 64;
+  static constexpr size_t kRankedBackupCandidatesPerShard = 8;
+  static constexpr size_t kRankedBackupCandidatesPerScan = 128;
+  // Active sampling indexes one eighth of retained entries. A zero sampling
+  // shift and small budgets use exact indexing for focused/small workloads.
+  static constexpr size_t kRankedBackupCandidateSampleShift = 3;
+  static constexpr uint64_t kRankedBackupExactIndexBudgetBytes =
+      64ULL * 1024 * 1024;
+  static constexpr uint64_t kRankedBackupReclaimIntervalNs = 1000000;
+  static constexpr uint64_t kBackupWorkRequestDescriptorBytes =
+      sizeof(ibv_send_wr) + sizeof(ibv_sge);
+  struct RankedBackupCandidateSnapshot {
+    FarObjectEntry *entry;
+    size_t shard_index;
+    size_t profile_index;
+    uint64_t generation;
+    size_t size;
+    design1::BackupBenefitScoreQ16 score_q16;
+  };
+  struct RetiredRankedBackup {
+    uint64_t remote_address;
+    size_t size;
+  };
+
+  struct RankedBackupCandidateRecord {
+    size_t index;
+    size_t profile_index;
+    uint64_t generation;
+  };
+  struct RankedBackupCandidateShard {
+    std::mutex mutex;
+    std::vector<FarObjectEntry *> entries;
+    std::unordered_map<FarObjectEntry *, RankedBackupCandidateRecord> indices;
+    std::unordered_map<size_t, uint64_t> profile_counts;
+    uint64_t next_generation{1};
+    size_t scan_cursor{0};
+  };
+  struct RankedBackupCandidateRegistry {
+    std::array<RankedBackupCandidateShard,
+               kRankedBackupCandidateShardCount> shards;
+    std::array<std::atomic<uint32_t>, kRankedBackupProfileCount>
+        active_profile_shards{};
+    std::atomic<uint64_t> active_profile_count{0};
+  };
   // 256K groups cover 64 GiB at the default 256 KiB group size.
   static constexpr size_t kMaxResidentPlacementGroupCount = 256 * 1024;
 
@@ -333,6 +382,9 @@ class ConcurrentArrayCache {
       backup_behavior_groups{};
   std::array<BackupBehaviorGroupProfile, kMaxLogicalObjectCount>
       logical_object_profiles{};
+  std::unique_ptr<RankedBackupCandidateRegistry> ranked_backup_candidates;
+  std::atomic<size_t> ranked_backup_scan_start_shard{0};
+  std::atomic<uint64_t> ranked_backup_next_scan_ns{0};
   std::unique_ptr<ResidentPlacementGroupProfile[]> resident_placement_groups;
   std::unordered_map<uint64_t, ActiveResidentPlacementGroup>
       active_resident_placement_groups;
@@ -360,6 +412,7 @@ class ConcurrentArrayCache {
   bool segmented_backup_mode{false};
   bool profiled_backup_mode{false};
   bool object_profiled_backup_mode{false};
+  bool ranked_backup_mode{false};
   bool backup_covers_transient_window{false};
   bool logical_object_profile_enabled_flag{false};
   size_t logical_object_profile_sample_shift{0};
@@ -491,6 +544,15 @@ class ConcurrentArrayCache {
   std::atomic<uint64_t> segmented_backup_wait_cycles{0};
   std::atomic<uint64_t> profiled_backup_budget_full_reject_count{0};
   std::atomic<uint64_t> profiled_backup_budget_full_reject_bytes{0};
+  std::atomic<uint64_t> ranked_backup_budget_pressure_count{0};
+  std::atomic<uint64_t> ranked_backup_scan_count{0};
+  std::atomic<uint64_t> ranked_backup_scan_throttled_count{0};
+  std::atomic<uint64_t> ranked_backup_scan_entries{0};
+  std::atomic<uint64_t> ranked_backup_reclaim_count{0};
+  std::atomic<uint64_t> ranked_backup_reclaim_bytes{0};
+  std::atomic<uint64_t> ranked_backup_reclaim_score_sum_q16{0};
+  std::atomic<uint64_t> ranked_backup_forced_admission_count{0};
+  std::atomic<uint64_t> ranked_backup_forced_admission_bytes{0};
   std::atomic<uint64_t> quiesce_recovered_stale_local_ref_count{0};
   bool all_nonresident_backup_mode{false};
   std::atomic<uint64_t> nonresident_interrupted_keep_count{0};
@@ -657,6 +719,11 @@ class ConcurrentArrayCache {
   void release_resident_placement_allocation(const FarObjectEntry &entry,
                                              uint64_t footprint_bytes);
 
+  bool ranked_backup_policy_enabled() const {
+    return ranked_backup_mode && !backup_covers_transient_window &&
+           ranked_backup_candidates != nullptr;
+  }
+
   bool selective_backup_enabled() const {
     const auto &config = ::starfish::get_config();
     return config.exclusive_cache && config.enable_selective_backup &&
@@ -673,13 +740,273 @@ class ConcurrentArrayCache {
       ::starfish::allocator::RegionPlacement to,
       std::vector<uint64_t> *deferred_remote_frees = nullptr);
 
+  size_t ranked_backup_profile_index(const FarObjectEntry &entry,
+                                     size_t size) const {
+    const uint32_t owner_id = entry.logical_owner_id();
+    size_t base;
+    if (owner_id != 0) {
+      ASSERT(owner_id < kMaxLogicalObjectCount);
+      base = kBackupBehaviorGroupCount + owner_id;
+    } else {
+      base = backup_behavior_group_for_size(size);
+    }
+    const auto &config = ::starfish::get_config();
+    const bool ec_write = config.is_ec_batch_mode() && !entry.is_recomputable();
+    return base + (ec_write ? 0 : kRankedBackupBaseProfileCount);
+  }
+
+  void erase_ranked_backup_candidate_locked(RankedBackupCandidateShard &shard,
+                                            size_t index) {
+    FarObjectEntry *entry = shard.entries[index];
+    FarObjectEntry *tail = shard.entries.back();
+    shard.entries[index] = tail;
+    shard.entries.pop_back();
+    shard.indices.erase(entry);
+    if (tail != entry) shard.indices[tail].index = index;
+    shard.scan_cursor =
+        shard.entries.empty() ? 0 : shard.scan_cursor % shard.entries.size();
+  }
+
+  size_t ranked_backup_candidate_shard(const FarObjectEntry *entry) const {
+    return (reinterpret_cast<uintptr_t>(entry) >> 3) %
+           kRankedBackupCandidateShardCount;
+  }
+
+  size_t ranked_backup_candidate_sample_shift() const {
+    return logical_object_profile_sample_shift == 0 ||
+                   retained_backup_budget_bytes <=
+                       kRankedBackupExactIndexBudgetBytes
+               ? 0
+               : kRankedBackupCandidateSampleShift;
+  }
+
+  bool ranked_backup_candidate_selected(const FarObjectEntry *entry) const {
+    if (!ranked_backup_policy_enabled() || entry == nullptr) return false;
+    const size_t shift = ranked_backup_candidate_sample_shift();
+    if (shift == 0) return true;
+    uint64_t hash = reinterpret_cast<uintptr_t>(entry) >> 3;
+    hash ^= hash >> 30;
+    hash *= 0xbf58476d1ce4e5b9ULL;
+    hash ^= hash >> 27;
+    hash *= 0x94d049bb133111ebULL;
+    hash ^= hash >> 31;
+    return (hash & ((uint64_t{1} << shift) - 1)) == 0;
+  }
+
+  void add_ranked_backup_profile_locked(
+      RankedBackupCandidateRegistry &registry,
+      RankedBackupCandidateShard &shard, size_t profile_index) {
+    auto &count = shard.profile_counts[profile_index];
+    if (count++ == 0) {
+      const uint32_t previous =
+          registry.active_profile_shards[profile_index].fetch_add(
+              1, std::memory_order_relaxed);
+      if (previous == 0)
+        registry.active_profile_count.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+
+  void remove_ranked_backup_profile_locked(
+      RankedBackupCandidateRegistry &registry,
+      RankedBackupCandidateShard &shard, size_t profile_index) {
+    auto it = shard.profile_counts.find(profile_index);
+    ASSERT(it != shard.profile_counts.end() && it->second != 0);
+    if (--it->second != 0) return;
+    shard.profile_counts.erase(it);
+    const uint32_t previous =
+        registry.active_profile_shards[profile_index].fetch_sub(
+            1, std::memory_order_relaxed);
+    ASSERT(previous != 0);
+    if (previous == 1)
+      registry.active_profile_count.fetch_sub(1, std::memory_order_relaxed);
+  }
+
+  void register_ranked_backup_candidate(FarObjectEntry *entry, size_t size) {
+    if (!ranked_backup_candidate_selected(entry)) return;
+    auto &registry = *ranked_backup_candidates;
+    auto &shard = registry.shards[ranked_backup_candidate_shard(entry)];
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    if (shard.indices.find(entry) != shard.indices.end()) return;
+    const size_t profile_index = ranked_backup_profile_index(*entry, size);
+    const uint64_t generation = shard.next_generation++;
+    auto [it, inserted] = shard.indices.emplace(
+        entry, RankedBackupCandidateRecord{shard.entries.size(), profile_index,
+                                           generation});
+    if (inserted) {
+      shard.entries.push_back(entry);
+      add_ranked_backup_profile_locked(registry, shard, profile_index);
+    }
+  }
+
+  void unregister_ranked_backup_candidate(FarObjectEntry *entry) {
+    if (!ranked_backup_candidate_selected(entry)) return;
+    auto &registry = *ranked_backup_candidates;
+    auto &shard = registry.shards[ranked_backup_candidate_shard(entry)];
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    auto it = shard.indices.find(entry);
+    if (it == shard.indices.end()) return;
+    const size_t profile_index = it->second.profile_index;
+    erase_ranked_backup_candidate_locked(shard, it->second.index);
+    remove_ranked_backup_profile_locked(registry, shard, profile_index);
+  }
+
+  void move_ranked_backup_candidate(FarObjectEntry *from,
+                                    FarObjectEntry *to) {
+    if (!ranked_backup_policy_enabled() || from == nullptr || to == nullptr ||
+        from == to ||
+        (!from->has_remote_backup_reservation() &&
+         !to->has_remote_backup_reservation()))
+      return;
+    const bool source_selected = ranked_backup_candidate_selected(from);
+    const bool destination_selected = ranked_backup_candidate_selected(to);
+    if (source_selected && !destination_selected) {
+      unregister_ranked_backup_candidate(from);
+      return;
+    }
+    if (!source_selected && !destination_selected) return;
+    if (!source_selected && destination_selected) {
+      // The move caller may publish the destination and release its pin
+      // before this registry callback runs. Do not dereference its local
+      // BlockHead here; it enters the sampled set on its next reservation.
+      return;
+    }
+    auto &registry = *ranked_backup_candidates;
+    const size_t from_index = ranked_backup_candidate_shard(from);
+    const size_t to_index = ranked_backup_candidate_shard(to);
+    auto &source = registry.shards[from_index];
+    auto &destination = registry.shards[to_index];
+    auto move_locked = [&](RankedBackupCandidateShard &src,
+                           RankedBackupCandidateShard &dst) {
+      auto it = src.indices.find(from);
+      if (it == src.indices.end()) return;
+      const auto record = it->second;
+      if (&src == &dst) {
+        if (dst.indices.find(to) != dst.indices.end()) {
+          erase_ranked_backup_candidate_locked(src, record.index);
+          remove_ranked_backup_profile_locked(registry, src,
+                                              record.profile_index);
+          return;
+        }
+        src.entries[record.index] = to;
+        src.indices.erase(it);
+        src.indices[to] = RankedBackupCandidateRecord{
+            record.index, record.profile_index, src.next_generation++};
+        return;
+      }
+
+      auto existing = dst.indices.find(to);
+      if (existing != dst.indices.end()) {
+        erase_ranked_backup_candidate_locked(src, record.index);
+        remove_ranked_backup_profile_locked(registry, src,
+                                            record.profile_index);
+        return;
+      }
+      const uint64_t generation = dst.next_generation++;
+      dst.indices.emplace(to, RankedBackupCandidateRecord{
+                                   dst.entries.size(), record.profile_index,
+                                   generation});
+      dst.entries.push_back(to);
+      add_ranked_backup_profile_locked(registry, dst, record.profile_index);
+      erase_ranked_backup_candidate_locked(src, record.index);
+      remove_ranked_backup_profile_locked(registry, src, record.profile_index);
+    };
+    if (&source == &destination) {
+      std::lock_guard<std::mutex> lock(source.mutex);
+      move_locked(source, destination);
+      return;
+    }
+    auto &first = from_index < to_index ? source : destination;
+    auto &second = from_index < to_index ? destination : source;
+    std::lock(first.mutex, second.mutex);
+    std::lock_guard<std::mutex> first_lock(first.mutex, std::adopt_lock);
+    std::lock_guard<std::mutex> second_lock(second.mutex, std::adopt_lock);
+    move_locked(source, destination);
+  }
+
+  bool has_candidate_from_other_profile(size_t profile_index) const {
+    if (!ranked_backup_candidates) return false;
+    const auto &registry = *ranked_backup_candidates;
+    const uint64_t active_profiles =
+        registry.active_profile_count.load(std::memory_order_relaxed);
+    const bool same_profile_active =
+        registry.active_profile_shards[profile_index].load(
+            std::memory_order_relaxed) != 0;
+    return active_profiles > (same_profile_active ? 1u : 0u);
+  }
+
+  template <typename Visitor>
+  void visit_ranked_backup_candidates(Visitor &&visitor) {
+    if (!ranked_backup_candidates) return;
+    auto &registry = *ranked_backup_candidates;
+    const size_t first =
+        ranked_backup_scan_start_shard.fetch_add(1, std::memory_order_relaxed) %
+        kRankedBackupCandidateShardCount;
+    size_t scanned = 0;
+    for (size_t offset = 0;
+         offset < kRankedBackupCandidateShardCount &&
+         scanned < kRankedBackupCandidatesPerScan;
+         ++offset) {
+      auto &shard = registry.shards[(first + offset) %
+                                    kRankedBackupCandidateShardCount];
+      std::lock_guard<std::mutex> lock(shard.mutex);
+      size_t local_scans = 0;
+      while (!shard.entries.empty() &&
+             local_scans < kRankedBackupCandidatesPerShard &&
+             scanned < kRankedBackupCandidatesPerScan) {
+        if (shard.scan_cursor >= shard.entries.size()) shard.scan_cursor = 0;
+        const size_t index = shard.scan_cursor;
+        FarObjectEntry *entry = shard.entries[index];
+        ++local_scans;
+        ++scanned;
+        if (!entry->has_remote_backup_reservation()) {
+          const size_t profile_index = shard.indices[entry].profile_index;
+          erase_ranked_backup_candidate_locked(shard, index);
+          remove_ranked_backup_profile_locked(registry, shard, profile_index);
+          continue;
+        }
+        const auto record_it = shard.indices.find(entry);
+        ASSERT(record_it != shard.indices.end());
+        const bool stop = visitor(*entry, record_it->second);
+        if (!entry->has_remote_backup_reservation()) {
+          const size_t profile_index = shard.indices[entry].profile_index;
+          erase_ranked_backup_candidate_locked(shard, index);
+          remove_ranked_backup_profile_locked(registry, shard, profile_index);
+        } else {
+          shard.scan_cursor = (index + 1) % shard.entries.size();
+        }
+        if (stop) {
+          ranked_backup_scan_entries.fetch_add(scanned,
+                                               std::memory_order_relaxed);
+          return;
+        }
+      }
+    }
+    ranked_backup_scan_entries.fetch_add(scanned, std::memory_order_relaxed);
+  }
+
+  void update_remote_backup_reservation(FarObjectEntry &entry, bool reserved,
+                                        size_t size) {
+    if (!ranked_backup_policy_enabled()) {
+      entry.set_remote_backup_reservation(reserved);
+      return;
+    }
+    const bool was_reserved = entry.has_remote_backup_reservation();
+    entry.set_remote_backup_reservation(reserved);
+    if (reserved) {
+      if (!was_reserved) register_ranked_backup_candidate(&entry, size);
+    } else if (was_reserved) {
+      unregister_ranked_backup_candidate(&entry);
+    }
+  }
+
   bool segmented_backup_enabled() const {
     return selective_backup_enabled() && segmented_backup_mode;
   }
 
   bool profiled_backup_enabled() const {
     return segmented_backup_enabled() &&
-           (profiled_backup_mode || object_profiled_backup_mode);
+           (profiled_backup_mode || object_profiled_backup_mode ||
+            ranked_backup_policy_enabled());
   }
 
   bool logical_object_profile_enabled() const {
@@ -687,7 +1014,8 @@ class ConcurrentArrayCache {
   }
 
   bool size_profiled_backup_enabled() const {
-    return segmented_backup_enabled() && profiled_backup_mode;
+    return segmented_backup_enabled() &&
+           (profiled_backup_mode || ranked_backup_policy_enabled());
   }
 
   static size_t backup_behavior_group_for_size(size_t size) {
@@ -752,26 +1080,36 @@ class ConcurrentArrayCache {
   }
 
   void record_backup_group_fetch(size_t size) {
-    if (!size_profiled_backup_enabled()) {
-      return;
+    if (!size_profiled_backup_enabled()) return;
+    uint64_t weight = 1;
+    if (ranked_backup_policy_enabled()) {
+      static thread_local uint64_t sample_sequence = 0;
+      if (!sample_logical_object_event(sample_sequence, weight)) return;
     }
     auto &group = backup_behavior_groups[backup_behavior_group_for_size(size)];
-    group.window_fetches.fetch_add(1, std::memory_order_relaxed);
-    group.total_fetches.fetch_add(1, std::memory_order_relaxed);
+    group.window_fetches.fetch_add(weight, std::memory_order_relaxed);
+    group.total_fetches.fetch_add(weight, std::memory_order_relaxed);
   }
 
   void record_backup_group_eviction(size_t size, bool dirty) {
-    if (!size_profiled_backup_enabled()) {
-      return;
+    if (!size_profiled_backup_enabled()) return;
+    uint64_t weight = 1;
+    if (ranked_backup_policy_enabled()) {
+      static thread_local uint64_t sample_sequence = 0;
+      if (!sample_logical_object_event(sample_sequence, weight)) return;
     }
     const size_t group_idx = backup_behavior_group_for_size(size);
     auto &group = backup_behavior_groups[group_idx];
     if (dirty) {
-      group.window_dirty_evictions.fetch_add(1, std::memory_order_relaxed);
-      group.total_dirty_evictions.fetch_add(1, std::memory_order_relaxed);
+      group.window_dirty_evictions.fetch_add(weight,
+                                             std::memory_order_relaxed);
+      group.total_dirty_evictions.fetch_add(weight,
+                                            std::memory_order_relaxed);
     } else {
-      group.window_clean_evictions.fetch_add(1, std::memory_order_relaxed);
-      group.total_clean_evictions.fetch_add(1, std::memory_order_relaxed);
+      group.window_clean_evictions.fetch_add(weight,
+                                             std::memory_order_relaxed);
+      group.total_clean_evictions.fetch_add(weight,
+                                            std::memory_order_relaxed);
     }
     publish_backup_profile(group);
   }
@@ -892,6 +1230,65 @@ class ConcurrentArrayCache {
     publish_backup_profile(profile);
   }
 
+  const BackupBehaviorGroupProfile &ranked_backup_profile_for(
+      const FarObjectEntry &entry, size_t size) const {
+    const uint32_t owner_id = entry.logical_owner_id();
+    if (owner_id != 0) {
+      ASSERT(owner_id < logical_object_profiles.size());
+      return logical_object_profiles[owner_id];
+    }
+    return backup_behavior_groups[backup_behavior_group_for_size(size)];
+  }
+
+  size_t ranked_backup_representative_payload_bytes(
+      const FarObjectEntry &entry, size_t size) const {
+    const uint32_t owner_id = entry.logical_owner_id();
+    if (owner_id != 0) {
+      const auto &profile = logical_object_profiles[owner_id];
+      const uint64_t objects =
+          profile.allocated_objects.load(std::memory_order_relaxed);
+      const uint64_t bytes =
+          profile.allocated_bytes.load(std::memory_order_relaxed);
+      if (objects != 0 && bytes != 0)
+        return static_cast<size_t>(std::max<uint64_t>(1, bytes / objects));
+    }
+    const size_t bin = backup_behavior_group_for_size(size);
+    const size_t block_bytes = ::starfish::allocator::get_bin_size(bin);
+    return block_bytes > sizeof(::starfish::allocator::BlockHead)
+               ? block_bytes - sizeof(::starfish::allocator::BlockHead)
+               : size;
+  }
+
+  design1::BackupBenefitScoreQ16 ranked_backup_benefit_score_q16(
+      const FarObjectEntry &entry, size_t size) const {
+    const auto &profile = ranked_backup_profile_for(entry, size);
+    if (profile.published_samples.load(std::memory_order_acquire) == 0)
+      return 0;
+    const auto &config = ::starfish::get_config();
+    const bool ec_write = config.is_ec_batch_mode() && !entry.is_recomputable();
+    const uint64_t data_shards = ec_write ? 4 : 1;
+    const uint64_t total_shards = ec_write ? 6 : 1;
+    const uint64_t representative_bytes =
+        ranked_backup_representative_payload_bytes(entry, size);
+    const uint64_t write_bytes =
+        (representative_bytes * total_shards + data_shards - 1) /
+        data_shards;
+    return design1::backup_benefit_score_q16(
+        profile.published_clean_pct.load(std::memory_order_acquire),
+        profile.published_refetch_pct.load(std::memory_order_acquire),
+        representative_bytes, write_bytes, total_shards,
+        kBackupWorkRequestDescriptorBytes);
+  }
+
+  bool ranked_backup_should_admit(const FarObjectEntry &entry,
+                                  size_t size) const {
+    // Ranked mode provisionally retains any clean fetch while capacity is
+    // available. Relative scores are consulted only after reservation fails.
+    (void)entry;
+    (void)size;
+    return true;
+  }
+
   bool backup_profile_admits(const BackupBehaviorGroupProfile &profile) const {
     return profile.published_samples.load(std::memory_order_acquire) != 0 &&
            profile.published_score_pct.load(std::memory_order_acquire) >=
@@ -910,6 +1307,9 @@ class ConcurrentArrayCache {
     // cover every nonresident byte that may coexist in local memory.
     // Keep profiling for observability, but retain the complete rolling
     // transient window until there is actual capacity competition.
+    if (ranked_backup_policy_enabled()) {
+      return ranked_backup_should_admit(entry, size);
+    }
     if (object_profiled_backup_mode && backup_covers_transient_window) {
       return true;
     }
@@ -946,12 +1346,20 @@ class ConcurrentArrayCache {
       }
     }
     if (size_profiled_backup_enabled()) {
-      auto &group =
-          backup_behavior_groups[backup_behavior_group_for_size(size)];
-      if (admitted) {
-        group.admitted_fetches.fetch_add(1, std::memory_order_relaxed);
-      } else {
-        group.rejected_fetches.fetch_add(1, std::memory_order_relaxed);
+      uint64_t weight = 1;
+      bool sample = true;
+      if (ranked_backup_policy_enabled()) {
+        static thread_local uint64_t sample_sequence = 0;
+        sample = sample_logical_object_event(sample_sequence, weight);
+      }
+      if (sample) {
+        auto &group =
+            backup_behavior_groups[backup_behavior_group_for_size(size)];
+        if (admitted) {
+          group.admitted_fetches.fetch_add(weight, std::memory_order_relaxed);
+        } else {
+          group.rejected_fetches.fetch_add(weight, std::memory_order_relaxed);
+        }
       }
     }
     const uint32_t owner_id = entry.logical_owner_id();
@@ -972,6 +1380,206 @@ class ConcurrentArrayCache {
       profile::count_remote_backup_admission_attempt();
       profile::count_remote_backup_rejected(size);
     }
+  }
+
+  bool try_claim_ranked_backup_scan() {
+    const uint64_t now = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    uint64_t next =
+        ranked_backup_next_scan_ns.load(std::memory_order_relaxed);
+    while (now >= next) {
+      if (ranked_backup_next_scan_ns.compare_exchange_weak(
+              next, now + kRankedBackupReclaimIntervalNs,
+              std::memory_order_relaxed, std::memory_order_relaxed))
+        return true;
+    }
+    return false;
+  }
+
+  bool snapshot_ranked_backup_candidate(
+      FarObjectEntry &entry, const RankedBackupCandidateRecord &record,
+      RankedBackupCandidateSnapshot &snapshot) {
+    if (!ranked_backup_policy_enabled() || entry.is_resident_local())
+      return false;
+    auto old_state = entry.load_state(std::memory_order_acquire);
+    if (old_state.invalid || old_state.dirty ||
+        (old_state.state != LOCAL && old_state.state != MARKED) ||
+        !entry.has_remote() || !entry.has_remote_backup_reservation())
+      return false;
+    auto lock_state = old_state;
+    lock_state.invalid = 1;
+    if (!entry.cas_state_weak(old_state, lock_state)) return false;
+
+    auto unlock_unchanged = [&] {
+      auto unlocked = lock_state;
+      unlocked.invalid = 0;
+      auto expected = lock_state;
+      ASSERT(entry.cas_state_strong(expected, unlocked));
+    };
+    if (lock_state.dirty || !entry.has_remote() ||
+        !entry.has_remote_backup_reservation() || entry.is_resident_local()) {
+      unlock_unchanged();
+      return false;
+    }
+    void *local_ptr = entry.local_addr();
+    if (local_ptr == nullptr) {
+      unlock_unchanged();
+      return false;
+    }
+    auto *block =
+        static_cast<::starfish::allocator::BlockHead *>(local_ptr) - 1;
+    if (::starfish::allocator::block_has_completion_owner(block)) {
+      unlock_unchanged();
+      return false;
+    }
+    const far_obj_t object =
+        block->obj_meta_data.load(std::memory_order_acquire);
+    if (object.is_null() || object.size == 0) {
+      unlock_unchanged();
+      return false;
+    }
+    snapshot = {
+        .entry = &entry,
+        .shard_index = ranked_backup_candidate_shard(&entry),
+        .profile_index = record.profile_index,
+        .generation = record.generation,
+        .size = object.size,
+        .score_q16 = ranked_backup_benefit_score_q16(entry, object.size),
+    };
+    unlock_unchanged();
+    return true;
+  }
+
+  bool try_reclaim_ranked_backup(FarObjectEntry &entry,
+                                 uint32_t incoming_score_q16,
+                                 RetiredRankedBackup &retired,
+                                 uint32_t &victim_score_q16) {
+    if (!ranked_backup_policy_enabled() || entry.is_resident_local())
+      return false;
+    auto old_state = entry.load_state(std::memory_order_acquire);
+    if (old_state.invalid || old_state.dirty ||
+        (old_state.state != LOCAL && old_state.state != MARKED) ||
+        !entry.has_remote() || !entry.has_remote_backup_reservation())
+      return false;
+    auto lock_state = old_state;
+    lock_state.invalid = 1;
+    if (!entry.cas_state_weak(old_state, lock_state)) return false;
+
+    auto unlock_unchanged = [&] {
+      auto unlocked = lock_state;
+      unlocked.invalid = 0;
+      auto expected = lock_state;
+      ASSERT(entry.cas_state_strong(expected, unlocked));
+    };
+    if (lock_state.dirty || !entry.has_remote() ||
+        !entry.has_remote_backup_reservation() || entry.is_resident_local()) {
+      unlock_unchanged();
+      return false;
+    }
+    void *local_ptr = entry.local_addr();
+    if (local_ptr == nullptr) {
+      unlock_unchanged();
+      return false;
+    }
+    auto *block =
+        static_cast<::starfish::allocator::BlockHead *>(local_ptr) - 1;
+    if (::starfish::allocator::block_has_completion_owner(block)) {
+      unlock_unchanged();
+      return false;
+    }
+    const far_obj_t object =
+        block->obj_meta_data.load(std::memory_order_acquire);
+    if (object.is_null() || object.size == 0) {
+      unlock_unchanged();
+      return false;
+    }
+    victim_score_q16 = ranked_backup_benefit_score_q16(entry, object.size);
+    if (!design1::should_reclaim_for_higher_benefit(victim_score_q16,
+                                                     incoming_score_q16)) {
+      unlock_unchanged();
+      return false;
+    }
+    const uint64_t old_remote = entry.remote_addr();
+    if (old_remote == FarObjectEntry::RemoteAddrInvalid48) {
+      unlock_unchanged();
+      return false;
+    }
+    entry.set_remote_invalid();
+    entry.set_remote_backup_reservation(false);
+    auto final_state = lock_state;
+    final_state.invalid = 0;
+    final_state.dirty = 1;
+    if (final_state.state == MARKED) final_state.state = LOCAL;
+    auto expected = lock_state;
+    ASSERT(entry.cas_state_strong(expected, final_state));
+
+    release_remote_backup_budget(object.size);
+    profile::count_remote_backup_invalidated(object.size);
+    ranked_backup_reclaim_count.fetch_add(1, std::memory_order_relaxed);
+    ranked_backup_reclaim_bytes.fetch_add(object.size,
+                                          std::memory_order_relaxed);
+    ranked_backup_reclaim_score_sum_q16.fetch_add(victim_score_q16,
+                                                  std::memory_order_relaxed);
+    retired = {.remote_address = old_remote, .size = object.size};
+    return true;
+  }
+
+  uint64_t reclaim_lower_benefit_backups(
+      size_t needed_bytes, uint32_t incoming_score) {
+    if (incoming_score == 0 || needed_bytes == 0) return 0;
+    ranked_backup_scan_count.fetch_add(1, std::memory_order_relaxed);
+    std::vector<RankedBackupCandidateSnapshot> candidates;
+    candidates.reserve(kRankedBackupCandidatesPerScan);
+    visit_ranked_backup_candidates(
+        [&](FarObjectEntry &candidate,
+            const RankedBackupCandidateRecord &record) {
+      RankedBackupCandidateSnapshot snapshot{};
+      if (snapshot_ranked_backup_candidate(candidate, record, snapshot) &&
+          design1::should_reclaim_for_higher_benefit(snapshot.score_q16,
+                                                     incoming_score)) {
+        candidates.push_back(snapshot);
+      }
+      return false;
+    });
+    std::sort(candidates.begin(), candidates.end(),
+              [](const auto &left, const auto &right) {
+                if (left.score_q16 != right.score_q16)
+                  return left.score_q16 < right.score_q16;
+                return reinterpret_cast<uintptr_t>(left.entry) <
+                       reinterpret_cast<uintptr_t>(right.entry);
+              });
+
+    std::vector<RetiredRankedBackup> retired;
+    retired.reserve(candidates.size());
+    uint64_t reclaimed = 0;
+    for (const auto &candidate : candidates) {
+      if (reclaimed >= needed_bytes) break;
+      RetiredRankedBackup old_slot{};
+      uint32_t victim_score = 0;
+      {
+        auto &registry = *ranked_backup_candidates;
+        auto &shard = registry.shards[candidate.shard_index];
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        auto it = shard.indices.find(candidate.entry);
+        if (it == shard.indices.end() ||
+            it->second.profile_index != candidate.profile_index ||
+            it->second.generation != candidate.generation)
+          continue;
+        if (!try_reclaim_ranked_backup(*candidate.entry, incoming_score,
+                                       old_slot, victim_score))
+          continue;
+        const size_t profile_id = it->second.profile_index;
+        erase_ranked_backup_candidate_locked(shard, it->second.index);
+        remove_ranked_backup_profile_locked(registry, shard, profile_id);
+      }
+      reclaimed += old_slot.size;
+      retired.push_back(old_slot);
+    }
+    for (const auto &slot : retired)
+      remote_allocator.deallocate(slot.remote_address);
+    return reclaimed;
   }
 
   bool try_acquire_remote_backup_budget(size_t bytes,
@@ -1017,7 +1625,8 @@ class ConcurrentArrayCache {
     return false;
   }
 
-  bool reserve_segmented_remote_backup(size_t bytes, DereferenceScope &scope) {
+  bool reserve_segmented_remote_backup(size_t bytes, DereferenceScope &scope,
+                                          FarObjectEntry &requester) {
     ASSERT(segmented_backup_enabled());
     profile::count_remote_backup_admission_attempt();
     if (bytes > retained_backup_budget_bytes) {
@@ -1027,6 +1636,65 @@ class ConcurrentArrayCache {
     if (try_acquire_remote_backup_budget(bytes, true)) {
       profile::count_remote_backup_retained(bytes);
       return true;
+    }
+    if (ranked_backup_policy_enabled()) {
+      const size_t requester_profile =
+          ranked_backup_profile_index(requester, bytes);
+      // Same-profile misses cannot displace a tied candidate. Keep this path
+      // ahead of both score arithmetic and the budget-accounting snapshot.
+      if (has_candidate_from_other_profile(requester_profile)) {
+        if (!try_claim_ranked_backup_scan()) {
+          ranked_backup_scan_throttled_count.fetch_add(
+              1, std::memory_order_relaxed);
+        } else {
+          ranked_backup_budget_pressure_count.fetch_add(
+              1, std::memory_order_relaxed);
+          const uint32_t incoming_score =
+              ranked_backup_benefit_score_q16(requester, bytes);
+          if (incoming_score != 0) {
+            const int64_t used_snapshot = backup_usage_snapshot();
+            const uint64_t used_bytes =
+                used_snapshot > 0 ? static_cast<uint64_t>(used_snapshot) : 0;
+            const uint64_t available_bytes =
+                used_bytes >= retained_backup_budget_bytes
+                    ? 0
+                    : retained_backup_budget_bytes - used_bytes;
+            const uint64_t deficit_bytes =
+                bytes > available_bytes ? bytes - available_bytes : 0;
+            const bool reclaimed =
+                deficit_bytes != 0 &&
+                reclaim_lower_benefit_backups(deficit_bytes, incoming_score) !=
+                    0;
+            if ((deficit_bytes == 0 || reclaimed) &&
+                try_acquire_remote_backup_budget(bytes, true)) {
+              ranked_backup_forced_admission_count.fetch_add(
+                  1, std::memory_order_relaxed);
+              ranked_backup_forced_admission_bytes.fetch_add(
+                  bytes, std::memory_order_relaxed);
+              profile::count_remote_backup_retained(bytes);
+              return true;
+            }
+          }
+        }
+      }
+      // Ranked mode treats full-budget reservation as a comparison point:
+      // if no lower-benefit backup made room, decline without entering the
+      // legacy wait path. The local value remains authoritative and will be
+      // protected normally on eviction.
+      const uint64_t reject_ordinal =
+          profiled_backup_budget_full_reject_count.fetch_add(
+              1, std::memory_order_relaxed) +
+          1;
+      profiled_backup_budget_full_reject_bytes.fetch_add(
+          bytes, std::memory_order_relaxed);
+      if (backup_budget_diagnostics_enabled() && reject_ordinal <= 32) {
+        std::cerr << "ranked_backup.budget_full action=reject"
+                  << " ordinal=" << reject_ordinal << " bytes=" << bytes
+                  << " retained=" << backup_usage_snapshot()
+                  << " budget=" << retained_backup_budget_bytes << std::endl;
+      }
+      profile::count_remote_backup_rejected(bytes);
+      return false;
     }
 
     // Profiled admission is advisory.  A selected fetch must not block
@@ -3144,7 +3812,7 @@ class ConcurrentArrayCache {
     if (entry.has_remote()) {
       const uint64_t remote_addr = entry.remote_addr();
       const bool had_backup = entry.has_remote_backup_reservation();
-      entry.set_remote_backup_reservation(false);
+      update_remote_backup_reservation(entry, false, size);
       entry.set_remote_invalid();
       if (had_backup) {
         release_remote_backup_budget(size);
@@ -3232,7 +3900,7 @@ class ConcurrentArrayCache {
     uint64_t old_remote = entry.remote_addr();
     ASSERT(old_remote != FarObjectEntry::RemoteAddrInvalid48);
     entry.set_remote_invalid();
-    entry.set_remote_backup_reservation(false);
+    update_remote_backup_reservation(entry, false, bytes);
 
     auto final_state = lock_state;
     final_state.invalid = 0;
@@ -3297,6 +3965,16 @@ class ConcurrentArrayCache {
     }
     return accepted;
   }
+
+  // Dependency mutation protocol for typed object recipes. The recipe stays
+  // bound while a forced EC write is staged and committed; only then is it
+  // detached and its protected-input leases released.
+  bool begin_recompute_recipe_protection(far_obj_t obj);
+  bool replay_recipe_output_for_input_mutation(far_obj_t obj,
+                                                DereferenceScope &scope);
+  bool has_ec_recompute_recipe_backing(far_obj_t obj) const;
+  bool force_recompute_recipe_ec(far_obj_t obj);
+  bool detach_recompute_recipe_after_protection(far_obj_t obj);
 
   // A mutable dereference is the explicit transition from reconstructed
   // immutable state to ordinary writable state. The local bytes must already
@@ -3434,7 +4112,7 @@ class ConcurrentArrayCache {
       const bool drop_flat_remote =
           old_remote != FarObjectEntry::RemoteAddrInvalid48;
       if (had_backup) {
-        entry.set_remote_backup_reservation(false);
+        update_remote_backup_reservation(entry, false, obj.size);
       }
       if (drop_flat_remote) {
         entry.set_remote_invalid();
@@ -4208,7 +4886,9 @@ class ConcurrentArrayCache {
       profile::DualFrequencyHistogramSnapshot *frequency_histogram = nullptr,
       bool update_ema_this_pass = true);
   EntryState try_evict(::starfish::allocator::BlockHead *block,
-                       EvictBufferSet &buffer_set);
+                       EvictBufferSet &buffer_set,
+                       bool entry_lock_held = false,
+                       far_obj_t expected_obj = far_obj_t::null());
 
   size_t get_mark_worker_count() const;
   size_t get_evict_worker_count(size_t mark_workers) const;
@@ -4760,17 +5440,19 @@ class ConcurrentArrayCache {
       if (config.remote_backup_mode != "greedy" &&
           config.remote_backup_mode != "segmented" &&
           config.remote_backup_mode != "profiled" &&
-          config.remote_backup_mode != "object_profiled") {
+          config.remote_backup_mode != "object_profiled" &&
+          config.remote_backup_mode != "ranked") {
         ERROR(
-            "remote_backup_mode must be greedy, segmented, profiled, or object_profiled");
+            "remote_backup_mode must be greedy, segmented, profiled, object_profiled, or ranked");
       }
       segmented_backup_mode = config.remote_backup_mode != "greedy";
       profiled_backup_mode = config.remote_backup_mode == "profiled";
       object_profiled_backup_mode =
           config.remote_backup_mode == "object_profiled";
+      ranked_backup_mode = config.remote_backup_mode == "ranked";
       logical_object_profile_enabled_flag =
           logical_object_profile_enabled_flag || object_profiled_backup_mode;
-      if (segmented_backup_mode) {
+      if (segmented_backup_mode && !ranked_backup_mode) {
         ASSERT(resident_local_budget_bytes != 0);
       }
     }
@@ -4789,6 +5471,11 @@ class ConcurrentArrayCache {
     backup_covers_transient_window =
         segmented_backup_mode &&
         retained_backup_budget_bytes >= max_transient_local_bytes;
+    if (ranked_backup_mode && !backup_covers_transient_window) {
+      ranked_backup_candidates =
+          std::make_unique<RankedBackupCandidateRegistry>();
+      logical_object_profile_enabled_flag = true;
+    }
     all_nonresident_backup_mode =
         env_flag_or_default("FARLIB_ALL_NONRESIDENT_BACKUP", false);
     if (all_nonresident_backup_mode) {
@@ -4808,6 +5495,24 @@ class ConcurrentArrayCache {
     }
     std::cout << "remote backup covers transient window: "
               << backup_covers_transient_window << std::endl;
+    if (ranked_backup_mode) {
+      std::cout << "ranked_backup_policy enabled="
+                << ranked_backup_policy_enabled()
+                << " score=q16_expected_write_byte_equivalents_per_retained_byte"
+                << " request_cost_bytes="
+                << kBackupWorkRequestDescriptorBytes
+                << " ec_code=6/4 candidate_sample_shift="
+                << ranked_backup_candidate_sample_shift()
+                << " exact_index_budget_bytes="
+                << kRankedBackupExactIndexBudgetBytes
+                << " max_candidates_per_scan="
+                << kRankedBackupCandidatesPerScan
+                << " scan_interval_ns=" << kRankedBackupReclaimIntervalNs
+                << " registry="
+                << (ranked_backup_policy_enabled() ? "retained_backups_only"
+                                                   : "disabled_full_window")
+                << std::endl;
+    }
     if (env_flag_or_default("FARLIB_BACKUP_COUNTER_BYPASS", false)) {
       ASSERT(all_nonresident_backup_mode);
       bypass_backup_usage = std::make_unique<BackupUsageShards>();
@@ -5094,8 +5799,11 @@ class ConcurrentArrayCache {
     ::starfish::allocator::global_heap.reclaim_all_deallocated_regions();
     ::starfish::allocator::global_heap
         .verify_no_detached_regions_for_shutdown();
-    ::starfish::allocator::global_heap.print_used_memory();
-    print_design1_diagnostics();
+    if (const char *diagnostics = std::getenv("FARLIB_RUNTIME_DIAGNOSTICS");
+        diagnostics != nullptr && diagnostics[0] == '1' && diagnostics[1] == '\0') {
+      ::starfish::allocator::global_heap.print_used_memory();
+      print_design1_diagnostics();
+    }
     ::starfish::allocator::global_heap.destroy();
     std::cout << "entry_frequency records_remaining="
               << detail::EntryFrequencyStore::live_records()
@@ -5773,7 +6481,8 @@ class ConcurrentArrayCache {
   bool stage_ec_batch_object(EvictBufferSet &buffers, void *local_addr,
                              size_t size, FarObjectEntry *entry,
                              uint32_t behavior_group = 0,
-                             bool direct_split_write = false);
+                             bool direct_split_write = false,
+                             bool force_fresh_ec = false);
   static bool ec_batch_uses_split(size_t size) {
     // A permissive cutoff (e.g. legacy 8192) must not send >4 KiB objects
     // into the fixed-size small-object staging buffers.

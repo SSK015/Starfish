@@ -47,8 +47,11 @@ class DereferenceScope {
   bool mark_recomputable(far_obj_t obj, const recompute::Inputs &inputs,
                          recompute::EntryFn callback, uint64_t arg);
 
-  // Object-level recipe API. Protected inputs stay alive and read-only for
-  // the lifetime of the output recipe; output is first in all_objects.
+  // Object-level recipe API. Inputs stay alive while the recipe is valid.
+  // A typed write to an input first materializes each dependent output and
+  // commits it through EC, then detaches the recipe and permits the write.
+  // This overload currently supports one output and homogeneous, trivially
+  // copyable, default-constructible objects with a void/bool replay callback.
   template <typename T, typename Fn>
   bool mark_recomputable(
       recompute::RemoteObject<T> &output,

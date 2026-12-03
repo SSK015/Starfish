@@ -9,6 +9,8 @@
 #include <string>
 #include <system_error>
 
+#include "../graph_input/graph_progress.hpp"
+
 // Capture before runtime_init pins libfibre workers. Only native graph-loader
 // threads apply this launch mask; fibre workers are never widened.
 class GraphLoadAffinity {
@@ -42,11 +44,13 @@ public:
 
     void report_phase(const char *phase, std::size_t threads,
                       std::size_t applied, int error) const {
-        std::cout << "graph_load_affinity phase=" << phase
-                  << " threads=" << threads << " applied=" << applied
-                  << " cpu_count=" << CPU_COUNT(&cpus_)
-                  << " cpus=" << cpu_list()
-                  << " error=" << error << std::endl;
+        if (graph_input::graph_progress_enabled()) {
+            std::cout << "graph_load_affinity phase=" << phase
+                      << " threads=" << threads << " applied=" << applied
+                      << " cpu_count=" << CPU_COUNT(&cpus_)
+                      << " cpus=" << cpu_list()
+                      << " error=" << error << std::endl;
+        }
         if (error != 0)
             std::cerr << "Graph loader affinity failed: "
                       << std::system_category().message(error) << std::endl;

@@ -37,6 +37,7 @@
 
 using namespace starfish;
 using namespace starfish::rdma;
+static FILE* terminal_output = stdout;
 static constexpr size_t UTHREAD_FACTOR = 1;
 static inline size_t get_thread_count() {
     return uthread::get_worker_count() * UTHREAD_FACTOR;
@@ -822,7 +823,8 @@ void safe_printf(char* piece) {
             return;  // bad byte, don't print it
         }
     }
-    printf("%s", piece);
+    std::fprintf(terminal_output, "%s", piece);
+    std::fflush(terminal_output);
 }
 
 int str_lookup(const char* str, TokenIndex* sorted_vocab, int vocab_size) {
@@ -1192,7 +1194,7 @@ void generate(Transformer* transformer, Tokenizer* tokenizer, Sampler* sampler,
         char* piece = decode(tokenizer, token, next);
         safe_printf(
             piece);  // same as printf("%s", piece), but skips "unsafe" bytes
-        fflush(stdout);
+        std::fflush(terminal_output);
         token = next;
 
         // init the timer here because the first iteration can be slower
@@ -1200,21 +1202,23 @@ void generate(Transformer* transformer, Tokenizer* tokenizer, Sampler* sampler,
             start = time_in_ms();
         }
     }
-    printf("\n");
+    std::fprintf(terminal_output, "\n");
 
     // report achieved tok/s (pos-1 because the timer starts after first
     // iteration)
     if (pos > 1) {
         long end = time_in_ms();
-        fprintf(stderr, "achieved tok/s: %f\n",
-                (pos - 1) / (double)(end - start) * 1000);
+        std::fprintf(terminal_output, "achieved tok/s: %f\n",
+                     (pos - 1) / (double)(end - start) * 1000);
+        std::fflush(terminal_output);
     }
 
     free(prompt_tokens);
 }
 
 bool read_chat_line(const char* prompt, std::string& line) {
-    std::cout << prompt << std::flush;
+    std::fprintf(terminal_output, "%s", prompt);
+    std::fflush(terminal_output);
     return static_cast<bool>(std::getline(std::cin, line));
 }
 
@@ -1266,8 +1270,8 @@ void chat(Transformer* transformer, Tokenizer* tokenizer, Sampler* sampler,
             assistant_time += end - start;
             user_idx = 0;  // reset the user index
             user_turn = 0;
-            printf("Assistant: ");
-            fflush(stdout);
+            std::fprintf(terminal_output, "Assistant: ");
+            std::fflush(terminal_output);
         }
         auto start = std::chrono::steady_clock::now();
         // determine the token to pass into the transformer next
@@ -1307,19 +1311,20 @@ void chat(Transformer* transformer, Tokenizer* tokenizer, Sampler* sampler,
                     std::fflush(capture_file);
                 }
             }
-            fflush(stdout);
+            std::fflush(terminal_output);
         }
         if (!user_turn && user_idx >= num_prompt_tokens && next == 2) {
-            printf("\n");
+            std::fprintf(terminal_output, "\n");
         }
         auto end = std::chrono::steady_clock::now();
         assistant_time += end - start;
     }
-    printf("\n");
+    std::fprintf(terminal_output, "\n");
     const double assistant_seconds = std::chrono::duration<double>(assistant_time).count();
     if (assistant_seconds > 0) {
-        printf("achieved tok/s: %lf\n",
-               static_cast<double>(assistant_tokens) / assistant_seconds);
+        std::fprintf(terminal_output, "achieved tok/s: %lf\n",
+                     static_cast<double>(assistant_tokens) / assistant_seconds);
+        std::fflush(terminal_output);
     }
     if (capture_file != nullptr) {
         std::fclose(capture_file);
@@ -1357,6 +1362,33 @@ int main(int argc, char* argv[]) {
     Configure config;
     constexpr size_t FAR_ARGC = 1;
     if (argc < 3) error_usage(argc, argv);
+#ifndef _WIN32
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    std::cout.flush();
+    std::fflush(stdout);
+    std::streambuf* terminal_cout = std::cout.rdbuf();
+    const std::ios::fmtflags terminal_cout_flags = std::cout.flags();
+    const int conversation_fd = dup(STDOUT_FILENO);
+    if (conversation_fd < 0) {
+        std::fprintf(stderr, "could not preserve terminal output\n");
+        return 2;
+    }
+    terminal_output = fdopen(conversation_fd, "w");
+    if (terminal_output == nullptr) {
+        close(conversation_fd);
+        std::fprintf(stderr, "could not preserve terminal output\n");
+        return 2;
+    }
+    if (dup2(STDERR_FILENO, STDOUT_FILENO) < 0) {
+        std::fclose(terminal_output);
+        terminal_output = stdout;
+        std::fprintf(stderr, "could not redirect runtime diagnostics\n");
+        return 2;
+    }
+    setvbuf(terminal_output, nullptr, _IONBF, 0);
+    std::cout.rdbuf(std::cerr.rdbuf());
+    std::cout.setf(std::ios::unitbuf);
+#endif
     config.from_file(argv[1]);
     // default parameters
     char* checkpoint_path = NULL;  // e.g. out/model.bin
@@ -1514,6 +1546,15 @@ int main(int argc, char* argv[]) {
     free_tokenizer(&tokenizer);
     free_transformer(&transformer);
     starfish::runtime_destroy();
+#ifndef _WIN32
+    std::cout.flush();
+    std::fflush(stdout);
+    // The runtime can still log from static destructors after main returns.
+    std::fclose(terminal_output);
+    terminal_output = stdout;
+    std::cout.flags(terminal_cout_flags);
+    std::cout.rdbuf(terminal_cout);
+#endif
     return 0;
 }
 #endif

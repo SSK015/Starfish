@@ -45,7 +45,10 @@ build/benchmark/microbenchmarks/nhop_graph "$CONFIG" graph-data
 The script streams the edges and writes `shard-count` plus `edges.0` through
 `edges.7` in this example. Pass the directory as the graph argument. Both
 programs check it against the recorded shard count, including the last shard.
-A dataset must contain at least one edge.
+A dataset must contain at least one edge. BFS prints a compact summary by
+default. Set `NHOP_GRAPH_PROGRESS=1` to show per-shard load and per-percent
+graph-build progress and per-iteration BFS cycle counters. NQ keeps its
+existing progress default.
 
 An existing regular file is read directly, even if it has numbered siblings.
 Existing 32-part datasets can still be opened by passing the common filename

@@ -3,6 +3,15 @@ target_compile_options(test_behavior_group_policy PRIVATE -UNDEBUG)
 add_test(NAME design2_behavior_group_policy COMMAND test_behavior_group_policy)
 set_tests_properties(design2_behavior_group_policy PROPERTIES TIMEOUT 30)
 
+add_executable(test_backup_ranking_policy test_backup_ranking_policy.cpp)
+target_compile_options(test_backup_ranking_policy PRIVATE -UNDEBUG)
+add_test(NAME design1_backup_ranking_policy COMMAND test_backup_ranking_policy)
+set_tests_properties(design1_backup_ranking_policy PROPERTIES TIMEOUT 30)
+
+# Manual two-node RDMA regression. The launcher supplies a live memory endpoint.
+add_executable(test_backup_ranking_rdma test_backup_ranking_rdma.cpp)
+target_link_libraries(test_backup_ranking_rdma PRIVATE ${COMMON_LIBS})
+
 set(DESIGN2_UNIT_ENV
     "FARLIB_SIMPLE_LOCAL_RESIDENT=1;FARLIB_SIMPLE_REGION_HEAT=1;FARLIB_SIMPLE_SIX_GROUPS=1;FARLIB_LIST_ONLY_SIX=1;FARLIB_LIST_ONLY_SIX_GROUPS=0;FARLIB_SIMPLE_HOTCOLD=1;FARLIB_SIMPLE_LOCAL_ROUTING=1;FARLIB_SIMPLE_REMOTE_HOTCOLD=1;FARLIB_SIMPLE_HOTCOLD_RELINK=1;FARLIB_SIMPLE_REGION_BUDGET=adaptive;FARLIB_SIMPLE_REGION_BUDGET_FAST=1;FARLIB_SIMPLE_REGION_HEAT_FAST=1;FARLIB_SIMPLE_REGION_HEAT_INTERVAL_MS=100;FARLIB_SIMPLE_REGION_BUDGET_INTERVAL_MS=100;FARLIB_FIXED_SIX_GROUPS=0;FARLIB_FIXED_SIX_POOLS=0")
 

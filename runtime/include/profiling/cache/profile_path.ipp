@@ -191,11 +191,13 @@ inline void ConcurrentArrayCache::register_live_entry(FarObjectEntry *entry) {
 
 inline void ConcurrentArrayCache::unregister_live_entry(FarObjectEntry *entry) {
   full_population_frequency_tracker.unregister_entry(entry);
+  unregister_ranked_backup_candidate(entry);
 }
 
 inline void ConcurrentArrayCache::move_live_entry(FarObjectEntry *from,
                                                   FarObjectEntry *to) {
   full_population_frequency_tracker.move_entry(from, to);
+  move_ranked_backup_candidate(from, to);
 }
 
 inline const std::string &ConcurrentArrayCache::profiling_method() {

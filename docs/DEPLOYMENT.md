@@ -103,6 +103,29 @@ may require rebuilding locally.
   cache size, process placement, and other traffic on the fabric. Logical endpoint
   count alone does not describe the physical deployment.
 
+## Remote backup ranking
+
+Use `exclusive_cache 1`, `enable_selective_backup 1`, and
+`remote_backup_mode ranked` in the client configuration to enable budgeted
+selection by expected avoided protection work per backup byte. Ranked
+mode fills available capacity and applies scores when fetches compete
+for backup budget. Set `remote_backup_budget_bytes` for an explicit limit,
+or use `remote_backup_budget_pct` to allocate a fraction of remote memory
+(10% by default). Under budget pressure, the runtime considers a bounded,
+sampled set of retained candidates. Budgets up to 64 MiB and exact profiling
+(`logical_object_profile_sample_shift 0`) use a complete candidate index.
+`FARLIB_RUNTIME_DIAGNOSTICS=1` includes the admission and reclaim counters
+in the shutdown report.
+
+`test_backup_ranking_rdma` is a manual RDMA regression. Build it with
+`-DSTARFISH_BUILD_TESTS=ON`, then run it with a live memory endpoint, FT
+disabled, a 16 MiB client cache, and a 16 KiB backup budget. Leave the
+Resident budget at zero and region-based placement disabled. Set
+`logical_object_profile_sample_shift 0` and
+`remote_backup_profile_window_events 1`. The regression checks that a
+higher-ranked fetch takes budget from an existing lower-ranked backup,
+then verifies both payloads after another eviction.
+
 ## Full paper experiments
 
 This maintained repository contains the runtime and applications, not the

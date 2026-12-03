@@ -163,6 +163,10 @@ int main(int argc, char **argv) {
       RemoteObject<Cell> a;
       RemoteObject<Cell> b;
       RemoteObject<Cell> c;
+      std::vector<RemoteObject<Cell>> fanout;
+      fanout.reserve(4);
+      std::vector<RemoteObject<Cell>> flat_padding;
+      flat_padding.reserve(4 * 768);
       {
         starfish::RootDereferenceScope s;
         (void)a.allocate_lite(s, Cell{});
@@ -210,40 +214,68 @@ int main(int argc, char **argv) {
       require(a.has_recompute_recipe(),
               "successful registration did not bind a's recipe");
 
-      bool b_write_blocked = false;
-      bool c_write_blocked = false;
-      {
-        starfish::RootDereferenceScope s;
-        auto b_writer = b.access<true>(s);
-        b_write_blocked = !b_writer.valid();
-        require(a.has_recompute_recipe(),
-                "attempted b write detached a's recipe");
-        auto c_writer = c.access<true>(s);
-        c_write_blocked = !c_writer.valid();
-        require(a.has_recompute_recipe(),
-                "attempted c write detached a's recipe");
-      }
-      require(b_write_blocked && c_write_blocked,
-              "a live recipe did not reject typed writes to b and c");
-
       const size_t pressure_count =
           3 * ((config.client_buffer_size + kPayloadBytes - 1) /
                kPayloadBytes) +
           512;
       std::vector<RemoteObject<PressurePayload>> pressure;
       pressure.reserve(pressure_count);
-      for (size_t i = 0; i < pressure_count; ++i) {
+      auto allocate_pressure = [&](size_t i) {
         pressure.emplace_back();
         starfish::RootDereferenceScope s;
         auto payload = pressure.back().allocate_lite(s);
+        require(payload.valid(), "pressure allocation failed");
         (*payload).value = static_cast<int>(i);
         std::memset((*payload).padding.data(), static_cast<int>(i & 0xff),
                     (*payload).padding.size());
+      };
+      auto allocate_flat_padding = [&](size_t i) {
+        flat_padding.emplace_back();
+        starfish::RootDereferenceScope s;
+        auto payload =
+            flat_padding.back().allocate_lite(s, Cell{static_cast<int>(i)});
+        require(payload.valid(), "flat padding allocation failed");
+        starfish::cache::far_obj_t raw{};
+        raw.size = flat_padding.back().size();
+        raw.obj_id = flat_padding.back().object_id();
+        require(starfish::mark_recomputable(raw),
+                "could not mark flat padding recomputable");
+      };
+
+      for (size_t i = 0; i < 4; ++i) {
+        // Advance the flat allocator with same-size recomputable entries;
+        // normal pressure entries use EC groups and do not spread these flat
+        // recipe outputs across endpoints.
+        for (size_t j = 0; j < 768; ++j)
+          allocate_flat_padding(flat_padding.size());
+        fanout.emplace_back();
+        {
+          starfish::RootDereferenceScope s;
+          auto output = fanout.back().allocate_lite(s, Cell{kExpectedA});
+          require(output.valid(), "could not allocate a dependent output");
+        }
+        {
+          starfish::RootDereferenceScope s;
+          require(s.mark_recomputable(fanout.back(), {b, c}, recompute_a,
+                                      {fanout.back(), b, c}),
+                  "fanout recipe registration failed");
+        }
       }
+      require(a.has_recompute_recipe(),
+              "a's recipe disappeared during fanout registration");
+      for (const auto &output : fanout)
+        require(output.has_recompute_recipe(),
+                "fanout output recipe was not registered");
+      for (size_t i = pressure.size(); i < pressure_count; ++i)
+        allocate_pressure(i);
 
       wait_until_remote(a, "a");
+      for (size_t i = 0; i < flat_padding.size(); ++i)
+        wait_until_remote(flat_padding[i], "flat padding");
       wait_until_remote(b, "b");
       wait_until_remote(c, "c");
+      for (size_t i = 0; i < fanout.size(); ++i)
+        wait_until_remote(fanout[i], "fanout");
       require(a.has_recompute_recipe(),
               "a lost its recipe before failure injection");
       require(recompute_calls.load(std::memory_order_relaxed) == 1,
@@ -254,6 +286,15 @@ int main(int argc, char **argv) {
       const size_t c_endpoint = endpoint_of(config, c.remote_addr());
       require(target_endpoint < 6 && b_endpoint < 6 && c_endpoint < 6,
               "a, b, and c must have remote backing on active endpoints");
+      size_t healthy_fanout = fanout.size();
+      for (size_t i = 0; i < fanout.size(); ++i) {
+        if (endpoint_of(config, fanout[i].remote_addr()) != target_endpoint) {
+          healthy_fanout = i;
+          break;
+        }
+      }
+      require(healthy_fanout < fanout.size(),
+              "fixture needs an evicted dependent on a healthy endpoint");
       const auto [target_addr, target_port] = config.get_endpoint(target_endpoint);
       const auto [b_addr, b_port] = config.get_endpoint(b_endpoint);
       const auto [c_addr, c_port] = config.get_endpoint(c_endpoint);
@@ -263,7 +304,8 @@ int main(int argc, char **argv) {
           " target_endpoint=" + std::to_string(target_endpoint) +
           " target_addr=" + target_addr +
           " target_port=" + target_port +
-          " a_remote=true b_remote=true c_remote=true"
+          " a_remote=true b_remote=true c_remote=true fanout_remote=true"
+          " healthy_fanout=" + std::to_string(healthy_fanout) +
           " b_endpoint=" + std::to_string(b_endpoint) +
           " b_addr=" + b_addr + " b_port=" + b_port +
           " c_endpoint=" + std::to_string(c_endpoint) +
@@ -290,13 +332,66 @@ int main(int argc, char **argv) {
               "the common computation callback did not run exactly once "
               "during recovery");
       require(a.has_recompute_recipe(),
-              "recipe was unexpectedly lost before the mutation check");
+              "recipe was unexpectedly lost before the input-mutation check");
       const auto after_restore =
           starfish::Cache::get_default()->recomputable_stats();
       require(after_restore.restored == before_fault.restored + 1,
               "runtime did not record exactly one recipe recovery");
       require(after_restore.failures == before_fault.failures,
               "runtime reported a failed recipe recovery");
+
+      const size_t callbacks_before_input_write =
+          recompute_calls.load(std::memory_order_relaxed);
+      bool b_write_protected_outputs = false;
+      {
+        starfish::RootDereferenceScope s;
+        auto writable_b = b.access<true>(s);
+        require(writable_b.valid(),
+                "b input write did not pass after protecting dependents");
+        b_write_protected_outputs = !a.has_recompute_recipe();
+        for (const auto &output : fanout) {
+          b_write_protected_outputs =
+              b_write_protected_outputs && !output.has_recompute_recipe() &&
+              output.is_remote() && output.has_ec_backing();
+        }
+        require(b_write_protected_outputs,
+                "b writer proceeded before every evicted dependent had "
+                "committed an EC backing");
+        writable_b->value = kInputB + 1;
+      }
+      require(!a.has_recompute_recipe(),
+              "b mutation left a's stale recipe attached");
+
+      int preserved_a = 0;
+      {
+        starfish::RootDereferenceScope s;
+        auto value = a.access(s);
+        require(value.valid(), "could not read resident dependent a");
+        preserved_a = value->value;
+      }
+      require(preserved_a == kExpectedA,
+              "mutating b changed the already-resident a output");
+      for (const auto &output : fanout) {
+        starfish::RootDereferenceScope s;
+        auto value = output.access(s);
+        require(value.valid() && value->value == kExpectedA,
+                "mutating b changed an EC-protected dependent output");
+      }
+      const size_t callbacks_after_input_write =
+          recompute_calls.load(std::memory_order_relaxed);
+      const size_t expected_input_write_callbacks =
+          callbacks_before_input_write + fanout.size();
+      require(callbacks_after_input_write ==
+                  expected_input_write_callbacks,
+              "fanout replay count expected=" +
+                  std::to_string(expected_input_write_callbacks) +
+                  " actual=" +
+                  std::to_string(callbacks_after_input_write));
+
+      const auto after_input_write =
+          starfish::Cache::get_default()->recomputable_stats();
+      require(after_input_write.failures == before_fault.failures,
+              "runtime reported a failure while protecting input dependents");
 
       {
         starfish::RootDereferenceScope s;
@@ -305,8 +400,6 @@ int main(int argc, char **argv) {
                 "could not acquire mutable access to restored a");
         mutated->value = kMutatedA;
       }
-      require(!a.has_recompute_recipe(),
-              "mutation left the old recipe attached");
 
       size_t pressure_reads = 0;
       size_t checksum = 0;
@@ -334,34 +427,21 @@ int main(int argc, char **argv) {
               "EC readback did not preserve the mutated a value");
       require(!a.has_recompute_recipe(),
               "old recipe reappeared after ordinary remote readback");
-      require(recompute_calls.load(std::memory_order_relaxed) == 2,
+      require(recompute_calls.load(std::memory_order_relaxed) ==
+                  callbacks_after_input_write,
               "old recipe callback ran again after mutation and re-eviction");
       const auto after_test =
           starfish::Cache::get_default()->recomputable_stats();
-      require(after_test.restored == after_restore.restored,
-              "ordinary readback unexpectedly reran recipe recovery");
+      require(after_test.restored == after_input_write.restored,
+              "ordinary EC readback unexpectedly reran recipe recovery");
       require(after_test.failures == before_fault.failures,
               "runtime reported a recovery failure during the fixture");
-
-      bool b_write_released = false;
-      {
-        starfish::RootDereferenceScope s;
-        auto writable_b = b.access<true>(s);
-        b_write_released = writable_b.valid();
-        require(b_write_released,
-                "b remained write-protected after a's recipe was detached");
-        writable_b->value = kInputB + 1;
-      }
       {
         starfish::RootDereferenceScope s;
         auto read_b = b.access(s);
         require(read_b.valid() && read_b->value == kInputB + 1,
-                "b did not retain its post-detachment write");
+                "b did not retain its post-protection write");
       }
-      require(!a.has_recompute_recipe(),
-              "b write unexpectedly restored a's stale recipe");
-      require(recompute_calls.load(std::memory_order_relaxed) == 2,
-              "old callback ran during the post-detachment b write");
 
       std::cout << "paper_object_recovery_result status=pass"
                 << " recipe_restored="
@@ -374,9 +454,10 @@ int main(int argc, char **argv) {
                 << " old_recipe_replays_after_mutation=0"
                 << " mark_with_live_writer_rejected="
                 << (mark_with_live_writer_rejected ? "true" : "false")
-                << " b_write_blocked=" << (b_write_blocked ? "true" : "false")
-                << " c_write_blocked=" << (c_write_blocked ? "true" : "false")
-                << " b_write_released=" << (b_write_released ? "true" : "false")
+                << " input_write_protected_outputs="
+                << (b_write_protected_outputs ? "true" : "false")
+                << " fanout_outputs=" << fanout.size()
+                << " healthy_fanout=" << healthy_fanout
                 << " runtime_failures="
                 << after_test.failures - before_fault.failures << "\n";
     }

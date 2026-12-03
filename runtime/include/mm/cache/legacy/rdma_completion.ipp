@@ -160,7 +160,7 @@ retry:
     const bool placement_allows_backup =
         local_placement_allows_remote_backup(entry);
     if (retain_backup && (lock_state.dirty || !placement_allows_backup)) {
-      entry.set_remote_backup_reservation(false);
+      update_remote_backup_reservation(entry, false, obj.size);
       release_remote_backup_budget(obj.size);
       if (lock_state.dirty) {
         profile::count_remote_backup_invalidated(obj.size);
@@ -172,10 +172,10 @@ retry:
     } else if (!retain_backup && !lock_state.dirty && placement_allows_backup &&
                selective_backup_enabled() && !segmented_backup_enabled()) {
       retain_backup = try_reserve_remote_backup(obj.size);
-      entry.set_remote_backup_reservation(retain_backup);
+      update_remote_backup_reservation(entry, retain_backup, obj.size);
     }
     if (!retain_backup) {
-      entry.set_remote_backup_reservation(false);
+      update_remote_backup_reservation(entry, false, obj.size);
       entry.set_remote_invalid();
     }
 

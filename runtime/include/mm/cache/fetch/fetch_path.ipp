@@ -75,7 +75,7 @@ retry:
           entry, obj.size, local_ptr, placement);
       auto client_idx = rdma::thread_info.thread_id;
       entry.set_client_idx(client_idx);
-      entry.set_remote_backup_reservation(placement.backup_reserved);
+      update_remote_backup_reservation(entry, placement.backup_reserved, obj.size);
       assert(entry.local_addr());
       record_backup_group_fetch(obj.size);
       record_logical_object_fetch(entry, obj.size, actual_fetch_placement);
@@ -273,7 +273,7 @@ retry:
       assert(entry.local_addr());
       auto client_idx = rdma::thread_info.thread_id;
       entry.set_client_idx(client_idx);
-      entry.set_remote_backup_reservation(placement.backup_reserved);
+      update_remote_backup_reservation(entry, placement.backup_reserved, obj.size);
       record_backup_group_fetch(obj.size);
       record_logical_object_fetch(entry, obj.size, actual_fetch_placement);
       if constexpr (!Mut) {
