@@ -48,8 +48,11 @@ Authors of the C++ code:
 */
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <numeric>
+#include <sstream>
 #include <thread>
 
 #include "mm/cache/cache.hpp"
@@ -1651,7 +1654,90 @@ static void mg3P_caller(DoubleVec& u, DoubleVec& v, DoubleVec& r, double a[4],
     psinv_caller(r, u, n1, n2, n3, c, k, 0, 0);
 }
 
-void do_work(void* /* arg */) {
+static bool load_mg_input(const char* explicit_path, int& nit, char& class_npb) {
+    const char* path = explicit_path != nullptr ? explicit_path : "mg.input";
+    std::error_code error;
+    const auto status = std::filesystem::status(path, error);
+    const bool use_defaults =
+        explicit_path == nullptr && error == std::errc::no_such_file_or_directory;
+    const auto fail = [&](const char* reason) {
+        std::fprintf(stderr, "MG input '%s': %s\n", path, reason);
+        return false;
+    };
+
+    if (use_defaults) {
+        lt = LT_DEFAULT;
+        nit = NIT_DEFAULT;
+        nx[lt] = NX_DEFAULT;
+        ny[lt] = NY_DEFAULT;
+        nz[lt] = NZ_DEFAULT;
+        for (int i = 0; i < 8; ++i) debug_vec[i] = DEBUG_DEFAULT;
+    } else {
+        if (error) return fail(error.message().c_str());
+        if (!std::filesystem::is_regular_file(status))
+            return fail("expected a regular file");
+        std::ifstream input(path);
+        if (!input) return fail("cannot open file");
+        const auto read_line = [&](auto&... fields) {
+            std::string line;
+            if (!std::getline(input >> std::ws, line)) return false;
+            std::istringstream row(line);
+            return static_cast<bool>((row >> ... >> fields));
+        };
+
+        int x, y, z;
+        if (!read_line(lt) || !read_line(x, y, z) || !read_line(nit))
+            return fail("expected the level count, three grid dimensions, and iteration count");
+        if (lt < 2 || lt > static_cast<int>(LT_DEFAULT))
+            return fail("level count is outside the supported range");
+        const int coarsening = 1 << (lt - 1);
+        const auto valid_dimension = [&](int size, int max) {
+            return size >= coarsening && size <= max && size % coarsening == 0;
+        };
+        if (!valid_dimension(x, 1 << NDIM1) || !valid_dimension(y, 1 << NDIM2) ||
+            !valid_dimension(z, 1 << NDIM3))
+            return fail("grid dimensions exceed the compiled limits or cannot be coarsened");
+        if (nit < 1) return fail("iteration count must be positive");
+        for (int i = 0; i < 8; ++i) {
+            if (!(input >> debug_vec[i])) return fail("expected eight debug integers");
+        }
+        nx[lt] = x;
+        ny[lt] = y;
+        nz[lt] = z;
+    }
+
+    if (nx[lt] != ny[lt] || nx[lt] != nz[lt] || nx[lt] != (1 << lt)) {
+        class_npb = 'U';
+    } else if (nx[lt] == 32 && nit == 4) {
+        class_npb = 'S';
+    } else if (nx[lt] == 128 && nit == 4) {
+        class_npb = 'W';
+    } else if (nx[lt] == 256 && nit == 4) {
+        class_npb = 'A';
+    } else if (nx[lt] == 256 && nit == 20) {
+        class_npb = 'B';
+    } else if (nx[lt] == 512 && nit == 20) {
+        class_npb = 'C';
+    } else if (nx[lt] == 1024 && nit == 50) {
+        class_npb = 'D';
+    } else if (nx[lt] == 2048 && nit == 50) {
+        class_npb = 'E';
+    } else {
+        class_npb = 'U';
+    }
+
+    std::printf(" MG workload from %s: %dx%dx%d, %d iterations, %d levels\n",
+                use_defaults ? "compiled defaults" : path,
+                nx[lt], ny[lt], nz[lt], nit, lt);
+    if (class_npb == 'U') {
+        std::puts(" Custom workload (class U). NPB reference verification is unavailable.");
+    } else {
+        std::printf(" NPB Class %c. Reference verification will run.\n", class_npb);
+    }
+    return true;
+}
+
+static void do_work(int nit, char class_npb) {
 #if defined(DO_NOT_ALLOCATE_ARRAYS_WITH_DYNAMIC_MEMORY_AND_AS_SINGLE_DIMENSION)
     printf(
         " DO_NOT_ALLOCATE_ARRAYS_WITH_DYNAMIC_MEMORY_AND_AS_SINGLE_"
@@ -1670,10 +1756,9 @@ void do_work(void* /* arg */) {
     double a[4], c[4];
 
     double rnm2, rnmu, epsilon;
-    int n1, n2, n3, nit;
+    int n1, n2, n3;
     double nn, verify_value, err;
     boolean verified;
-    char class_npb;
 
     int i;
     char* t_names[T_LAST];
@@ -1701,62 +1786,6 @@ void do_work(void* /* arg */) {
     t_names[T_INTERP] = (char*)"interp";
     t_names[T_NORM2] = (char*)"norm2";
     t_names[T_COMM3] = (char*)"comm3";
-    FILE* fp = fopen("mg.input", "r");
-    if (fp != NULL) {
-        printf(" Reading from input file mg.input\n");
-        if (fscanf(fp, "%d", &lt) != 1) {
-            printf(" Error in reading elements\n");
-            exit(1);
-        }
-        while (fgetc(fp) != '\n');
-        if (fscanf(fp, "%d%d%d", &nx[lt], &ny[lt], &nz[lt]) != 3) {
-            printf(" Error in reading elements\n");
-            exit(1);
-        }
-        while (fgetc(fp) != '\n');
-        if (fscanf(fp, "%d", &nit) != 1) {
-            printf(" Error in reading elements\n");
-            exit(1);
-        }
-        while (fgetc(fp) != '\n');
-        for (i = 0; i <= 7; i++) {
-            if (fscanf(fp, "%d", &debug_vec[i]) != 1) {
-                printf(" Error in reading elements\n");
-                exit(1);
-            }
-        }
-        fclose(fp);
-    } else {
-        printf(" No input file. Using compiled defaults\n");
-        lt = LT_DEFAULT;
-        nit = NIT_DEFAULT;
-        nx[lt] = NX_DEFAULT;
-        ny[lt] = NY_DEFAULT;
-        nz[lt] = NZ_DEFAULT;
-        for (i = 0; i <= 7; i++) {
-            debug_vec[i] = DEBUG_DEFAULT;
-        }
-    }
-
-    if ((nx[lt] != ny[lt]) || (nx[lt] != nz[lt])) {
-        class_npb = 'U';
-    } else if (nx[lt] == 32 && nit == 4) {
-        class_npb = 'S';
-    } else if (nx[lt] == 128 && nit == 4) {
-        class_npb = 'W';
-    } else if (nx[lt] == 256 && nit == 4) {
-        class_npb = 'A';
-    } else if (nx[lt] == 256 && nit == 20) {
-        class_npb = 'B';
-    } else if (nx[lt] == 512 && nit == 20) {
-        class_npb = 'C';
-    } else if (nx[lt] == 1024 && nit == 50) {
-        class_npb = 'D';
-    } else if (nx[lt] == 2048 && nit == 50) {
-        class_npb = 'E';
-    } else {
-        class_npb = 'U';
-    }
 
     /*
      * ---------------------------------------------------------------------
@@ -2154,18 +2183,22 @@ static void setup(int* n1, int* n2, int* n3, int k) {
 }
 
 int main(int argc, char** argv) {
-#ifdef STARFISH_MG_RUNTIME
-    // Set once before any runtime/server workers start, never via environment.
-    starfish::cache::ec_split::mg_optimizations_enabled = true;
-#endif
     starfish::rdma::Configure config;
+    int nit;
+    char class_npb;
 #ifndef STANDALONE
-    if (argc != 2) {
-        std::cout << "usage: " << argv[0] << " <configure file>" << std::endl;
-        return -1;
+    if (argc < 2 || argc > 3) {
+        std::cerr << "Usage: " << argv[0] << " <config> [mg.input]" << std::endl;
+        return 2;
     }
+    if (!load_mg_input(argc == 3 ? argv[2] : nullptr, nit, class_npb)) return 2;
     config.from_file(argv[1]);
 #else
+    if (argc > 2) {
+        std::cerr << "Usage: " << argv[0] << " [mg.input]" << std::endl;
+        return 2;
+    }
+    if (!load_mg_input(argc == 2 ? argv[1] : nullptr, nit, class_npb)) return 2;
     WARN("STANDALONE MODE");
     config.server_addr = "127.0.0.1";
     config.server_port = "1234";
@@ -2183,7 +2216,7 @@ int main(int argc, char** argv) {
            DoubleVec::GROUP_SIZE * sizeof(double), DoubleVec::GROUP_SIZE);
 #endif
     starfish::runtime_init(config);
-    do_work(nullptr);
+    do_work(nit, class_npb);
     fflush(stdout);
     starfish::runtime_quiesce_cache();
     u_vec.clear();

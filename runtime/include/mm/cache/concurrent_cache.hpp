@@ -3837,12 +3837,10 @@ class ConcurrentArrayCache {
         total += size_class_builder->pending_count();
         total += size_class_builder->group_open() ? 1 : 0;
       }
-      if (ec_split::mg_optimizations_enabled) {
-        if (ec_split_builder) total += ec_split_builder->pending_count();
-        // Also flush accounting for an exactly consumed group batch.
-        total += ec_split_group_batch.count;
-        if (ec_split_group_batch_refills != 0) ++total;
-      }
+      if (ec_split_builder) total += ec_split_builder->pending_count();
+      // Include only split write state owned by this worker.
+      total += ec_split_group_batch.count;
+      if (ec_split_group_batch_refills != 0) ++total;
       return total;
     }
   };
@@ -5011,8 +5009,7 @@ class ConcurrentArrayCache {
     ec_batch_diag_report("cache_dtor_begin");
     ec_read_recovery_diag_report("cache_dtor_begin");
     quiesce_background_evacuation();
-    if (ec_split::mg_optimizations_enabled &&
-        ::starfish::get_config().is_ec_batch_mode()) {
+    if (::starfish::get_config().is_ec_batch_mode()) {
       const auto groups =
           ec_split_group_batch_groups_.load(std::memory_order_relaxed);
       const auto consumed =

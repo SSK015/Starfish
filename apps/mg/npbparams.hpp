@@ -1,11 +1,6 @@
 #pragma once
 #include <cstdint>
-/* CLASS = C */
-/*
-  c  This file is generated automatically by the setparams utility.
-  c  It sets the number of processors and the class_npb of the NPB
-  c  in this directory. Do not modify it by hand.
- */
+// Starfish custom workload and compiled grid limits.
 constexpr uint64_t NX_DEFAULT = 1024;
 constexpr uint64_t NY_DEFAULT = 1024;
 constexpr uint64_t NZ_DEFAULT = 1024;

@@ -121,7 +121,6 @@ namespace starfish::cache {
 // submission remains the exact default/control. Values in (1, 32] are
 // accepted for diagnostics; the experiment uses 0 and 32.
 inline size_t ec_split_write_batch_limit() {
-  if (!ec_split::mg_optimizations_enabled) return 0;
   static const size_t limit = [] {
     const char *value = std::getenv("FARLIB_EC_SPLIT_WRITE_BATCH");
     if (value == nullptr || *value == '\0') return size_t{0};
@@ -138,7 +137,6 @@ inline size_t ec_split_write_batch_limit() {
 // write batch: only the bounded values 0 and 8 are accepted, and the value is
 // sampled once so the scalar default remains the exact control path.
 inline size_t ec_split_group_batch_limit() {
-  if (!ec_split::mg_optimizations_enabled) return 0;
   static const size_t limit = [] {
     if (::starfish::get_config().ft_background_rebuild) return size_t{0};
     const char *value = std::getenv("FARLIB_EC_SPLIT_GROUP_BATCH");
@@ -353,7 +351,11 @@ inline void ConcurrentArrayCache::ec_batch_diag_report(const char *where) {
             << " bank_init_count=" << ec_persistent_owner_count_
             << " bank_in_use="
             << (ec_direct_bank_ ? ec_direct_bank_->in_use() : 0) << std::endl;
-  if (ec_split::mg_optimizations_enabled) {
+  const bool split_policy_enabled =
+      ec_split::direct_read_enabled() || ec_split::direct_write_enabled() ||
+      ec_split_write_batch_limit() != 0 || ec_split_group_batch_limit() != 0;
+  if (ec_split_groups_staged_.load(std::memory_order_relaxed) != 0 ||
+      split_policy_enabled) {
     std::cout << "ec_split direct_write [" << where
               << "] enabled=" << (ec_split::direct_write_enabled() ? 1 : 0)
               << " staged="
@@ -688,7 +690,7 @@ inline void ConcurrentArrayCache::account_ec_worker_builder(
 inline size_t ConcurrentArrayCache::post_ec_batch_pending(
     EvictBufferSet &buffers, size_t client_idx, size_t qp_idx) {
   size_t groups = 0;
-  if (ec_split::mg_optimizations_enabled && buffers.ec_split_builder)
+  if (buffers.ec_split_builder)
     groups += post_ec_split_pending(buffers, client_idx, qp_idx);
   if (buffers.size_class_builder)
     return groups + post_ec_pending_impl(buffers, *buffers.size_class_builder,
@@ -1155,8 +1157,7 @@ inline bool ConcurrentArrayCache::stage_ec_size_class_object(
 inline bool ConcurrentArrayCache::stage_ec_split_object(
     EvictBufferSet &buffers, void *local_addr, size_t size,
     FarObjectEntry *entry, uint32_t behavior_group, bool direct_split_write) {
-  auto *breakdown =
-      ec_split::mg_optimizations_enabled ? buffers.breakdown : nullptr;
+  auto *breakdown = buffers.breakdown;
   const auto release_direct_source = [&] {
     if (!direct_split_write || local_addr == nullptr) return;
     auto *block =
@@ -1444,8 +1445,9 @@ inline void ConcurrentArrayCache::flush_ec_batch_groups(
         (void)ec_batch_poll_all_cqs_once();
     }
   };
-  if (ec_split::mg_optimizations_enabled) {
-    flush_split_builder();
+  if (buffers->ec_split_builder) flush_split_builder();
+  if (buffers->ec_split_group_batch.count != 0 ||
+      buffers->ec_split_group_batch_refills != 0) {
     release_ec_split_group_batch(*buffers);
   }
   if (buffers->size_class_builder)

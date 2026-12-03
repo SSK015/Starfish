@@ -176,7 +176,7 @@ variable alone does not select an external checkout. See
 | --- | --- |
 | [Llama 2 chat demo](apps/llama/README.md) (`apps/llama/`) | `run_chat_far` |
 | [BFS](apps/graph_input/README.md) (`apps/bfs/`) | `gapbs_bfs_chunked` |
-| `apps/mg/` | `mg` |
+| [MG](apps/mg/README.md) | `mg` |
 | [Wordcount](apps/wordcount/README.md) | `wordcount_native`, `wordcount_far`, `wordcount_recipes`, `word_length_stats` |
 | [NQ](apps/graph_input/README.md) (`apps/nq/`) | `nhop_graph` |
 | `apps/kvs/` | `kvs_throughput` |

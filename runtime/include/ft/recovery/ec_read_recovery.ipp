@@ -1183,7 +1183,7 @@ inline void ConcurrentArrayCache::ec_read_recovery_diag_report(
               << " completions=" << ld(ec_recovery_completions_)
               << " split_read_posts=" << ld(ec_split_read_posts_)
               << " split_read_completions=" << ld(ec_split_read_completions_);
-    if (ec_split::mg_optimizations_enabled) {
+    if (ec_split_read_posts_.load(std::memory_order_relaxed) != 0) {
       formatted << " split_direct_read_enabled="
                 << (ec_split::direct_read_enabled() ? 1 : 0)
                 << " split_direct_read_posts="

@@ -33,13 +33,8 @@ inline constexpr size_t fragment_size(size_t object_bytes) noexcept {
   return object_bytes / kDataSlots + (object_bytes % kDataSlots == 0 ? 0 : 1);
 }
 
-// Application identity, not an environment switch. Only Starfish's MG main
-// sets this before starting workers; all TUs share the same inline variable.
-inline bool mg_optimizations_enabled = false;
-
-// The MG runner additionally selects each optimization explicitly.
+// Direct-access policies apply to any configured EC-split object layout.
 inline bool direct_read_enabled() noexcept {
-  if (!mg_optimizations_enabled) return false;
   static const bool enabled = [] {
     const char *value = std::getenv("FARLIB_EC_SPLIT_DIRECT_READ");
     return value != nullptr && std::strcmp(value, "1") == 0;
@@ -51,7 +46,6 @@ inline bool direct_read_enabled() noexcept {
 // every data fragment must have the same logical length, so the original object
 // can be used as four RDMA sources without reading beyond its end.
 inline bool direct_write_enabled() noexcept {
-  if (!mg_optimizations_enabled) return false;
   static const bool enabled = [] {
     const char *value = std::getenv("FARLIB_EC_SPLIT_DIRECT_WRITE");
     return value != nullptr && std::strcmp(value, "1") == 0;
