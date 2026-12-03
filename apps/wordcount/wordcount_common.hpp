@@ -20,6 +20,8 @@
 #include <vector>
 #include <unistd.h>
 
+#include "wordcount_limits.hpp"
+
 #include "mm/allocator/region_remote_allocator.hpp"
 #include "mm/cache/cache.hpp"
 #include "data_structure/concurrent_hashmap.hpp"
@@ -32,7 +34,6 @@
 
 namespace starfish::wordcount {
 
-constexpr size_t kMaxWordBytes = 512;
 constexpr size_t kGlobalLockCount = 4096;
 
 struct MappedFile {

@@ -2186,25 +2186,19 @@ int main(int argc, char** argv) {
     starfish::rdma::Configure config;
     int nit;
     char class_npb;
-#ifndef STANDALONE
     if (argc < 2 || argc > 3) {
         std::cerr << "Usage: " << argv[0] << " <config> [mg.input]" << std::endl;
         return 2;
     }
     if (!load_mg_input(argc == 3 ? argv[2] : nullptr, nit, class_npb)) return 2;
     config.from_file(argv[1]);
-#else
-    if (argc > 2) {
-        std::cerr << "Usage: " << argv[0] << " [mg.input]" << std::endl;
+#ifdef STANDALONE
+    if (config.server_count != 1) {
+        std::cerr << "STANDALONE requires server_count=1 in the config file"
+                  << std::endl;
         return 2;
     }
-    if (!load_mg_input(argc == 2 ? argv[1] : nullptr, nit, class_npb)) return 2;
     WARN("STANDALONE MODE");
-    config.server_addr = "127.0.0.1";
-    config.server_port = "1234";
-    config.server_buffer_size = 1024L * 1024 * 1024 * 64;
-    config.client_buffer_size = 64 * 1024 * 1024 * 1024L;
-    config.evict_batch_size = 64 * 1024;
     Server server(config);
     std::thread server_thread([&server] { server.start(); });
 #endif

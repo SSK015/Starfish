@@ -18,6 +18,8 @@
 #include <vector>
 #include <unistd.h>
 
+#include "wordcount_limits.hpp"
+
 namespace {
 
 using CountMap = std::unordered_map<std::string, uint64_t>;
@@ -223,7 +225,9 @@ int main(int argc, char **argv) {
         if (argc >= 5) {
             top_k = parse_size_arg(argv[4], "top_k");
         }
-        size_t max_word_bytes = env_size("WORDCOUNT_MAX_WORD_BYTES", 0);
+        size_t max_word_bytes = env_size(
+            "WORDCOUNT_MAX_WORD_BYTES",
+            starfish::wordcount::kMaxWordBytes);
         if (threads == 0) {
             throw std::runtime_error("threads must be > 0");
         }

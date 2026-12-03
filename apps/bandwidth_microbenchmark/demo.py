@@ -15,7 +15,7 @@ import sys
 import tempfile
 
 from demo_results import summarize
-from demo_topology import choose_cpus, get_port
+from demo_topology import choose_worker_pools, get_port
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -36,6 +36,10 @@ def arguments():
         if role == "client":
             sub.add_argument("--allow-cross-numa", action="store_true",
                              help="allow application workers on another NUMA node when needed")
+            sub.add_argument("--app-cores", type=int, help="application workers (default: auto, up to 24)")
+            sub.add_argument("--background-cores", type=int,
+                             help="background workers including mark workers (default: auto, up to 10)")
+            sub.add_argument("--mark-cores", type=int, help="mark workers in the background pool (default: auto)")
             sub.add_argument("--rounds", type=int, default=2, help="number of benchmark processes (default: 2)")
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
@@ -84,9 +88,6 @@ def check_memory(role, node, config):
         if free < units:
             raise ValueError(f"NUMA node {node} has {free} free 2 MiB HugePages; {units} required. "
                              f"Ask your administrator to reserve {units - free} additional pages at {pages}.")
-        gid = int(Path("/proc/sys/vm/hugetlb_shm_group").read_text())
-        if not ipc_lock and gid not in [os.getegid()] + os.getgroups():
-            raise ValueError(f"client needs HugePage access via hugetlb_shm_group (GID {gid}) or CAP_IPC_LOCK")
 
 
 def build_target(build, target):
@@ -124,15 +125,14 @@ def client_settings(app, bg, out):
         "FARLIB_INCLUSIVE_RECLAIM_DIAG": "1",  # Separate trace file per stage.
         "FARLIB_ROUND_GAP_TRACE": "1",
         "OBJECT_WAIT_TRACE": str(out / "round-gap.tsv"),
-        "OBJECT_SIZE_FORMAL_FIBRES": "48",
     }
 
 
 def report(results, rate, device, port, run):
     stages = []
     print("\n Fibres   Direction   RDMA payload   % of link    M accesses/s")
-    for index, fibres in enumerate((24, 48, 72)):
-        samples = [result["stages"][index] for result in results]
+    for samples in zip(*(result["stages"] for result in results)):
+        fibres = samples[0]["fibres"]
         seconds = sum(s["elapsed_s"] for s in samples)
         read = 8e-9 * sum(s["read_bytes"] for s in samples) / seconds
         write = 8e-9 * sum(s["write_bytes"] for s in samples) / seconds
@@ -145,10 +145,10 @@ def report(results, rate, device, port, run):
                            percent_of_link=percent, accesses_per_second=accesses))
         print(f"{fibres:7}   {direction:>9}   {payload:6.2f} Gbit/s   {percent:6.1f}%    {accesses/1e6:10.3f}")
     primary = stages[1]
-    print(f"\n48 fibres: {primary['payload_gbps']:.2f} Gbit/s {primary['direction']} payload"
+    print(f"\n{primary['fibres']} fibres: {primary['payload_gbps']:.2f} Gbit/s {primary['direction']} payload"
           f" / {rate:g} Gbit/s link = {primary['percent_of_link']:.1f}%")
     summary = dict(device=device, ib_port=port, link_gbps=rate, rounds=len(results),
-                   primary_fibres=48, stages=stages)
+                   primary_fibres=primary["fibres"], stages=stages)
     (run / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(f"Results: {run / 'summary.json'}")
 
@@ -163,7 +163,10 @@ def main():
     config = dict(line.split() for line in base_config.splitlines() if line and not line.startswith("#"))
     check_memory(args.role, node, config)
     if args.role == "client":
-        app, bg = choose_cpus(node, args.allow_cross_numa)
+        app, bg, marks = choose_worker_pools(
+            node, args.allow_cross_numa, app_count=args.app_cores,
+            background_count=args.background_cores, mark_count=args.mark_cores)
+        config.update(max_thread_cnt=len(app), evacuate_thread_cnt=len(bg), mark_thread_cnt=marks)
     target = "server" if args.role == "server" else "bandwidth_microbenchmark"
     build = args.build_dir.resolve()
     binary = build_target(build, target)
@@ -171,8 +174,8 @@ def main():
     parent.mkdir(parents=True, exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix="bandwidth-" + args.role + "-", dir=parent))
     site = run / "site.config"
-    site.write_text(base_config + f"server_addr {address}\nserver_port {args.port}\n"
-                    f"ib_device_name {device}\nib_port {port}\n")
+    config.update(server_addr=address, server_port=args.port, ib_device_name=device, ib_port=port)
+    site.write_text("".join(f"{key} {value}\n" for key, value in config.items()))
     print(f"{args.role}: {device} port {port}, {rate:g} Gbit/s, NUMA node {node}. Files: {run}", flush=True)
     env = {
         k: v for k, v in os.environ.items()
@@ -187,7 +190,7 @@ def main():
         os.execvpe(cmd[0], cmd, env)
 
     prefix += ["--physcpubind=" + ",".join(map(str, app + bg))]
-    print(f"Application CPUs: {app}\nBackground CPUs: {bg}", flush=True)
+    print(f"Application CPUs: {app}\nBackground CPUs: {bg} ({marks} mark workers)", flush=True)
     results = []
     for idx in range(1, args.rounds + 1):
         out = run / f"round-{idx}"
@@ -200,12 +203,12 @@ def main():
         with log_path.open("w") as log:
             subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, cwd=out,
                            env={**env, **settings}, timeout=600, check=True)
-        result = summarize(log_path, rate)
+        result = summarize(log_path, rate, len(app), marks, len(bg) - marks)
         results.append(result)
         (out / "result.json").write_text(json.dumps(result, indent=2) + "\n")
         primary = result["primary"]
         direction = "READ" if primary["read_gbps"] >= primary["write_gbps"] else "WRITE"
-        print(f"  48 fibres: {result['peak_direction_gbps']:.2f} Gbit/s {direction} payload", flush=True)
+        print(f"  {primary['fibres']} fibres: {result['peak_direction_gbps']:.2f} Gbit/s {direction} payload", flush=True)
     report(results, rate, device, port, run)
 
 

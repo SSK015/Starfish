@@ -39,14 +39,27 @@ addresses in your deployment. For a multi-endpoint client configuration,
 hosts. Set `server_addrs` and `server_ports` to comma-separated lists of that
 length, in matching order. Do not repeat an identical address/port pair.
 
-Start each memory-server process with a **single-endpoint configuration**:
+On the memory machine, set `MEMORY_ADDRESS` to its reachable address,
+`PORT` to a free listening port, `REMOTE_BYTES` to the capacity of this
+endpoint in bytes, and `IB_DEVICE` and `IB_PORT` to the local active InfiniBand
+device and port. Generate a single-endpoint config and start the service.
 
 ```bash
-# Run on the memory machine; each file specifies its own server_addr/server_port.
-./build/server /path/to/server-0.config
-# In another session:
-./build/server /path/to/server-1.config
+mkdir -p run
+config="run/server-${PORT}.config"
+cat > "$config" <<EOF
+server_count 1
+server_addr ${MEMORY_ADDRESS}
+server_port ${PORT}
+server_buffer_size ${REMOTE_BYTES}
+ib_device_name ${IB_DEVICE}
+ib_port ${IB_PORT}
+EOF
+./build/server "$config"
 ```
+
+Repeat in a separate session with a different `PORT` for each additional
+endpoint.
 
 The executable accepts one configuration-file argument; there is no positional
 port argument. Use a different config file for each process. This also avoids

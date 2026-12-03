@@ -88,7 +88,8 @@ int run_wordcount_job(int argc, char **argv,
         }
 
         size_t threads = std::min<size_t>(
-            env_size("FARLIB_WORDCOUNT_THREADS", 24), config.max_thread_cnt);
+            env_size("FARLIB_WORDCOUNT_THREADS", config.max_thread_cnt),
+            config.max_thread_cnt);
         if (argc >= 4) {
             threads = std::min(parse_size_arg(argv[3], "threads"),
                                static_cast<size_t>(config.max_thread_cnt));

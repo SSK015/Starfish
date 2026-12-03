@@ -27,12 +27,11 @@ Building on each host keeps the executables compatible with its system libraries
 | Host | Resources for this demo |
 | --- | --- |
 | Memory | One active InfiniBand port and at least 30,475,288,576 bytes of lockable RAM on its NUMA node, plus OS headroom. |
-| Compute | One active InfiniBand port, 24 application cores and 10 separate background cores. Reserve 2,626 **2 MiB HugePages** on the NIC's NUMA node and allow at least 5,507,121,152 bytes of locked memory. Leave RAM for metadata and the OS. |
+| Compute | One active InfiniBand port and at least three allowed physical cores for the application and background pools. Reserve 2,626 **2 MiB HugePages** on the NIC's NUMA node and allow at least 5,507,121,152 bytes of locked memory. Leave RAM for metadata and the OS. |
 
-Check `ulimit -l` on both hosts (reported in KiB). On the compute host, the
-runner also needs HugePage access through the system's `hugetlb_shm_group` or
-`CAP_IPC_LOCK`. If pages are missing, the launcher prints the NUMA node and
-number of additional pages needed. See the [deployment guide](../../docs/DEPLOYMENT.md#memory-permissions-and-nic-selection).
+Check `ulimit -l` on both hosts (reported in KiB). If pages are missing, the
+launcher prints the NUMA node and number of additional pages needed. The
+kernel controls access to anonymous HugePages on the compute host. See the [deployment guide](../../docs/DEPLOYMENT.md#memory-permissions-and-nic-selection).
 
 **1. On the memory host**, start the service and leave it running. Replace
 `192.0.2.10` with this host's IPv4 address reachable from the compute host.
@@ -48,11 +47,17 @@ python3 apps/bandwidth_microbenchmark/demo.py server 192.0.2.10
 python3 apps/bandwidth_microbenchmark/demo.py client 192.0.2.10
 ```
 
-The client first looks for 34 distinct physical cores on the NIC's NUMA node.
-On a dual-socket host with fewer local cores, pass `--allow-cross-numa` to
-permit application workers on the other socket. The ten background cores and
-the client buffer stay on the NIC's node. This was the reference layout.
-Inspect the printed CPU lists before comparing machines.
+The client sizes the two worker pools from its allowed physical cores on the
+NIC's NUMA node. It uses the reference allocation of 24 application workers
+and 10 background workers, including 6 mark workers, when those cores are
+available. On smaller CPU sets it scales the pools down. Background workers
+need a contiguous range of CPU IDs on distinct physical cores. Application
+workers use separate physical cores.
+
+Pass `--app-cores 24 --background-cores 10 --mark-cores 6` to require the
+reference worker counts. Pass `--allow-cross-numa` to let application workers
+use another NUMA node. Background workers and the local buffer stay on the
+NIC's node. Inspect the printed CPU lists before comparing runs.
 
 On hosts with multiple active InfiniBand ports, select the local port with
 `--device mlx5_1 --ib-port 1` (use the appropriate device name on each host).
@@ -64,8 +69,10 @@ Stop the memory service with **Ctrl-C** when the client finishes.
 Each client process initializes a 16 GiB working set of 4,000-byte objects.
 It then issues uniform random accesses over the full population with no pacing.
 Exclusive caching uses a 5.13 GiB local buffer and a 28.38 GiB remote buffer.
-Two fresh client processes each run 24, 48 and 72 application fibres for about
-10 seconds per stage. The 48-fibre stage is the designated comparison point.
+By default, two fresh client processes each run three stages with 1, 2, and 3
+fibres per application worker for about 10 seconds per stage. The middle
+stage is the designated comparison point. With 24 workers the stage counts
+are 24, 48, and 72.
 
 For each stage the client divides the posted RDMA READ and WRITE payload bytes
 by the measured wall time, separately. It reports the larger direction in

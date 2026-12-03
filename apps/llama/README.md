@@ -9,11 +9,13 @@ and the model keeps the conversation across turns.
 
 Use two Linux x86-64 machines on the same InfiniBand fabric. Install the
 [build prerequisites](../../README.md#quick-start) and `numactl` on both.
-The launcher builds the required target on first use.
+The launcher builds the required target on first use. The client chooses
+disjoint physical CPU cores from the CPUs allowed to the process, then writes
+the matching worker counts to its temporary runtime config.
 
 | Host | Requirements for the 7B demo |
 | --- | --- |
-| Compute | 3,072 free 2 MiB HugePages on the NIC's NUMA node, permission to lock 6 GiB, and RAM for inference state and file-backed model pages. The client uses 24 application cores and six separate background cores. |
+| Compute | 3,072 free 2 MiB HugePages on the NIC's NUMA node, permission to lock 6 GiB, and RAM for inference state and file-backed model pages. By default, the client targets up to 24 application cores and six background cores, including two Mark workers, and scales to the allowed CPUs. |
 | Memory | At least 40 GiB of lockable RAM on the NIC's NUMA node, plus headroom for the operating system. |
 
 Follow the [deployment guide](../../docs/DEPLOYMENT.md#memory-permissions-and-nic-selection)
@@ -34,10 +36,20 @@ described below. The memory host needs neither file.
 python3 apps/llama/demo.py client "$MEMORY_IP" --model "$MODEL" --tokenizer "$TOKENIZER"
 ```
 
-On a dual-socket compute host with fewer than 30 physical cores on the NIC's
-NUMA node, add `--allow-cross-numa`. The six background cores and memory
-allocation stay on the NIC's node. If a host has several active InfiniBand
-ports, select one with `--device` and `--ib-port` on that host.
+Set worker counts explicitly if the deployment needs them. The background count
+includes Mark workers and must leave at least one Evict worker. Background
+cores stay consecutive on the NIC's NUMA node.
+
+```bash
+python3 apps/llama/demo.py client "$MEMORY_IP" --model "$MODEL" --tokenizer "$TOKENIZER" \
+  --app-cores 24 --background-cores 6 --mark-cores 2
+```
+
+If the process affinity does not include enough NIC-local cores for the
+target counts, the launcher reduces the pools automatically. Add
+`--allow-cross-numa` to let application cores use other NUMA nodes. The
+background pool and memory allocation remain local to the NIC. Select an
+active port with `--device` and `--ib-port` when the host has multiple.
 
 At `User:`, ask a question and wait for the reply. In the recording, the first
 prompt names a submarine, and the follow-up asks for a message from its first

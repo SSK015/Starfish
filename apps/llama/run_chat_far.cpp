@@ -14,14 +14,12 @@
 #include <chrono>
 #include <iostream>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include "mm/cache/accessor.hpp"
 #include "mm/allocator/region_based_allocator.hpp"
 #include "data_structure/far_vector.hpp"
 #include "transport/rdma/client.hpp"
-#include "transport/rdma/server.hpp"
 #include "lib/control.hpp"
 #include "lib/debug.hpp"
 #include "async/parallel.hpp"
@@ -34,13 +32,11 @@
 #include <unistd.h>
 #endif
 
-// #define STANDALONE
 // ----------------------------------------------------------------------------
 // Transformer model
 
 using namespace starfish;
 using namespace starfish::rdma;
-using namespace std::chrono_literals;
 static constexpr size_t UTHREAD_FACTOR = 1;
 static inline size_t get_thread_count() {
     return uthread::get_worker_count() * UTHREAD_FACTOR;
@@ -1239,7 +1235,7 @@ void chat(Transformer* transformer, Tokenizer* tokenizer, Sampler* sampler,
     int next;              // will store the next token in the sequence
     int token;  // stores the current token to feed into the transformer
     int pos = 0;  // position in the sequence
-    size_t assistant_t = 0;
+    std::chrono::steady_clock::duration assistant_time{};
     size_t assistant_tokens = 0;
     while (pos < steps) {
         // when it is the user's turn to contribute tokens to the dialog...
@@ -1261,20 +1257,19 @@ void chat(Transformer* transformer, Tokenizer* tokenizer, Sampler* sampler,
                 rendered_prompt += "<<SYS>>\n" + system_prompt + "\n<</SYS>>\n\n";
             }
             rendered_prompt += user_prompt + " [/INST]";
-            auto start = get_cycles();
+            auto start = std::chrono::steady_clock::now();
             // At most one token per input byte, plus BOS and the dummy prefix.
             prompt_tokens.resize(rendered_prompt.size() + 2);
             encode(tokenizer, rendered_prompt.data(), 1, 0, prompt_tokens.data(),
                    &num_prompt_tokens);
-            auto end = get_cycles();
-            // printf("encode: %lu\n", end - start);
-            assistant_t += end - start;
+            auto end = std::chrono::steady_clock::now();
+            assistant_time += end - start;
             user_idx = 0;  // reset the user index
             user_turn = 0;
             printf("Assistant: ");
             fflush(stdout);
         }
-        auto start = get_cycles();
+        auto start = std::chrono::steady_clock::now();
         // determine the token to pass into the transformer next
         if (user_idx < num_prompt_tokens) {
             // if we are still processing the input prompt, force the next
@@ -1291,22 +1286,13 @@ void chat(Transformer* transformer, Tokenizer* tokenizer, Sampler* sampler,
         }
 
         // forward the transformer to get logits for the next token
-        auto fstart = get_cycles();
         float* logits = forward(transformer, token, pos);
-        auto fend = get_cycles();
-        // printf("forward: %lu\n", fend - fstart);
-        auto sstart = get_cycles();
         next = sample(sampler, logits);
-        auto send = get_cycles();
-        // printf("sample: %lu\n", send - sstart);
         pos++;
 
         if (!user_turn && user_idx >= num_prompt_tokens && next != 2) {
             // the Assistant is responding, so print its output
-            auto dstart = get_cycles();
             char* piece = decode(tokenizer, token, next);
-            auto dend = get_cycles();
-            // printf("decode: %lu\n", dend - dstart);
             safe_printf(piece);  // same as printf("%s", piece), but skips
                                  // "unsafe" bytes
             if (capture_file != nullptr && piece != nullptr &&
@@ -1326,14 +1312,14 @@ void chat(Transformer* transformer, Tokenizer* tokenizer, Sampler* sampler,
         if (!user_turn && user_idx >= num_prompt_tokens && next == 2) {
             printf("\n");
         }
-        auto end = get_cycles();
-        assistant_t += end - start;
+        auto end = std::chrono::steady_clock::now();
+        assistant_time += end - start;
     }
     printf("\n");
-    if (assistant_t > 0) {
+    const double assistant_seconds = std::chrono::duration<double>(assistant_time).count();
+    if (assistant_seconds > 0) {
         printf("achieved tok/s: %lf\n",
-               static_cast<double>(assistant_tokens) /
-                   (static_cast<double>(assistant_t) / 2.8 / 1e9));
+               static_cast<double>(assistant_tokens) / assistant_seconds);
     }
     if (capture_file != nullptr) {
         std::fclose(capture_file);
@@ -1350,11 +1336,7 @@ void error_usage(int argc, char* argv[]) {
         fprintf(stderr, "%s ", argv[i]);
     }
     fprintf(stderr, "\n");
-#ifdef STANDALONE
-    fprintf(stderr, "Usage: %s <checkpoint> [options]\n", argv[0]);
-#else
     fprintf(stderr, "Usage: %s <config> <checkpoint> [options]\n", argv[0]);
-#endif
     fprintf(stderr, "Options:\n");
     fprintf(stderr, "  -t <float>  temperature in [0,inf], default 1.0\n");
     fprintf(stderr,
@@ -1373,22 +1355,9 @@ void error_usage(int argc, char* argv[]) {
 
 int main(int argc, char* argv[]) {
     Configure config;
-#ifdef STANDALONE
-    constexpr size_t FAR_ARGC = 0;
-    config.server_addr = "127.0.0.1";
-    config.server_port = "50000";
-    config.server_buffer_size = 1024L * 1024 * 1024 * 32;
-    config.client_buffer_size = 1024L * 1024 * 1024 * 8;
-    config.evict_batch_size = 64 * 1024;
-    config.max_thread_cnt = 8;
-    Server server(config);
-    std::thread server_thread([&server] { server.start(); });
-    std::this_thread::sleep_for(1s);
-#else
     constexpr size_t FAR_ARGC = 1;
     if (argc < 3) error_usage(argc, argv);
     config.from_file(argv[1]);
-#endif
     // default parameters
     char* checkpoint_path = NULL;  // e.g. out/model.bin
     const char* tokenizer_path = "tokenizer.bin";
@@ -1486,12 +1455,11 @@ int main(int argc, char* argv[]) {
         profile::collect_rdma_write_post_bytes();
     const int64_t profile_dirty_evict_bytes_before =
         profile::collect_dirty_evict_bytes();
-    auto start = get_cycles();
+    auto start = std::chrono::steady_clock::now();
     profile::begin_allocation_wait_diagnostics(get_thread_count());
     profile::start_work();
     profile::thread_start_work();
     starfish::perf_profile([&] {
-        auto start = get_cycles();
         if (strcmp(mode, "generate") == 0) {
             generate(&transformer, &tokenizer, &sampler, prompt, steps);
         } else if (strcmp(mode, "chat") == 0) {
@@ -1510,7 +1478,7 @@ int main(int argc, char* argv[]) {
         allocator::print_thread_heap_diagnostics("llama_benchmark_end", 0,
                                                  steps);
     }
-    auto end = get_cycles();
+    auto end = std::chrono::steady_clock::now();
     std::cout << "profile rdma read posts: "
               << profile::collect_rdma_read_post_count() -
                      profile_read_posts_before
@@ -1537,7 +1505,8 @@ int main(int argc, char* argv[]) {
     std::cout << "profile clean eviction write bytes: "
               << profile_write_bytes - profile_dirty_evict_bytes
               << std::endl;
-    std::cout << "wall time: " << static_cast<double>(end - start) / 2.8 / 1e3
+    std::cout << "wall time: "
+              << std::chrono::duration<double, std::micro>(end - start).count()
               << " us" << std::endl;
     profile::print_profile_data();
     // memory and file handles cleanup
@@ -1545,9 +1514,6 @@ int main(int argc, char* argv[]) {
     free_tokenizer(&tokenizer);
     free_transformer(&transformer);
     starfish::runtime_destroy();
-#ifdef STANDALONE
-    server_thread.join();
-#endif
     return 0;
 }
 #endif

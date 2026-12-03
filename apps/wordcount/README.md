@@ -27,9 +27,16 @@ bin=build/benchmark/mapreduce
 ```
 
 The trailing arguments select application threads, maximum input bytes (0 reads
-the entire file), and the number of ranked words to print. Compare the word
-counts and checksum across all three runs. To inspect the application changes,
-run `diff -U0 apps/wordcount/wordcount_far.cpp apps/wordcount/wordcount_recipes.cpp`.
+the entire file), and the number of ranked words to print. When the thread
+argument is omitted, Starfish uses the configured `max_thread_cnt`, optionally
+reduced by `FARLIB_WORDCOUNT_THREADS`. The native reference
+and both Starfish jobs use the same default 512-byte word limit. Longer words
+are counted in `max_word_len` and `too_long_words`, then excluded from totals
+and checksums. The native reference alone accepts
+`WORDCOUNT_MAX_WORD_BYTES` as an override. Leave it unset for a direct
+default comparison. Compare the word counts and checksum across all three runs.
+To inspect the application changes, run
+`diff -U0 apps/wordcount/wordcount_far.cpp apps/wordcount/wordcount_recipes.cpp`.
 
 ## How recovery works
 
@@ -63,8 +70,11 @@ python3 apps/wordcount/testdata/generate_small_oracle.py /tmp/wc-oracle
 chmod 0444 /tmp/wc-oracle/input.txt
 ```
 
-Use the seven-endpoint 4+2 EC-batch configuration with one connected standby.
-Start all seven memory services, then launch the regression on the compute host.
+Use seven logical endpoints for 4+2 EC-batch storage, with six active and one
+connected standby. A logical endpoint is a configured host and port. Multiple
+endpoints may share a physical memory node when the services and resources are
+available. Start the seven configured endpoint services, then launch the
+regression on the compute host.
 
 ```bash
 set -euo pipefail

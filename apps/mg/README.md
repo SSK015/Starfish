@@ -1,10 +1,17 @@
 # MG
 
-Build MG from the repository root.
+Build MG from the repository root. The compile-time worker count defaults
+to 24. Set `MG_WORKERS` to match `max_thread_cnt` in your client config.
 
 ```sh
-bash scripts/build.sh --targets mg -- -DSTARFISH_BUILD_MG=ON
+MG_WORKERS=8
+bash scripts/build.sh --targets mg -- \
+  -DSTARFISH_BUILD_MG=ON -DMG_UTHREAD_COUNT="$MG_WORKERS"
 ```
+
+Use the same worker count for `FibreWorkerCount` when launching. The sample
+above selects eight workers, and the existing value of your Starfish client
+configuration should be set to match. Choose the count to suit the machine.
 
 Set `CONFIG` to your Starfish client configuration. To run the standard NAS
 Parallel Benchmarks Class C workload with reference verification, pass the
@@ -46,3 +53,10 @@ memory. A healthy direct read fetches all four data fragments into the
 destination. A direct write uses the registered object as the source for the
 four data fragments. The runtime handles other layouts or degraded reads
 through its existing paths.
+
+## Embedded-server build
+
+If MG is compiled with `STANDALONE`, it starts an embedded server using the
+same explicit `CONFIG` file as the client. Supply a single-server configuration
+whose server address points to this host, with its port and buffer sizes. The
+regular command line remains `mg "$CONFIG" [mg.input]`.

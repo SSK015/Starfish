@@ -231,7 +231,7 @@ bool profile_memory_enabled() {
     return env != nullptr && std::strtoull(env, nullptr, 0) != 0;
 }
 
-bool object_size_only_48_enabled() {
+bool formal_stage_only() {
     const char *env = std::getenv("OBJECT_SIZE_ONLY_48");
     return env != nullptr && std::strtoull(env, nullptr, 0) != 0;
 }
@@ -308,6 +308,18 @@ int main(int argc, const char *argv[]) {
 
     starfish::rdma::Configure config;
     config.from_file(config_path.c_str());
+    size_t formal_fibres = config.max_thread_cnt * 2;
+    if (const char *text = std::getenv("OBJECT_SIZE_FORMAL_FIBRES")) {
+        char *end = nullptr;
+        const unsigned long parsed = std::strtoul(text, &end, 10);
+        if (end == text || *end != '\0' ||
+            parsed == 0 || parsed > config.max_thread_cnt * 4UL) {
+            std::cerr << "OBJECT_SIZE_FORMAL_FIBRES must be between 1 and "
+                      << config.max_thread_cnt * 4UL << std::endl;
+            return -EINVAL;
+        }
+        formal_fibres = static_cast<size_t>(parsed);
+    }
     runtime_init(config);
     scope_diag::inspect_entry=[](uintptr_t address)->uint64_t {
         auto *entry=reinterpret_cast<::starfish::cache::FarObjectEntry *>(address);
@@ -361,25 +373,13 @@ int main(int argc, const char *argv[]) {
         });
     }
 
-    size_t formal_fibres = config.max_thread_cnt * 2;
-    if (const char *text = std::getenv("OBJECT_SIZE_FORMAL_FIBRES")) {
-        char *end = nullptr;
-        const unsigned long parsed = std::strtoul(text, &end, 10);
-        if (end == text || *end != '\0' ||
-            (parsed != 24 && parsed != 48)) {
-            std::cerr << "OBJECT_SIZE_FORMAL_FIBRES must be 24 or 48"
-                      << std::endl;
-            return -EINVAL;
-        }
-        formal_fibres = static_cast<size_t>(parsed);
-    }
     std::cout << "object_size_formal_config formal_fibres="
               << formal_fibres
               << " preformal_fibres=" << config.max_thread_cnt
               << " postformal_fibres=" << config.max_thread_cnt * 3
               << std::endl;
 
-    if (object_size_only_48_enabled()) {
+    if (formal_stage_only()) {
         DO_WORK_WITH_PROFILE(formal_fibres);
     } else {
         DO_WORK_WITH_PROFILE(config.max_thread_cnt * 1);

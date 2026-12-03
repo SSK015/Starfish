@@ -37,11 +37,7 @@ def get_port(device=None, port=None):
     return name, index, node, float(rate[1])
 
 
-def choose_cpus(numa_node, allow_cross_numa=False, app_count=24, background_count=10):
-    """Reserve configurable application and contiguous background CPU pools."""
-    if app_count < 1 or background_count < 1:
-        raise ValueError("application and background core counts must be positive")
-    required_cores = app_count + background_count
+def _cpu_topology(numa_node, allow_cross_numa):
     cpus = Path("/sys/devices/system/cpu")
     local, other = [], []
     cores = {}
@@ -50,15 +46,11 @@ def choose_cpus(numa_node, allow_cross_numa=False, app_count=24, background_coun
         # All SMT siblings share the same kernel-provided list.
         cores[cpu] = (path / "topology/thread_siblings_list").read_text().strip()
         (local if (path / f"node{numa_node}").exists() else other).append(cpu)
+    return local, local + (other if allow_cross_numa else []), cores
 
+
+def _allocate_pools(local, app_candidates, cores, app_count, background_count):
     local_set = set(local)
-    local_cores = len({cores[c] for c in local})
-    if local_cores < required_cores and not allow_cross_numa:
-        raise ValueError(f"NIC NUMA node {numa_node} has {local_cores} allowed physical cores; "
-                         f"{required_cores} needed. Use --allow-cross-numa to place remaining application workers on other nodes.")
-    app_candidates = local + (other if allow_cross_numa else [])
-    # Prefer the lowest local cores for application work, then the lowest
-    # eligible background interval. Core IDs can be noncontiguous in a cpuset.
     best = None
     for start in local:
         bg = list(range(start, start + background_count))
@@ -78,7 +70,39 @@ def choose_cpus(numa_node, allow_cross_numa=False, app_count=24, background_coun
             rank = (sum(c not in local_set for c in app), app, start)
             if best is None or rank < best[0]:
                 best = (rank, app, bg)
-    if best is None:
-        raise ValueError(f"need {app_count} distinct application cores and {background_count} consecutive "
-                         "NIC-local CPU IDs on separate physical cores; check lscpu -e and the current CPU affinity")
-    return best[1], best[2]
+    return None if best is None else (best[1], best[2])
+
+
+def choose_worker_pools(numa_node, allow_cross_numa=False, *, app_count=None,
+                        background_count=None, mark_count=None, reference=(24, 10, 6)):
+    """Size the pools within the allowed physical cores and the reference counts."""
+    ref_app, ref_bg, ref_mark = reference
+    local, candidates, cores = _cpu_topology(numa_node, allow_cross_numa)
+    available = len({cores[c] for c in candidates})
+    min_bg = max(2, (mark_count or 0) + 1)
+    if (app_count is not None and app_count < 1
+            or background_count is not None and background_count < min_bg
+            or mark_count is not None and mark_count < 1):
+        raise ValueError("need at least one application worker and "
+                         "0 < mark workers < background workers")
+
+    app_sizes = [app_count] if app_count is not None else range(1, min(available, ref_app) + 1)
+    bg_sizes = ([background_count] if background_count is not None
+                else range(min_bg, min(available, max(min_bg, ref_bg)) + 1))
+    goal = min(ref_bg, max(min_bg, round(available * ref_bg / (ref_app + ref_bg))))
+    sizes = [(app, bg) for app in app_sizes for bg in bg_sizes if app + bg <= available]
+    # Use as many cores as the reference calls for and keep a similar pool
+    # ratio when the process has a smaller affinity mask.
+    sizes.sort(key=lambda counts: (-sum(counts), abs(counts[1] - goal), -counts[0]))
+    for app_size, bg_size in sizes:
+        pools = _allocate_pools(local, candidates, cores, app_size, bg_size)
+        if pools is not None:
+            marks = mark_count if mark_count is not None else max(
+                1, min(bg_size - 1, round(bg_size * ref_mark / ref_bg)))
+            return (*pools, marks)
+
+    local_count = len({cores[c] for c in local})
+    raise ValueError(f"cannot place worker pools with {available} allowed physical cores "
+                     f"({local_count} on NIC NUMA node {numa_node}); "
+                     "need disjoint application cores and consecutive NIC-local "
+                     "background CPU IDs. Check affinity or adjust requested counts.")

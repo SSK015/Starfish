@@ -14,10 +14,20 @@ ROOT = HERE.parents[1]
 BANDWIDTH_TOOLS = ROOT / "apps" / "bandwidth_microbenchmark"
 sys.path.insert(0, str(BANDWIDTH_TOOLS))
 from demo import check_memory, memory_address  # noqa: E402
-from demo_topology import choose_cpus, get_port  # noqa: E402
+from demo_topology import choose_worker_pools, get_port  # noqa: E402
 
 CHAT_STEPS = 512
 SYSTEM_PROMPT = "Answer clearly and briefly in a few sentences."
+
+
+def positive_count(value):
+    try:
+        count = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("expected a positive integer") from error
+    if count < 1:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return count
 
 
 def arguments():
@@ -42,6 +52,21 @@ def arguments():
         if role == "client":
             sub.add_argument("--model", type=Path, required=True, help="legacy FP32 LLaMA .bin checkpoint")
             sub.add_argument("--tokenizer", type=Path, required=True, help="matching tokenizer .bin file")
+            sub.add_argument(
+                "--app-cores",
+                type=positive_count,
+                help="application physical cores, default: detected from this host",
+            )
+            sub.add_argument(
+                "--background-cores",
+                type=positive_count,
+                help="separate Mark/Evict physical cores, default: detected from this host",
+            )
+            sub.add_argument(
+                "--mark-cores",
+                type=positive_count,
+                help="Mark workers within the background pool, default: sized for this host",
+            )
             sub.add_argument(
                 "--allow-cross-numa",
                 action="store_true",
@@ -141,10 +166,21 @@ def main():
     device, ib_port, node, rate = get_port(args.device, args.ib_port)
     base_config, config = read_demo_config()
     check_memory(args.role, node, config)
+    worker_config = {}
     if args.role == "client":
-        app_cpus, background_cpus = choose_cpus(
-            node, args.allow_cross_numa, app_count=24, background_count=6
+        app_cpus, background_cpus, mark_count = choose_worker_pools(
+            node,
+            args.allow_cross_numa,
+            app_count=args.app_cores,
+            background_count=args.background_cores,
+            mark_count=args.mark_cores,
+            reference=(24, 6, 2),
         )
+        worker_config = {
+            "max_thread_cnt": len(app_cpus),
+            "evacuate_thread_cnt": len(background_cpus),
+            "mark_thread_cnt": mark_count,
+        }
 
     build = args.build_dir.expanduser().resolve()
     build.mkdir(parents=True, exist_ok=True)
@@ -155,7 +191,8 @@ def main():
     site.write_text(
         base_config.rstrip()
         + f"\nserver_addr {address}\nserver_port {args.port}\n"
-        + f"ib_device_name {device}\nib_port {ib_port}\n",
+        + f"ib_device_name {device}\nib_port {ib_port}\n"
+        + "".join(f"{key} {value}\n" for key, value in worker_config.items()),
         encoding="utf-8",
     )
     print(
@@ -199,7 +236,11 @@ def main():
         str(CHAT_STEPS),
     ]
     print(f"Application CPUs: {app_cpus}", flush=True)
-    print(f"Background CPUs: {background_cpus} (2 Mark, 4 Evict)", flush=True)
+    print(
+        f"Background CPUs: {background_cpus} "
+        f"({mark_count} Mark, {len(background_cpus) - mark_count} Evict)",
+        flush=True,
+    )
     print("Enter a question at each User: prompt; type <end> or press Ctrl-D to exit.", flush=True)
     # Planner diagnostics can arrive between any two generated tokens.
     diagnostics = run / "runtime.log"

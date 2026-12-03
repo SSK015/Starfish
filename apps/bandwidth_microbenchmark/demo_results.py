@@ -47,13 +47,13 @@ def parse_stage(text, fibres):
                 read_gbps=read_bytes * 8e-9 / seconds, write_gbps=write_bytes * 8e-9 / seconds)
 
 
-def summarize(log_path, link_gbps):
+def summarize(log_path, link_gbps, app_workers, mark_workers, evict_workers):
     text = log_path.read_text()
     parts = text.split("\nstart benchmarking...\n")
     if len(parts) != 4:
         raise ValueError(f"expected three benchmark stages in {log_path}")
     for record in ("server_count: 1", "ft_method: none", "behavior_group: 0 effective_ec=0",
-                   "runtime.exclusive_owned_batch=1 mark_workers=6 evict_workers=4",
+                   f"runtime.exclusive_owned_batch=1 mark_workers={mark_workers} evict_workers={evict_workers}",
                    "hot_vec_size: 4294967 cold_vec_size: 0 request_object_num: 4294967 total_object_num: 4294967",
                    "warm up done"):
         one(parts[0], "^" + re.escape(record) + "$")
@@ -61,7 +61,7 @@ def summarize(log_path, link_gbps):
     if not math.isfinite(link_gbps) or link_gbps <= 0:
         raise ValueError("invalid NIC link rate")
     try:
-        stages = [parse_stage(block, fibres) for block, fibres in zip(parts[1:], (24, 48, 72))]
+        stages = [parse_stage(block, app_workers * stage) for stage, block in enumerate(parts[1:], 1)]
     except KeyError as err:
         raise ValueError(f"missing native benchmark counter {err} in {log_path}") from err
     primary = stages[1]
