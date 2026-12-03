@@ -31,6 +31,8 @@ above become 0, 1, and 2. Vertices are defined by their presence in an edge.
 
 ## Prepare a sharded dataset
 
+The [input downloader](../../docs/REPRODUCE.md#download-inputs) can fetch and prepare the SNAP smoke graph or Friendster.
+
 Use [prepare_graph.py](../../scripts/prepare_graph.py) with either a plain
 edge list or a gzip-compressed one. Choose a new output directory:
 

@@ -1,0 +1,25 @@
+{
+  "compute": {
+    "device": null,
+    "ib_port": null,
+    "app_cores": null,
+    "background_cores": null,
+    "mark_cores": null,
+    "allow_cross_numa": false
+  },
+  "memory": {
+    "ssh": "",
+    "address": "",
+    "server_binary": "",
+    "device": "",
+    "ib_port": 1,
+    "numa_node": null,
+    "base_port": 19400
+  },
+  "paths": {
+    "build_dir": "build",
+    "data_dir": "data",
+    "output_dir": "runs"
+  },
+  "profiles": {}
+}

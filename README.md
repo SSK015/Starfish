@@ -172,6 +172,8 @@ variable alone does not select an external checkout. See
 
 ## Applications
 
+See the [reproduction guide](docs/REPRODUCE.md) for input downloads and two-host smoke runs.
+
 | Source directory | Executable targets |
 | --- | --- |
 | [Llama 2 chat demo](apps/llama/README.md) (`apps/llama/`) | `run_chat_far` |

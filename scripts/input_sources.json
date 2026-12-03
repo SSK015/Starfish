@@ -1,0 +1,55 @@
+{
+  "wikipedia": {
+    "url": "https://archive.org/download/enwiki-20190201/enwiki-20190201-pages-articles.xml.bz2",
+    "filename": "enwiki-20190201-pages-articles.xml.bz2",
+    "size": 15834807081,
+    "sha1": "10b4b91c0ecdc18dd6a437d3e72d28cf13021d9c",
+    "xml_size": 70922565540,
+    "offset_adjustments": [0, 0, 14, 6, 9, 13, 0, 9, 2, 4825, 0, 0, 7, 7, 11],
+    "smoke": {
+      "size": 1048576,
+      "sha256": "92fa6abd64fc48be38525296a6e792dd1f50908b0ad04d57ff46f7cbdc0533f8"
+    },
+    "full": {
+      "size": 8053063696,
+      "sha256": "f7dda4098b30d03891cf0b287f03e804248126eed85e3534c4d5adac5e6e998b"
+    }
+  },
+  "graphs": {
+    "smoke": {
+      "url": "https://snap.stanford.edu/data/ca-GrQc.txt.gz",
+      "filename": "ca-GrQc.txt.gz",
+      "size": 109261,
+      "sha256": "a254442cdf5d684712578b630c2e0d7543518ab154ef2341cabb607572ce7230",
+      "vertices": 5242,
+      "edge_rows": 28980,
+      "shards": 1
+    },
+    "full": {
+      "url": "https://snap.stanford.edu/data/bigdata/communities/com-friendster.ungraph.txt.gz",
+      "filename": "com-friendster.ungraph.txt.gz",
+      "size": 9371322431,
+      "vertices": 65608366,
+      "edge_rows": 1806067135,
+      "shards": 32
+    }
+  },
+  "tiny_stories": {
+    "url": "https://huggingface.co/karpathy/tinyllamas/resolve/0bd21da7698eaf29a0d7de3992de8a46ef624add/stories15M.bin",
+    "filename": "stories15M.bin",
+    "size": 60816028,
+    "sha256": "cd590644d963867a2b6e5a1107f51fad663c41d79c149fbecbbb1f95fa81f49a"
+  },
+  "llama": {
+    "repo": "meta-llama/Llama-2-7b-chat",
+    "revision": "617522e5466cec3391aac2de97f4f9d5672ed05b",
+    "weights": ["consolidated.00.pth", "params.json", "tokenizer.model", "checklist.chk", "tokenizer_checklist.chk"],
+    "exporter": "https://raw.githubusercontent.com/karpathy/llama2.c/350e04fe35433e6d2941dce5a1f53308f87058eb/",
+    "files": {
+      "export.py": "aba8d36ee881478bf59e13f63224e37a00b51a18cacbc38d0def52cc3c0cb475",
+      "model.py": "54f35dbd347100c0066da93dfdf9f19c2ec1e8758bfffcedbdfdb09d5c343e1f",
+      "tokenizer.py": "585d1c34be6f387d3143297c7fbbce49ad362dc9cecd9f68037bbed8126bcf33",
+      "tokenizer.bin": "50a52ef822ee9e83de5ce9d0be0a025a773d019437f58b5ff9dcafb063ece361"
+    }
+  }
+}

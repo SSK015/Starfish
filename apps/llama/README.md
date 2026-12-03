@@ -58,6 +58,8 @@ prompt to finish. Stop the memory service with Ctrl-C.
 
 ## Prepare the model on the compute host
 
+The [input downloader](../../docs/REPRODUCE.md#convert-the-full-llama-model) can fetch the licensed checkpoint and convert both files.
+
 Use the original [Meta Llama 2 7B Chat checkpoint](https://huggingface.co/meta-llama/Llama-2-7b-chat)
 and its matching tokenizer. Starfish reads the legacy version-0 FP32 format
 from [llama2.c](https://github.com/karpathy/llama2.c). If you already

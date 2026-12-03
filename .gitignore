@@ -6,3 +6,6 @@
 /apps/wordcount/testdata/expected-counts.json
 /apps/wordcount/testdata/manifest.json
 __pycache__/
+/data/
+/runs/
+/scripts/reproduce.site.json

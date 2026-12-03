@@ -14,6 +14,8 @@ The [native reference](wordcount_native.cpp) runs entirely in local memory.
 
 ## Run the pair
 
+Use the [input downloader](../../docs/REPRODUCE.md#download-inputs) to prepare the smoke or full Wikipedia input.
+
 [recipe.config](recipe.config) describes six active endpoints and one standby
 for 4+2 erasure coding. Set its addresses, ports and device for your fabric,
 start the memory services, and point `WORDCOUNT_INPUT` at an immutable input file.
