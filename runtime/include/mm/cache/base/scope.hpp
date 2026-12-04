@@ -48,8 +48,9 @@ class DereferenceScope {
                          recompute::EntryFn callback, uint64_t arg);
 
   // Object-level recipe API. Inputs stay alive while the recipe is valid.
-  // A typed write to an input first materializes each dependent output and
-  // commits it through EC, then detaches the recipe and permits the write.
+  // Before an input is mutated, dependent outputs are detached from the old
+  // recipe. Remote outputs first get EC backing; clean resident outputs may
+  // stay local and receive EC backing if they are evicted later.
   // This overload currently supports one output and homogeneous, trivially
   // copyable, default-constructible objects with a void/bool replay callback.
   template <typename T, typename Fn>

@@ -824,7 +824,6 @@ void safe_printf(char* piece) {
         }
     }
     std::fprintf(terminal_output, "%s", piece);
-    std::fflush(terminal_output);
 }
 
 int str_lookup(const char* str, TokenIndex* sorted_vocab, int vocab_size) {

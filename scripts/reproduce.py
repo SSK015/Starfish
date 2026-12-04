@@ -238,11 +238,6 @@ def run_logged(command, out, *, cwd, env=None, timeout=600, input_text=None):
     return out.read_text(errors="replace")
 
 
-def launch(command, out, env, run, timeout, input_text=None):
-    return run_logged(command, out, cwd=run, env=env, timeout=timeout,
-                      input_text=input_text)
-
-
 def mg_residuals(text):
     line = next((line for line in text.splitlines()
                  if line.startswith("FINAL_RESIDUAL ")), None)
@@ -447,8 +442,9 @@ def main():
         if profile == "smoke":
             env.update(FARLIB_WORDCOUNT_LOCAL_MAP_SHIFT="14", FARLIB_WORDCOUNT_GLOBAL_MAP_SHIFT="16")
         command += inputs + [len(app_cpus), 0, 0]
-        native = launch(prefix + [build / "benchmark/mapreduce/wordcount_native", *inputs,
-                                  len(app_cpus), 0, 0], run / "native.log", env, run, timeout)
+        native = run_logged(prefix + [build / "benchmark/mapreduce/wordcount_native", *inputs,
+                                      len(app_cpus), 0, 0], run / "native.log",
+                            cwd=run, env=env, timeout=timeout)
     elif app == "mg":
         if profile == "smoke":
             command.append(ROOT / "apps/mg/config/class-c.input")
@@ -462,7 +458,8 @@ def main():
             input_text = "<end>\n"
     (run / "command.json").write_text(json.dumps(list(map(str, command)), indent=2) + "\n")
     with server_group(memory, port, count, remote_bytes, run):
-        text = launch(command, run / "client.log", env, run, timeout, input_text)
+        text = run_logged(command, run / "client.log", cwd=run, env=env,
+                          timeout=timeout, input_text=input_text)
         try:
             if app == "mg" and f"MG_PARALLELISM fibres={len(app_cpus)} " not in text:
                 raise ValueError(f"build MG with -DMG_UTHREAD_COUNT={len(app_cpus)} for this site")
