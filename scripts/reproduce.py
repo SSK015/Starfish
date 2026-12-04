@@ -378,7 +378,7 @@ def main():
         "server_buffer_size": remote_bytes, "client_buffer_size": local,
         "ib_device_name": device, "ib_port": ib_port,
         "exclusive_cache": 1, "optimized_evacuator": 1, "enable_eager_evict": 1,
-        "remote_mapping": "range", "evict_batch_size": 65536, "qp_count": 1,
+        "remote_mapping": "range", "qp_count": 1,
         "max_thread_cnt": len(app_cpus), "evacuate_thread_cnt": len(bg_cpus),
         "mark_thread_cnt": marks, "ft_method": "ec_batch" if recipes else "none",
     }

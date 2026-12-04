@@ -394,8 +394,6 @@ int main(int argc, const char *argv[]) {
 
     print_cdf(hdr_file);
     hdr_close(hist_latency_total);
-    starfish::cache::ConcurrentArrayCache::
-        stop_default_read_supply_timeline_for_diagnostics();
     request_interval_diag::dump();
     hot_object_ptr_list.clear();
     cold_object_span_list.clear();

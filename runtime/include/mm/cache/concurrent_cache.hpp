@@ -643,8 +643,6 @@ class ConcurrentArrayCache {
     return mutator_waiters.load(std::memory_order_acquire) != 0;
   }
 
-  bool mutators_can_resume() { return true; }
-
   bool use_legacy_baseline_ondemand() const {
     return !::starfish::get_config().optimized_evacuator;
   }
@@ -1159,8 +1157,24 @@ class ConcurrentArrayCache {
     return false;
   }
 
+  void record_backup_budget_full_rejection(size_t bytes, const char *event) {
+    const uint64_t reject_ordinal =
+        profiled_backup_budget_full_reject_count.fetch_add(
+            1, std::memory_order_relaxed) +
+        1;
+    profiled_backup_budget_full_reject_bytes.fetch_add(
+        bytes, std::memory_order_relaxed);
+    if (backup_budget_diagnostics_enabled() && reject_ordinal <= 32) {
+      std::cerr << event
+                << " ordinal=" << reject_ordinal << " bytes=" << bytes
+                << " retained=" << backup_usage_snapshot()
+                << " budget=" << retained_backup_budget_bytes << std::endl;
+    }
+    profile::count_remote_backup_rejected(bytes);
+  }
+
   bool reserve_segmented_remote_backup(size_t bytes, DereferenceScope &scope,
-                                          FarObjectEntry &requester) {
+                                       FarObjectEntry &requester) {
     ASSERT(segmented_backup_enabled());
     profile::count_remote_backup_admission_attempt();
     if (bytes > retained_backup_budget_bytes) {
@@ -1215,19 +1229,8 @@ class ConcurrentArrayCache {
       // if no lower-benefit backup made room, decline without entering the
       // legacy wait path. The local value remains authoritative and will be
       // protected normally on eviction.
-      const uint64_t reject_ordinal =
-          profiled_backup_budget_full_reject_count.fetch_add(
-              1, std::memory_order_relaxed) +
-          1;
-      profiled_backup_budget_full_reject_bytes.fetch_add(
-          bytes, std::memory_order_relaxed);
-      if (backup_budget_diagnostics_enabled() && reject_ordinal <= 32) {
-        std::cerr << "ranked_backup.budget_full action=reject"
-                  << " ordinal=" << reject_ordinal << " bytes=" << bytes
-                  << " retained=" << backup_usage_snapshot()
-                  << " budget=" << retained_backup_budget_bytes << std::endl;
-      }
-      profile::count_remote_backup_rejected(bytes);
+      record_backup_budget_full_rejection(
+          bytes, "ranked_backup.budget_full action=reject");
       return false;
     }
 
@@ -1237,19 +1240,8 @@ class ConcurrentArrayCache {
     // later phase would release.
     if (profiled_backup_enabled() &&
         profiled_backup_nonblocking_on_full_enabled()) {
-      const uint64_t reject_ordinal =
-          profiled_backup_budget_full_reject_count.fetch_add(
-              1, std::memory_order_relaxed) +
-          1;
-      profiled_backup_budget_full_reject_bytes.fetch_add(
-          bytes, std::memory_order_relaxed);
-      if (backup_budget_diagnostics_enabled() && reject_ordinal <= 32) {
-        std::cerr << "profiled_backup.budget_full action=reject"
-                  << " ordinal=" << reject_ordinal << " bytes=" << bytes
-                  << " retained=" << backup_usage_snapshot()
-                  << " budget=" << retained_backup_budget_bytes << std::endl;
-      }
-      profile::count_remote_backup_rejected(bytes);
+      record_backup_budget_full_rejection(
+          bytes, "profiled_backup.budget_full action=reject");
       return false;
     }
 
@@ -4828,8 +4820,9 @@ class ConcurrentArrayCache {
   }
 
  public:
+  // Keep the optional fourth argument for source compatibility.
   ConcurrentArrayCache(void *local_buf, size_t local_buf_size,
-                       size_t remote_buf_size, size_t evict_batch_size)
+                       size_t remote_buf_size, size_t = 0)
       : remote_allocator(remote_buf_size),
         working(true),
         mutator_can_not_allocate(false) {
@@ -5471,9 +5464,9 @@ class ConcurrentArrayCache {
   static ConcurrentArrayCache *init_default(void *local_buf,
                                             size_t local_buf_size,
                                             size_t remote_buf_size,
-                                            size_t evict_batch_size) {
-    default_instance.reset(new ConcurrentArrayCache(
-        local_buf, local_buf_size, remote_buf_size, evict_batch_size));
+                                            size_t = 0) {
+    default_instance.reset(
+        new ConcurrentArrayCache(local_buf, local_buf_size, remote_buf_size));
     return default_instance.get();
   }
 
@@ -6195,11 +6188,6 @@ class ConcurrentArrayCache {
  public:
   bool memory_low() { return ::starfish::allocator::global_heap.memory_low(); }
 
-  // Compatibility for shared benchmark sources. The temporary READ
-  // timeline observer has been retired; there is no observer to join.
-  static void stop_default_read_supply_timeline_for_diagnostics() {}
-
- public:
   size_t check_cq();
   size_t check_cq_idx(size_t qp_idx);
   size_t check_cq_idx_with_client_idx(size_t qp_idx, size_t thread_id);

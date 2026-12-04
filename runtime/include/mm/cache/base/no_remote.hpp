@@ -48,7 +48,7 @@ struct far_obj_t {
 
 class Cache {
  public:
-  static void init_default(void *, size_t, size_t, size_t) {}
+  static void init_default(void *, size_t, size_t, size_t = 0) {}
   static void destroy_default() {}
   static Cache *get_default() { return nullptr; }
   void deallocate(far_obj_t obj) { allocator::deallocate(obj.ptr); }

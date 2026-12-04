@@ -70,7 +70,7 @@ CONFIG(int, ft_standby_endpoint, -1)
 CONFIG(uint16_t, qp_count, 1)
 CONFIG(size_t, server_buffer_size, 1024 * 1024 * 1024)
 CONFIG(size_t, client_buffer_size, 16 * 1024 * 1024)
-CONFIG(size_t, evict_batch_size, 256 * 1024)
+CONFIG(size_t, evict_batch_size, 256 * 1024)  // Accepted for older configuration files.
 CONFIG(size_t, check_cq_batch_size, 16)
 CONFIG(size_t, max_thread_cnt, 1)
 // Runtime default: reserve six background workers for evacuation.

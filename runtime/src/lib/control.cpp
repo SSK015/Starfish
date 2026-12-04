@@ -101,8 +101,7 @@ void runtime_init(const rdma::Configure &config, bool enable_cache) {
   }
   if (mode & Configure::MODE_ENABLE_CACHE) {
     Cache::init_default(ClientControl::get_default()->get_buffer(),
-                        config.client_buffer_size, config.remote_total,
-                        config.evict_batch_size);
+                        config.client_buffer_size, config.remote_total);
   }
   if (separate_background) {
     rdma::seal_thread_id_registry();

@@ -511,6 +511,21 @@ public:
     }
 };
 
+template <bool Optimize, typename Callback>
+void scan_out_lists(Graph &graph, size_t worker_count, Callback &callback) {
+    if (worker_count <= 24) {
+        graph.template for_each_out_list<Optimize, 24>(callback);
+    } else if (worker_count <= 48) {
+        graph.template for_each_out_list<Optimize, 48>(callback);
+    } else if (worker_count <= 64) {
+        graph.template for_each_out_list<Optimize, 64>(callback);
+    } else if (worker_count <= 128) {
+        graph.template for_each_out_list<Optimize, 128>(callback);
+    } else {
+        graph.template for_each_out_list<Optimize, 256>(callback);
+    }
+}
+
 template <bool Optimize>
 BfsVerifyStats verify_bfs_tree(
     Graph &graph, vertex_t source,
@@ -610,17 +625,7 @@ BfsVerifyStats verify_bfs_tree(
         }
     };
 
-    if (worker_count <= 24) {
-        graph.template for_each_out_list<Optimize, 24>(verify_edges);
-    } else if (worker_count <= 48) {
-        graph.template for_each_out_list<Optimize, 48>(verify_edges);
-    } else if (worker_count <= 64) {
-        graph.template for_each_out_list<Optimize, 64>(verify_edges);
-    } else if (worker_count <= 128) {
-        graph.template for_each_out_list<Optimize, 128>(verify_edges);
-    } else {
-        graph.template for_each_out_list<Optimize, 256>(verify_edges);
-    }
+    scan_out_lists<Optimize>(graph, worker_count, verify_edges);
 
     stats.parent_errors +=
         parent_edge_errors.load(std::memory_order_relaxed);
@@ -751,17 +756,7 @@ BfsResult gapbs_bfs_chunked(Graph &graph, vertex_t source, size_t max_levels,
                         }
                     }
             };
-            if (worker_count <= 24) {
-                graph.template for_each_out_list<Optimize, 24>(scan_unvisited);
-            } else if (worker_count <= 48) {
-                graph.template for_each_out_list<Optimize, 48>(scan_unvisited);
-            } else if (worker_count <= 64) {
-                graph.template for_each_out_list<Optimize, 64>(scan_unvisited);
-            } else if (worker_count <= 128) {
-                graph.template for_each_out_list<Optimize, 128>(scan_unvisited);
-            } else {
-                graph.template for_each_out_list<Optimize, 256>(scan_unvisited);
-            }
+            scan_out_lists<Optimize>(graph, worker_count, scan_unvisited);
 
             uthread::fork_join(worker_count, [&](size_t tid) {
                 const size_t stride = (vertex_count + worker_count - 1) / worker_count;

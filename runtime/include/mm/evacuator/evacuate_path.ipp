@@ -443,9 +443,6 @@ inline void ConcurrentArrayCache::wait_for_eviction_trigger(
 }
 
 inline void ConcurrentArrayCache::notify_mutators_ready() {
-  if (!mutators_can_resume()) {
-    return;
-  }
   log_cache_progress("notify_mutators_ready");
   uthread::lock(&eviction_mutex);
   mutator_can_not_allocate.store(false);
