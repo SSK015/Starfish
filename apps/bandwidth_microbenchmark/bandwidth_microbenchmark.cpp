@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <atomic>
 #include <functional>
+#include <future>
 #include <memory>
 #include <cstring>
 #include <cstdlib>
@@ -357,19 +358,13 @@ int main(int argc, const char *argv[]) {
     warm_up(config.max_thread_cnt);
     std::cout << "warm up done" << std::endl;
 
-    auto profile_mem_usage = [&]() {
-        allocator::print_combined_memory_usage();
-    };
-
+    std::promise<void> stages_finished;
     std::thread profile_mem_usage_thread;
     if (profile_memory_enabled()) {
-        profile_mem_usage_thread = std::thread([&]() {
-            uint64_t start_time = get_time_ns();
-            while (get_time_ns() - start_time <
-                   benchmark_secs * 3 * 1000 * (size_t)(1000 * 1000)) {
-                profile_mem_usage();
-                std::this_thread::sleep_for(std::chrono::seconds(1));
-            }
+        profile_mem_usage_thread = std::thread([done = stages_finished.get_future()] {
+            do {
+                allocator::print_combined_memory_usage();
+            } while (done.wait_for(std::chrono::seconds(1)) != std::future_status::ready);
         });
     }
 
@@ -388,6 +383,7 @@ int main(int argc, const char *argv[]) {
     }
    
     if (profile_mem_usage_thread.joinable()) {
+        stages_finished.set_value();
         profile_mem_usage_thread.join();
     }
     hdr_print_percentiles(hist_latency_total);

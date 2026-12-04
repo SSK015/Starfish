@@ -10,9 +10,10 @@
 
 namespace graph_input {
 
-inline bool graph_progress_enabled() {
+inline bool graph_progress_enabled(bool default_when_unset = true) {
     const char *env = std::getenv("NHOP_GRAPH_PROGRESS");
-    if (env == nullptr || env[0] == '\0') {
+    if (env == nullptr) return default_when_unset;
+    if (env[0] == '\0') {
         return true;
     }
     return std::strtoull(env, nullptr, 0) != 0;
@@ -37,8 +38,8 @@ inline double graph_elapsed_s(
 
 inline void print_graph_progress(
     const char *phase, const std::chrono::steady_clock::time_point &start,
-    const std::string &extra = "") {
-    if (!graph_progress_enabled()) {
+    const std::string &extra = "", bool enabled = graph_progress_enabled()) {
+    if (!enabled) {
         return;
     }
     std::cout << "graph_load_progress"

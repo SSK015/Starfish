@@ -27,6 +27,29 @@
 #include "ft/recompute/partition_recipes.hpp"
 
 namespace starfish {
+struct LockedScanStats {
+  uint64_t items_visited{0};
+  uint64_t total_cycles{0};
+  uint64_t access_cycles{0};
+  uint64_t callback_cycles{0};
+  double elapsed_seconds{0.0};
+};
+struct ParallelScanStats {
+  size_t readers{0};
+  size_t items_visited{0};
+  size_t batches{0};
+  size_t batch_limit{0};
+  size_t peak_items{0};
+  size_t staging_capacity_bytes{0};
+  double elapsed_seconds{0.0};
+  double gather_seconds{0.0};
+  double fetch_seconds{0.0};
+  double callback_seconds{0.0};
+  int64_t rdma_read_posts{0};
+  int64_t rdma_read_bytes{0};
+  int64_t rdma_write_posts{0};
+  int64_t rdma_write_bytes{0};
+};
 
 template <typename Key, typename Val, typename Hash = std::hash<Key>>
 class ConcurrentHashMap {
@@ -437,13 +460,14 @@ class ConcurrentHashMap {
   bool put(const Key &key, Val val, __DMH__, DereferenceScope &scope);
   bool remove(const Key &key, __DMH__, DereferenceScope &scope);
   template <typename Fn>
-  void for_each_locked(Fn &&fn, __DMH__, DereferenceScope &scope);
+  void for_each_locked(Fn &&fn, __DMH__, DereferenceScope &scope,
+                       LockedScanStats *stats = nullptr);
   template <typename Fn>
   void for_each_snapshot(Fn &&fn, __DMH__, DereferenceScope &scope);
   // Quiescent-table API: no concurrent insert/remove/update is permitted.
   // Reads are parallel; callbacks run serially in the original bucket order.
   template <typename Fn>
-  void for_each_readonly_parallel(Fn &&fn, size_t readers);
+  ParallelScanStats for_each_readonly_parallel(Fn &&fn, size_t readers);
   static uint64_t local_deref_count() {
     return local_deref_count_.load(std::memory_order_relaxed);
   }
@@ -480,10 +504,11 @@ class ConcurrentHashMap {
     return remove(key, __on_miss__, scope);
   }
   template <typename Fn>
-  void for_each_locked(Fn &&fn, DereferenceScope &scope) {
+  void for_each_locked(Fn &&fn, DereferenceScope &scope,
+                       LockedScanStats *stats = nullptr) {
     ON_MISS_BEGIN
     ON_MISS_END
-    for_each_locked(std::forward<Fn>(fn), __on_miss__, scope);
+    for_each_locked(std::forward<Fn>(fn), __on_miss__, scope, stats);
   }
   template <typename Fn>
   void for_each_snapshot(Fn &&fn, DereferenceScope &scope) {
@@ -1417,10 +1442,8 @@ inline bool ConcurrentHashMap<Key, Val, Hash>::remove(const Key &key, __DMH__,
 template <typename Key, typename Val, typename Hash>
 template <typename Fn>
 inline void ConcurrentHashMap<Key, Val, Hash>::for_each_locked(
-    Fn &&fn, __DMH__, DereferenceScope &scope) {
-  // Diagnostic-only timing: preserve the original serial traversal and calls.
-  const char *diag_env = std::getenv("FARLIB_WC_REDUCE_DIAG");
-  const bool timed = diag_env && diag_env[0] == '1';
+    Fn &&fn, __DMH__, DereferenceScope &scope, LockedScanStats *stats) {
+  const bool timed = stats != nullptr;
   const auto wall_begin = std::chrono::steady_clock::now();
   const uint64_t ticks_begin = timed ? get_cycles() : 0;
   uint64_t access_ticks = 0, callback_ticks = 0, visited = 0;
@@ -1449,27 +1472,21 @@ inline void ConcurrentHashMap<Key, Val, Hash>::for_each_locked(
     bucket->spin.unlock();
   }
   if (timed) {
-    const uint64_t ticks = get_cycles() - ticks_begin;
-    const double seconds = std::chrono::duration<double>(
-                               std::chrono::steady_clock::now() - wall_begin)
-                               .count();
-    const double hz = ticks / seconds;
-    std::fprintf(stderr,
-                 "wc_locked_scan_diag visited=%lu elapsed_s=%.9f tsc_hz=%.3f "
-                 "total_ticks=%lu access_ticks=%lu callback_ticks=%lu "
-                 "access_s=%.9f callback_s=%.9f other_s=%.9f\n",
-                 static_cast<unsigned long>(visited), seconds, hz,
-                 static_cast<unsigned long>(ticks),
-                 static_cast<unsigned long>(access_ticks),
-                 static_cast<unsigned long>(callback_ticks), access_ticks / hz,
-                 callback_ticks / hz,
-                 (ticks - access_ticks - callback_ticks) / hz);
+    stats->items_visited = visited;
+    stats->total_cycles = get_cycles() - ticks_begin;
+    stats->elapsed_seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                      wall_begin)
+            .count();
+    stats->access_cycles = access_ticks;
+    stats->callback_cycles = callback_ticks;
   }
 }
 
 template <typename Key, typename Val, typename Hash>
 template <typename Fn>
-inline void ConcurrentHashMap<Key, Val, Hash>::for_each_readonly_parallel(
+inline ParallelScanStats
+ConcurrentHashMap<Key, Val, Hash>::for_each_readonly_parallel(
     Fn &&fn, size_t readers) {
   assert(readers > 1);
   constexpr size_t batch_limit = 65536;
@@ -1545,18 +1562,24 @@ inline void ConcurrentHashMap<Key, Val, Hash>::for_each_readonly_parallel(
   const double seconds =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
           .count();
-  std::fprintf(
-      stderr,
-      "wc_parallel_scan_diag readers=%zu visited=%zu batches=%zu "
-      "batch_limit=%zu peak_items=%zu staging_capacity_bytes=%zu "
-      "elapsed_s=%.9f gather_s=%.9f parallel_fetch_s=%.9f "
-      "serial_callback_s=%.9f fetch_read_count=%ld fetch_read_bytes=%ld "
-      "fetch_write_count=%ld fetch_write_bytes=%ld\n",
-      readers, visited, batches, batch_limit, peak_items,
+  ParallelScanStats stats;
+  stats.readers = readers;
+  stats.items_visited = visited;
+  stats.batches = batches;
+  stats.batch_limit = batch_limit;
+  stats.peak_items = peak_items;
+  stats.staging_capacity_bytes =
       items.capacity() * sizeof(Item) +
-          entries.capacity() * sizeof(BucketEntry *),
-      seconds, gather_s, fetch_s, callback_s, fetch_reads, fetch_read_bytes,
-      fetch_writes, fetch_write_bytes);
+      entries.capacity() * sizeof(BucketEntry *);
+  stats.elapsed_seconds = seconds;
+  stats.gather_seconds = gather_s;
+  stats.fetch_seconds = fetch_s;
+  stats.callback_seconds = callback_s;
+  stats.rdma_read_posts = fetch_reads;
+  stats.rdma_read_bytes = fetch_read_bytes;
+  stats.rdma_write_posts = fetch_writes;
+  stats.rdma_write_bytes = fetch_write_bytes;
+  return stats;
 }
 
 template <typename Key, typename Val, typename Hash>

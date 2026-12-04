@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <memory>
@@ -62,6 +63,43 @@ inline void print_phase_result(const char *target_name, const char *phase,
               << " rdma_read_bytes=" << delta.rdma_read_bytes
               << " rdma_write_bytes=" << delta.rdma_write_bytes
               << "\n";
+}
+
+inline void print_wordcount_locked_scan_diag(
+    const starfish::LockedScanStats &stats) {
+    const double tsc_hz = stats.total_cycles / stats.elapsed_seconds;
+    std::fprintf(stderr,
+                 "wc_locked_scan_diag visited=%lu elapsed_s=%.9f tsc_hz=%.3f "
+                 "total_ticks=%lu access_ticks=%lu callback_ticks=%lu "
+                 "access_s=%.9f callback_s=%.9f other_s=%.9f\n",
+                 static_cast<unsigned long>(stats.items_visited),
+                 stats.elapsed_seconds, tsc_hz,
+                 static_cast<unsigned long>(stats.total_cycles),
+                 static_cast<unsigned long>(stats.access_cycles),
+                 static_cast<unsigned long>(stats.callback_cycles),
+                 stats.access_cycles / tsc_hz,
+                 stats.callback_cycles / tsc_hz,
+                 (stats.total_cycles - stats.access_cycles -
+                  stats.callback_cycles) /
+                     tsc_hz);
+}
+
+inline void print_wordcount_parallel_scan_diag(
+    const starfish::ParallelScanStats &stats) {
+    std::fprintf(
+        stderr,
+        "wc_parallel_scan_diag readers=%zu visited=%zu batches=%zu "
+        "batch_limit=%zu peak_items=%zu staging_capacity_bytes=%zu "
+        "elapsed_s=%.9f gather_s=%.9f parallel_fetch_s=%.9f "
+        "serial_callback_s=%.9f fetch_read_count=%ld fetch_read_bytes=%ld "
+        "fetch_write_count=%ld fetch_write_bytes=%ld\n",
+        stats.readers, stats.items_visited, stats.batches, stats.batch_limit,
+        stats.peak_items, stats.staging_capacity_bytes, stats.elapsed_seconds,
+        stats.gather_seconds, stats.fetch_seconds, stats.callback_seconds,
+        static_cast<long>(stats.rdma_read_posts),
+        static_cast<long>(stats.rdma_read_bytes),
+        static_cast<long>(stats.rdma_write_posts),
+        static_cast<long>(stats.rdma_write_bytes));
 }
 
 inline void print_usage(const char *argv0) {
@@ -266,13 +304,18 @@ int run_wordcount_job(int argc, char **argv,
             const size_t reduce_readers =
                 env_size("FARLIB_WORDCOUNT_REDUCE_READERS", 1);
             if (reduce_readers > 1) {
-                global_map.for_each_readonly_parallel(
-                    [&](const FixedWord &word, const CountValue &value) {
-                        native_counts.emplace(std::string(word.view()),
-                                              value.count);
-                    },
-                    reduce_readers);
+                const starfish::ParallelScanStats scan_stats =
+                    global_map.for_each_readonly_parallel(
+                        [&](const FixedWord &word, const CountValue &value) {
+                            native_counts.emplace(std::string(word.view()),
+                                                  value.count);
+                        },
+                        reduce_readers);
+                print_wordcount_parallel_scan_diag(scan_stats);
             } else {
+                const char *diag_env = std::getenv("FARLIB_WC_REDUCE_DIAG");
+                const bool diag_enabled = diag_env && diag_env[0] == '1';
+                starfish::LockedScanStats scan_stats;
                 starfish::RootDereferenceScope scope;
                 global_map.for_each_locked(
                     [&](const FixedWord &word, const CountValue &value,
@@ -280,7 +323,10 @@ int run_wordcount_job(int argc, char **argv,
                         native_counts.emplace(std::string(word.view()),
                                               value.count);
                     },
-                    scope);
+                    scope, diag_enabled ? &scan_stats : nullptr);
+                if (diag_enabled) {
+                    print_wordcount_locked_scan_diag(scan_stats);
+                }
             }
             std::vector<std::pair<std::string, uint64_t>> sorted;
             sorted.reserve(native_counts.size());

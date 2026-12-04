@@ -25,6 +25,7 @@ template <bool TimeStamp = false,
           size_t ChunkSize /* in byte */ = 4096 - allocator::BlockHeadSize>
 class ChunkedGraph {
  public:
+  static constexpr size_t default_prefetch_distance = 128;
   using vertex_t = uint32_t;
   using count_t = uint32_t;
   using degree_t = count_t;
@@ -142,14 +143,7 @@ class ChunkedGraph {
     // should not in dereference scope
     template <bool Optimize = true, size_t MaxThreadCount = 1,
               size_t Granularity = 64, std::invocable<const EdgeList *> Fn>
-    void for_each(Fn &&fn) const {
-      const size_t prefetch_distance = []() {
-        const char *env = std::getenv("GAPBS_CHUNK_PREFETCH_DISTANCE");
-        if (env == nullptr || env[0] == '\0') {
-          return size_t{128};
-        }
-        return std::max<size_t>(1, std::strtoull(env, nullptr, 0));
-      }();
+    void for_each(Fn &&fn, size_t prefetch_distance = default_prefetch_distance) const {
       std::atomic_size_t next_chunk{0};
       auto scan_chunk = [&](size_t j, size_t &prefetch_idx,
                             DereferenceScope &scope) {
@@ -361,16 +355,8 @@ class ChunkedGraph {
 
   void build_from_adjacency_lists(
       const std::vector<std::vector<uint64_t>> &adj_lists,
-      bool build_in_edges = false) {
+      bool build_in_edges = false, bool show_progress = true) {
     clear();
-
-    auto progress_enabled = []() {
-      const char *env = std::getenv("NHOP_GRAPH_PROGRESS");
-      if (env == nullptr || env[0] == '\0') {
-        return true;
-      }
-      return std::strtoull(env, nullptr, 0) != 0;
-    };
     auto rss_bytes = []() -> uint64_t {
       std::ifstream statm("/proc/self/statm");
       uint64_t total_pages = 0;
@@ -387,7 +373,7 @@ class ChunkedGraph {
           .count();
     };
     auto print_progress = [&](const char *phase, size_t vertices_done) {
-      if (!progress_enabled()) {
+      if (!show_progress) {
         return;
       }
       std::cout << "chunked_graph_build_progress"
@@ -587,20 +573,20 @@ class ChunkedGraph {
 
   template <bool Optimize, size_t MaxThreadCount = 1, size_t Granularity = 64,
             std::invocable<const EdgeList *> Fn>
-  void for_each_in_list(Fn &&fn) {
+  void for_each_in_list(Fn &&fn, size_t prefetch_distance = default_prefetch_distance) {
     uint64_t start_tsc = get_cycles();
     in_edge_lists.template for_each<Optimize, MaxThreadCount, Granularity, Fn>(
-        std::forward<Fn>(fn));
+        std::forward<Fn>(fn), prefetch_distance);
     uint64_t end_tsc = get_cycles();
     dense_edge_map_cycles += end_tsc - start_tsc;
   }
 
   template <bool Optimize, size_t MaxThreadCount = 1, size_t Granularity = 64,
             std::invocable<const EdgeList *> Fn>
-  void for_each_out_list(Fn &&fn) {
+  void for_each_out_list(Fn &&fn, size_t prefetch_distance = default_prefetch_distance) {
     uint64_t start_tsc = get_cycles();
     out_edge_lists.template for_each<Optimize, MaxThreadCount, Granularity, Fn>(
-        std::forward<Fn>(fn));
+        std::forward<Fn>(fn), prefetch_distance);
     uint64_t end_tsc = get_cycles();
     dense_edge_map_cycles += end_tsc - start_tsc;
   }

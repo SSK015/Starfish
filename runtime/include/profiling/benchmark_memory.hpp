@@ -10,6 +10,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -23,26 +24,26 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
-#include <cstring>
 
 namespace starfish::benchmark_memory {
 
 inline constexpr std::array<uint64_t, 5> kScheduledSeconds = {10, 20, 30, 40,
                                                               50};
-inline constexpr std::array<uint64_t, 1> kBfsScheduledSeconds = {3};
+inline constexpr uint64_t kNsPerSecond = 1'000'000'000ULL;
+inline constexpr char kProfileOrigin[] = "profile_start_work";
 inline constexpr const char *kNormalSamplingWindow =
     "work_start_10_20_30_40_50s";
-inline constexpr const char *kBfsSamplingWindow = "work_start_3s";
 // Compatibility for small downstream schedule fixtures; production records
 // use the explicit work_start_* names above.
 inline constexpr const char *kSamplingWindow = kNormalSamplingWindow;
 
 struct SamplingProfile {
   std::vector<uint64_t> offsets_s;
-  const char *window = kNormalSamplingWindow;
+  std::string window = kNormalSamplingWindow;
 };
 
 inline SamplingProfile normal_sampling_profile() {
@@ -51,29 +52,55 @@ inline SamplingProfile normal_sampling_profile() {
       kNormalSamplingWindow};
 }
 
-inline SamplingProfile bfs_sampling_profile() {
-  return {std::vector<uint64_t>(kBfsScheduledSeconds.begin(),
-                                kBfsScheduledSeconds.end()),
-          kBfsSamplingWindow};
+inline void validate_sampling_offsets(const std::vector<uint64_t> &offsets) {
+  if (offsets.empty() ||
+      std::adjacent_find(offsets.begin(), offsets.end(), std::greater_equal<>()) !=
+          offsets.end())
+    throw std::runtime_error(
+        "sampling offsets must be nonempty and strictly increasing");
+  if (offsets.back() > std::numeric_limits<uint64_t>::max() / kNsPerSecond)
+    throw std::runtime_error("sampling offset overflows nanoseconds");
 }
 
 inline SamplingProfile sampling_profile_from_environment() {
-  const char *text = std::getenv("FARLIB_REMOTE_MEMORY_SAMPLING_PROFILE");
-  const std::string value = text == nullptr ? "normal" : text;
-  if (value == "normal" || value == "work_10_20_30_40_50s")
-    return normal_sampling_profile();
-  if (value == "bfs_work_3s") return bfs_sampling_profile();
-  throw std::runtime_error(
-      "FARLIB_REMOTE_MEMORY_SAMPLING_PROFILE must be normal or bfs_work_3s");
-}
+  const char *offsets = std::getenv("FARLIB_REMOTE_MEMORY_SAMPLE_OFFSETS_S");
+  std::string_view list;
+  char separator = ',';
+  if (offsets) {
+    list = offsets;  // Comma-separated seconds from the start event.
+  } else {
+    const char *preset = std::getenv("FARLIB_REMOTE_MEMORY_SAMPLING_PROFILE");
+    if (!preset || std::string_view(preset) == "normal")
+      return normal_sampling_profile();
+    // Legacy names encode their schedule as [label_]work_<s1>_<s2>...s.
+    list = preset;
+    const auto marker = list.rfind("work_");
+    if (marker == list.npos || (marker != 0 && list[marker - 1] != '_') ||
+        list.back() != 's')
+      throw std::runtime_error("invalid remote memory sampling profile");
+    list.remove_prefix(marker + 5);
+    list.remove_suffix(1);
+    separator = '_';
+  }
 
-inline bool explicit_kvs_work_origin_from_environment() {
-  const char *text = std::getenv("FARLIB_REMOTE_MEMORY_WORK_ORIGIN");
-  const std::string value = text == nullptr ? "profile_start_work" : text;
-  if (value == "profile_start_work") return false;
-  if (value == "kvs_request_start") return true;
-  throw std::runtime_error(
-      "FARLIB_REMOTE_MEMORY_WORK_ORIGIN must be profile_start_work or kvs_request_start");
+  SamplingProfile profile{{}, "work_start"};
+  for (;;) {
+    const auto next = list.find(separator);
+    const auto token = list.substr(0, next);
+    uint64_t seconds = 0;
+    const auto [end, error] =
+        std::from_chars(token.data(), token.data() + token.size(), seconds);
+    if (error != std::errc{} || end != token.data() + token.size())
+      throw std::runtime_error(
+          "invalid sampling offset; expected unsigned seconds");
+    profile.offsets_s.push_back(seconds);
+    profile.window += "_" + std::to_string(seconds);
+    if (next == list.npos) break;
+    list.remove_prefix(next + 1);
+  }
+  validate_sampling_offsets(profile.offsets_s);
+  profile.window += 's';
+  return profile;
 }
 
 inline uint64_t monotonic_ns() {
@@ -130,12 +157,8 @@ class DeadlineSchedule {
 
   DeadlineSchedule(uint64_t start_ns, std::vector<uint64_t> offsets_s)
       : start_ns_(start_ns), offsets_s_(std::move(offsets_s)) {
-    if (offsets_s_.empty()) throw std::runtime_error("empty sampling schedule");
-    for (size_t i = 1; i < offsets_s_.size(); ++i) {
-      if (offsets_s_[i] <= offsets_s_[i - 1])
-        throw std::runtime_error("sampling schedule must be increasing");
-    }
-    const uint64_t last = offsets_s_.back() * 1'000'000'000ULL;
+    validate_sampling_offsets(offsets_s_);
+    const uint64_t last = offsets_s_.back() * kNsPerSecond;
     if (start_ns_ > std::numeric_limits<uint64_t>::max() - last)
       throw std::runtime_error("benchmark start monotonic timestamp overflows");
   }
@@ -144,7 +167,7 @@ class DeadlineSchedule {
     std::vector<DuePoint> result;
     while (next_ < offsets_s_.size()) {
       const uint64_t scheduled_ns =
-          start_ns_ + offsets_s_[next_] * 1'000'000'000ULL;
+          start_ns_ + offsets_s_[next_] * kNsPerSecond;
       if (scheduled_ns > now_ns) break;
       result.push_back(DuePoint{next_, offsets_s_[next_], scheduled_ns, now_ns,
                                 scheduled_ns < ready_ns});
@@ -156,7 +179,7 @@ class DeadlineSchedule {
   bool done() const { return next_ == offsets_s_.size(); }
   uint64_t next_deadline_ns() const {
     if (done()) return 0;
-    return start_ns_ + offsets_s_[next_] * 1'000'000'000ULL;
+    return start_ns_ + offsets_s_[next_] * kNsPerSecond;
   }
   size_t next_index() const { return next_; }
 
@@ -207,7 +230,12 @@ class Sampler {
   void arm() {
     if (!enabled_ || started_) return;
     profile_ = sampling_profile_from_environment();
-    explicit_kvs_work_origin_ = explicit_kvs_work_origin_from_environment();
+    const char *origin = std::getenv("FARLIB_REMOTE_MEMORY_WORK_ORIGIN");
+    work_origin_ = origin ? origin : kProfileOrigin;
+    if (work_origin_.empty() ||
+        work_origin_.find_first_of(" \t\r\n\v\f") != std::string::npos)
+      throw std::runtime_error(
+          "sampling origin must be a nonempty event name without whitespace");
     const char *cpu_text = std::getenv("FARLIB_REMOTE_MEMORY_OBSERVER_CPU");
     observer_cpu_configured_ = cpu_text != nullptr && *cpu_text != '\0';
     if (observer_cpu_configured_) {
@@ -235,22 +263,21 @@ class Sampler {
   // Called by profile::start_work/end_work through static callbacks. These
   // methods perform only clock reads, atomics, and a bounded queue publish.
   void begin_work() noexcept {
-    if (explicit_kvs_work_origin_) return;
+    if (work_origin_ != kProfileOrigin) return;
     const uint64_t now = monotonic_ns();
-    begin_work_at(now, "profile_start_work");
+    begin_work_at(now, kProfileOrigin);
   }
   void end_work() noexcept {
-    if (explicit_kvs_work_origin_) return;
-    end_work_at(monotonic_ns(), "profile_start_work");
+    if (work_origin_ != kProfileOrigin) return;
+    end_work_at(monotonic_ns(), kProfileOrigin);
   }
 
-  // Explicit origins are used by KVS, whose request-ready barrier is the
-  // approved measurement boundary rather than the earlier generic hook.
+  // Callers may publish timestamped boundaries for their configured event.
   void begin_work_at(uint64_t start_ns, const char *origin) noexcept {
-    begin_work_at_impl(start_ns, start_ns, origin_from_text(origin));
+    begin_work_at_impl(start_ns, start_ns, origin);
   }
   void end_work_at(uint64_t end_ns, const char *origin) noexcept {
-    end_work_at_impl(end_ns, origin_from_text(origin));
+    end_work_at_impl(end_ns, origin);
   }
 
   static void begin_work_callback(void *context) noexcept {
@@ -273,15 +300,15 @@ class Sampler {
   // Test-only fake-clock entry points. They use the same event queue as the
   // production callbacks, so tests exercise the nonblocking boundary path.
   void begin_work_for_test(uint64_t start_ns, uint64_t ready_ns) noexcept {
-    begin_work_at_impl(start_ns, ready_ns, Origin::ProfileStartWork);
+    begin_work_at_impl(start_ns, ready_ns, kProfileOrigin);
   }
   void tick_for_test(uint64_t now_ns) noexcept {
     const uint64_t id = active_window_id_.load(std::memory_order_acquire);
     if (id != 0)
-      publish(Event{EventKind::Tick, id, now_ns, 0, Origin::ProfileStartWork});
+      publish(Event{EventKind::Tick, id, now_ns, 0});
   }
   void end_work_for_test(uint64_t end_ns) noexcept {
-    end_work_at_impl(end_ns, Origin::ProfileStartWork);
+    end_work_at_impl(end_ns, kProfileOrigin);
   }
 
   void shutdown() noexcept {
@@ -298,16 +325,14 @@ class Sampler {
       std::numeric_limits<uint64_t>::max();
 
   enum class EventKind : uint8_t { Begin, Tick, End };
-  enum class Origin : uint8_t { ProfileStartWork, KvsRequestStart };
   struct Event {
     EventKind kind;
     uint64_t window_id;
     uint64_t timestamp_ns;
     uint64_t ready_ns;
-    Origin origin;
   };
   struct EventSlot {
-    Event event{EventKind::Tick, 0, 0, 0, Origin::ProfileStartWork};
+    Event event{EventKind::Tick, 0, 0, 0};
     std::atomic<uint64_t> published{kNoPublishedSequence};
   };
 
@@ -321,17 +346,6 @@ class Sampler {
     line << std::fixed << std::setprecision(9) << value << std::defaultfloat;
   }
 
-  static Origin origin_from_text(const char *origin) noexcept {
-    if (origin != nullptr && std::strcmp(origin, "kvs_request_start") == 0)
-      return Origin::KvsRequestStart;
-    return Origin::ProfileStartWork;
-  }
-
-  static const char *origin_name(Origin origin) noexcept {
-    return origin == Origin::KvsRequestStart ? "kvs_request_start"
-                                             : "profile_start_work";
-  }
-
   void pin_observer() {
     if (!observer_cpu_configured_) return;
     cpu_set_t set;
@@ -342,22 +356,20 @@ class Sampler {
   }
 
   void begin_work_at_impl(uint64_t start_ns, uint64_t ready_ns,
-                          Origin origin) noexcept {
+                          const char *origin) noexcept {
     if (!enabled_ || !started_) return;
-    if (explicit_kvs_work_origin_ != (origin == Origin::KvsRequestStart))
-      return;
+    if (origin == nullptr || work_origin_ != origin) return;
     const uint64_t id =
         next_window_id_.fetch_add(1, std::memory_order_relaxed) + 1;
     active_start_ns_.store(start_ns, std::memory_order_release);
     active_ready_ns_.store(ready_ns, std::memory_order_release);
     active_window_id_.store(id, std::memory_order_release);
-    publish(Event{EventKind::Begin, id, start_ns, ready_ns, origin});
+    publish(Event{EventKind::Begin, id, start_ns, ready_ns});
   }
 
-  void end_work_at_impl(uint64_t end_ns, Origin origin) noexcept {
+  void end_work_at_impl(uint64_t end_ns, const char *origin) noexcept {
     if (!enabled_ || !started_) return;
-    if (explicit_kvs_work_origin_ != (origin == Origin::KvsRequestStart))
-      return;
+    if (origin == nullptr || work_origin_ != origin) return;
     const uint64_t id = active_window_id_.load(std::memory_order_acquire);
     if (id == 0) return;
     end_state_sequence_.fetch_add(1, std::memory_order_acq_rel);
@@ -365,7 +377,7 @@ class Sampler {
     end_window_id_.store(id, std::memory_order_relaxed);
     end_ns_.store(end_ns, std::memory_order_relaxed);
     end_state_sequence_.fetch_add(1, std::memory_order_release);
-    publish(Event{EventKind::End, id, end_ns, 0, origin});
+    publish(Event{EventKind::End, id, end_ns, 0});
   }
 
   // There is one producer (the profile boundary thread) and one consumer
@@ -452,7 +464,7 @@ class Sampler {
     line << "runtime_remote_memory_missing schema_version=3"
          << " sample=" << point.index
          << " work_window_id=" << current_window_id_
-         << " origin=" << origin_name(current_origin_)
+         << " origin=" << work_origin_
          << " scheduled_elapsed_s=" << point.scheduled_elapsed_s
          << " observed_elapsed_s=";
     append_elapsed(line, elapsed_s(point.observed_ns, current_start_ns_));
@@ -501,7 +513,7 @@ class Sampler {
       std::ostringstream line;
       line << "runtime_remote_memory schema_version=3"
            << " sample=" << point.index << " work_window_id=" << window_id
-           << " origin=" << origin_name(current_origin_)
+           << " origin=" << work_origin_
            << " scheduled_elapsed_s=" << point.scheduled_elapsed_s
            << " observed_elapsed_s=";
       append_elapsed(line, elapsed_s(begin_ns, start_ns));
@@ -529,7 +541,7 @@ class Sampler {
     if (end_ns < current_start_ns_) return 0;
     size_t count = 0;
     for (const uint64_t offset : profile_.offsets_s) {
-      const uint64_t delta = offset * 1'000'000'000ULL;
+      const uint64_t delta = offset * kNsPerSecond;
       if (current_start_ns_ > std::numeric_limits<uint64_t>::max() - delta)
         break;
       if (current_start_ns_ + delta <= end_ns) ++count;
@@ -555,7 +567,7 @@ class Sampler {
     std::ostringstream line;
     line << "runtime_remote_memory_end schema_version=3"
          << " work_window_id=" << current_window_id_
-         << " origin=" << origin_name(current_origin_)
+         << " origin=" << work_origin_
          << " end_monotonic_ns=" << end_ns << " samples=" << samples_
          << " scheduled_samples=" << scheduled << " missing=" << missing_points_
          << " sampling=" << profile_.window << " window=" << profile_.window
@@ -612,7 +624,6 @@ class Sampler {
       current_window_id_ = event.window_id;
       current_start_ns_ = event.timestamp_ns;
       current_ready_ns_ = event.ready_ns;
-      current_origin_ = event.origin;
       pending_lines_.clear();
       pending_lines_.reserve(profile_.offsets_s.size() + 1);
       samples_ = 0;
@@ -637,7 +648,7 @@ class Sampler {
     try {
       pin_observer();
       for (;;) {
-        Event event{EventKind::Tick, 0, 0, 0, Origin::ProfileStartWork};
+        Event event{EventKind::Tick, 0, 0, 0};
         while (pop_event(event)) process_event(event);
 
         if (stop_requested_.load(std::memory_order_acquire) &&
@@ -693,7 +704,7 @@ class Sampler {
   const SnapshotFn snapshot_;
   const bool enabled_;
   SamplingProfile profile_;
-  bool explicit_kvs_work_origin_ = false;
+  std::string work_origin_ = kProfileOrigin;
 
   std::atomic<uint64_t> next_window_id_{0};
   std::atomic<uint64_t> active_window_id_{0};
@@ -712,7 +723,6 @@ class Sampler {
   uint64_t current_window_id_ = 0;
   uint64_t current_start_ns_ = 0;
   uint64_t current_ready_ns_ = 0;
-  Origin current_origin_ = Origin::ProfileStartWork;
   size_t samples_ = 0;
   size_t missing_points_ = 0;
   size_t missed_notready_points_ = 0;
@@ -731,7 +741,7 @@ class Sampler {
   std::mutex output_mutex_;
 };
 
-// Explicit application-owned boundaries (currently KVS request start/drain)
+// Explicit application-owned boundaries
 // use this small bridge because the application does not own the cache's
 // Sampler object. The cache installs the bridge while constructing its
 // observer; calls remain a bounded atomic/event-queue operation.

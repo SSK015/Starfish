@@ -187,8 +187,7 @@ inline void allocated(uint64_t bin, uint64_t footprint, uint64_t payload) {
   }
 }
 inline void start() {
-  // Equal allocation/pre-touch in trace-on and trace-off control runs.
-  records.reset(new Record[capacity]());
+  records.reset();
   ++stage_ordinal;
   const char *nq_supply = std::getenv("FARLIB_NQ_SUPPLY_TRACE");
   nq_supply_only.store(nq_supply != nullptr && std::strcmp(nq_supply, "1") == 0,
@@ -213,6 +212,7 @@ inline void start() {
   } else {
     output = configured_output;
   }
+  records = std::make_unique<Record[]>(capacity);
   cursor.store(0);
   begin_tsc = __rdtsc();
   enabled.store(true, std::memory_order_release);

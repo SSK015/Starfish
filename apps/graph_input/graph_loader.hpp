@@ -362,10 +362,11 @@ void run_shard_workers(std::size_t shard_count, const char *phase,
 template <typename Affinity>
 bool read_graph(const std::string &input_name,
                 std::vector<std::vector<std::uint64_t>> &adjacency,
-                std::uint64_t &vertex_count, const Affinity &affinity) {
+                std::uint64_t &vertex_count, const Affinity &affinity,
+                bool progress_enabled = graph_progress_enabled()) {
     const auto start = std::chrono::steady_clock::now();
     const auto progress = [&](const char *phase, const std::string &detail) {
-        print_graph_progress(phase, start, detail);
+        print_graph_progress(phase, start, detail, progress_enabled);
     };
     const fs::path input_path(input_name);
     adjacency.clear();
@@ -431,7 +432,7 @@ bool read_graph(const std::string &input_name,
         adjacency.resize(all_vertices.size() + 1);
         progress("adjacency_resize_done",
                  "adjacency_lists=" + std::to_string(adjacency.size()));
-        if (graph_progress_enabled()) {
+        if (progress_enabled) {
             std::cout << "Creating locks" << std::endl;
         }
         std::vector<std::atomic_flag> locks(adjacency.size());

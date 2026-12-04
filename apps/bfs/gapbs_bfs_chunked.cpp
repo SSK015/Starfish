@@ -342,16 +342,17 @@ std::string env_string(const char *name, const std::string &default_value = "") 
 
 void read_graph(const std::string &filename, Graph &graph,
                 uint64_t &num_vertices,
-                const GraphLoadAffinity &loader_affinity) {
+                const GraphLoadAffinity &loader_affinity, bool show_progress) {
     std::vector<std::vector<uint64_t>> adj_list;
     uint64_t start_tsc = __rdtsc();
-    if (!graph_input::read_graph(filename, adj_list, num_vertices, loader_affinity))
+    if (!graph_input::read_graph(filename, adj_list, num_vertices, loader_affinity,
+                                 show_progress))
         throw std::runtime_error("graph input loading failed; see graph_input_error");
     uint64_t end_tsc = __rdtsc();
     std::cout << "readGraph_parallel time: " << end_tsc - start_tsc
               << " cycles" << std::endl;
 
-    graph.build_from_adjacency_lists(adj_list, false);
+    graph.build_from_adjacency_lists(adj_list, false, show_progress);
     adj_list.clear();
     std::cout << "gapbs_bfs_far_objects"
               << " count=" << graph.far_object_count()
@@ -428,10 +429,10 @@ void build_grid3d_graph(Graph &graph, uint64_t &num_vertices) {
 
 void load_or_generate_graph(const std::string &filename, Graph &graph,
                             uint64_t &num_vertices,
-                            const GraphLoadAffinity &loader_affinity) {
+                            const GraphLoadAffinity &loader_affinity, bool show_progress) {
     std::string generator = env_string("GAPBS_GRAPH_GENERATOR");
     if (generator.empty() || generator == "file") {
-        read_graph(filename, graph, num_vertices, loader_affinity);
+        read_graph(filename, graph, num_vertices, loader_affinity, show_progress);
         return;
     }
     if (generator == "grid3d") {
@@ -513,16 +514,20 @@ public:
 
 template <bool Optimize, typename Callback>
 void scan_out_lists(Graph &graph, size_t worker_count, Callback &callback) {
+    const char *distance = std::getenv("GAPBS_CHUNK_PREFETCH_DISTANCE");
+    const size_t prefetch_distance = distance && *distance
+        ? std::max<size_t>(1, std::strtoull(distance, nullptr, 0))
+        : Graph::default_prefetch_distance;
     if (worker_count <= 24) {
-        graph.template for_each_out_list<Optimize, 24>(callback);
+        graph.template for_each_out_list<Optimize, 24>(callback, prefetch_distance);
     } else if (worker_count <= 48) {
-        graph.template for_each_out_list<Optimize, 48>(callback);
+        graph.template for_each_out_list<Optimize, 48>(callback, prefetch_distance);
     } else if (worker_count <= 64) {
-        graph.template for_each_out_list<Optimize, 64>(callback);
+        graph.template for_each_out_list<Optimize, 64>(callback, prefetch_distance);
     } else if (worker_count <= 128) {
-        graph.template for_each_out_list<Optimize, 128>(callback);
+        graph.template for_each_out_list<Optimize, 128>(callback, prefetch_distance);
     } else {
-        graph.template for_each_out_list<Optimize, 256>(callback);
+        graph.template for_each_out_list<Optimize, 256>(callback, prefetch_distance);
     }
 }
 
@@ -869,14 +874,11 @@ int main(int argc, char *argv[]) {
     std::string config_path = argv[1];
     std::string graph_path = argv[2];
 
-    // Keep loading quiet by default. The existing environment switch enables
-    // detailed per-shard and per-vertex progress when requested.
-    if (std::getenv("NHOP_GRAPH_PROGRESS") == nullptr)
-        setenv("NHOP_GRAPH_PROGRESS", "0", 0);
+    const bool show_progress = graph_input::graph_progress_enabled(false);
 
     // Preserve taskset/cgroup restrictions before runtime_init narrows each
     // fibre worker to one CPU. Only native read/fill threads use this snapshot.
-    const GraphLoadAffinity loader_affinity;
+    const GraphLoadAffinity loader_affinity(show_progress);
     starfish::rdma::Configure config;
     config.from_file(config_path.c_str());
     runtime_init(config);
@@ -890,7 +892,7 @@ int main(int argc, char *argv[]) {
     auto phase_before = collect_phase_stats();
     auto phase_start = std::chrono::steady_clock::now();
     try {
-        load_or_generate_graph(graph_path, graph, num_vertices, loader_affinity);
+        load_or_generate_graph(graph_path, graph, num_vertices, loader_affinity, show_progress);
     } catch (const std::exception &error) {
         std::cerr << "gapbs_graph_load_error detail=" << error.what() << std::endl;
         runtime_quiesce_cache();
@@ -1002,7 +1004,7 @@ int main(int argc, char *argv[]) {
         const int64_t measured_stw_mutator_cycles =
             profile::collect_stw_mutator_cycles() -
             phase_before.stw_mutator_cycles;
-        if (graph_input::graph_progress_enabled()) {
+        if (show_progress) {
             perf_result.print(worker_count, measured_stw_mutator_cycles);
             print_cycle_breakdown(
                 collect_cycle_breakdown() - cycle_before, perf_result,

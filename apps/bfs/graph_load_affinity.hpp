@@ -15,7 +15,9 @@
 // threads apply this launch mask; fibre workers are never widened.
 class GraphLoadAffinity {
 public:
-    GraphLoadAffinity() {
+    explicit GraphLoadAffinity(
+        bool graph_progress_enabled = graph_input::graph_progress_enabled())
+        : graph_progress_enabled_(graph_progress_enabled) {
         CPU_ZERO(&cpus_);
         if (sched_getaffinity(0, sizeof(cpus_), &cpus_) != 0)
             throw std::system_error(errno, std::generic_category(),
@@ -44,7 +46,7 @@ public:
 
     void report_phase(const char *phase, std::size_t threads,
                       std::size_t applied, int error) const {
-        if (graph_input::graph_progress_enabled()) {
+        if (graph_progress_enabled_) {
             std::cout << "graph_load_affinity phase=" << phase
                       << " threads=" << threads << " applied=" << applied
                       << " cpu_count=" << CPU_COUNT(&cpus_)
@@ -68,5 +70,6 @@ public:
     }
 
 private:
+    bool graph_progress_enabled_;
     cpu_set_t cpus_{};
 };
