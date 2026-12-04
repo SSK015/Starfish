@@ -758,6 +758,10 @@ class RemoteGlobalHeap {
   std::atomic<uint64_t> standby_flat_allocation_count_{0};
   std::atomic<uint64_t> standby_ec_allocation_count_{0};
   std::atomic<bool> standby_first_allocation_logged_{false};
+  // Under range mapping, ordinary allocations share each healthy endpoint
+  // with EC stripes. Spread fresh regions across endpoints before advancing
+  // to the next region on any one endpoint.
+  size_t flat_regions_per_endpoint_ = 0;
   std::atomic_size_t used_heap_idx{0};
   std::atomic<uint64_t> used_bytes{0};
   size_t total_capacity_bytes{0};
@@ -802,6 +806,44 @@ class RemoteGlobalHeap {
   bool region_reserved_for_ec(size_t region_idx) const {
     return ec_region_claimed != nullptr &&
            ec_region_claimed[region_idx].load(std::memory_order_relaxed) != 0;
+  }
+
+  size_t flat_region_index(size_t ordinal) const {
+    if (flat_regions_per_endpoint_ == 0) return ordinal;
+    const size_t standby = static_cast<size_t>(standby_endpoint_);
+    const size_t active = endpoint_count_ - (standby < endpoint_count_);
+    const size_t active_regions = active * flat_regions_per_endpoint_;
+    // Visit the standby last. The existing liveness checks still decide
+    // whether to use a region or park it until the standby is activated.
+    if (ordinal >= active_regions)
+      return standby * flat_regions_per_endpoint_ + (ordinal - active_regions);
+    size_t endpoint = ordinal % active;
+    if (endpoint >= standby) ++endpoint;
+    return endpoint * flat_regions_per_endpoint_ + ordinal / active;
+  }
+
+  RemoteRegionHead *claim_fresh_flat_region(size_t bin) {
+    size_t ordinal = used_heap_idx.load(std::memory_order_relaxed);
+    while (ordinal < regions_size) {
+      const size_t next = ordinal + 1;
+      if (!used_heap_idx.compare_exchange_weak(ordinal, next,
+                                               std::memory_order_acq_rel,
+                                               std::memory_order_relaxed))
+        continue;
+      const size_t idx = flat_region_index(ordinal);
+      ordinal = next;
+      if (regular_region_claimed != nullptr) {
+        std::lock_guard<std::mutex> lock(ec_pool_mutex);
+        if (region_reserved_for_ec(idx)) continue;
+        regular_region_claimed[idx].store(1, std::memory_order_release);
+      } else if (region_reserved_for_ec(idx)) {
+        continue;
+      }
+      auto *region = &regions[idx];
+      region->init(idx * RegionSize, bin);
+      return region;
+    }
+    return nullptr;
   }
 
   RemoteRegionHead *addr_to_region(uint64_t addr) {
@@ -997,7 +1039,7 @@ class RemoteGlobalHeap {
     // cursor plus EC reservation (which double-counts skipped regions).
     size_t overlap = 0;
     for (size_t i = 0; i < flat_extent; ++i)
-      overlap += ec_region_claimed[i].load(std::memory_order_relaxed) != 0;
+      overlap += region_reserved_for_ec(flat_region_index(i));
     return (flat_extent - overlap + get_ec_shard_region_count()) * RegionSize;
   }
 
@@ -1100,6 +1142,14 @@ class RemoteGlobalHeap {
         config.is_ec_batch_mode() || config.ft_method == "ec_batch";
     standby_endpoint_ =
         endpoint_liveness_enabled_ ? config.ft_standby_endpoint : -1;
+    flat_regions_per_endpoint_ = 0;
+    if (endpoint_liveness_enabled_ && endpoint_count_ > 1 &&
+        config.mapping_type == rdma::Configure::MAPPING_RANGE &&
+        config.server_buffer_size % RegionSize == 0 &&
+        regions_size % endpoint_count_ == 0 &&
+        config.server_buffer_size / RegionSize == regions_size / endpoint_count_) {
+      flat_regions_per_endpoint_ = regions_size / endpoint_count_;
+    }
     endpoint_failure_seen_.store(false, std::memory_order_relaxed);
     standby_allocation_count_.store(0, std::memory_order_relaxed);
     standby_flat_allocation_count_.store(0, std::memory_order_relaxed);
@@ -1226,40 +1276,14 @@ class RemoteGlobalHeap {
         return claim(region, old_bin, old_class);
       }
 
-      size_t idx = used_heap_idx.load(std::memory_order_relaxed);
-    retry_simple:
-      if (idx < regions_size) {
-        const size_t next = idx + 1;
-        if (!used_heap_idx.compare_exchange_weak(idx, next,
-                                                 std::memory_order_acq_rel,
-                                                 std::memory_order_relaxed)) {
-          goto retry_simple;
-        }
-        bool reserved_for_ec = false;
-        if (regular_region_claimed != nullptr) {
-          std::lock_guard<std::mutex> lock(ec_pool_mutex);
-          if (region_reserved_for_ec(idx)) {
-            reserved_for_ec = true;
-          } else {
-            regular_region_claimed[idx].store(1, std::memory_order_release);
-          }
-        } else if (region_reserved_for_ec(idx)) {
-          reserved_for_ec = true;
-        }
-        if (reserved_for_ec) {
-          idx = next;
-          goto retry_simple;
-        }
-        region = &regions[idx];
-        region->init(idx * RegionSize, bin);
+      while ((region = claim_fresh_flat_region(bin)) != nullptr) {
         if (!endpoint_is_eligible_for_allocation(region->get_endpoint_idx())) {
           if (endpoint_waiting_for_activation(region->get_endpoint_idx())) {
             // Preserve the v25 class/budget ownership while the
             // physical Region is parked for standby activation.
             standby_waiting_region_list[bin].insert_tail(claim(region));
           }
-          idx = next;
-          goto retry_simple;
+          continue;
         }
         return claim(region);
       }
@@ -1290,38 +1314,12 @@ class RemoteGlobalHeap {
       return region;
     }
 
-    size_t idx = used_heap_idx.load(std::memory_order_relaxed);
-  retry:
-    if (idx < regions_size) {
-      const size_t next = idx + 1;
-      if (!used_heap_idx.compare_exchange_weak(idx, next,
-                                               std::memory_order_acq_rel,
-                                               std::memory_order_relaxed)) {
-        goto retry;
-      }
-      bool reserved_for_ec = false;
-      if (regular_region_claimed != nullptr) {
-        std::lock_guard<std::mutex> lock(ec_pool_mutex);
-        if (region_reserved_for_ec(idx)) {
-          reserved_for_ec = true;
-        } else {
-          regular_region_claimed[idx].store(1, std::memory_order_release);
-        }
-      } else if (region_reserved_for_ec(idx)) {
-        reserved_for_ec = true;
-      }
-      if (reserved_for_ec) {
-        idx = next;
-        goto retry;
-      }
-      region = &regions[idx];
-      region->init(idx * RegionSize, bin);
+    while ((region = claim_fresh_flat_region(bin)) != nullptr) {
       if (!endpoint_is_eligible_for_allocation(region->get_endpoint_idx())) {
         if (endpoint_waiting_for_activation(region->get_endpoint_idx())) {
           standby_waiting_region_list[bin].insert_tail(region);
         }
-        idx = next;
-        goto retry;
+        continue;
       }
       if (!six_group::list_only_six::enabled() && six_group::enabled())
         region->ensure_six_group(requested_group);

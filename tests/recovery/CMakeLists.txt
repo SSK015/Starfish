@@ -17,6 +17,7 @@ set(RECOVERY_CPU_TESTS
     ec_direct_source_gate
     evict_breakdown
     ec_space_accounting
+    ec_range_capacity_competition
     ec_space_reporting
     ec_read_context
     ec_read_four_read
