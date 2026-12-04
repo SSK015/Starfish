@@ -3,6 +3,7 @@ set(RECOVERY_CPU_TESTS
     shutdown_completion
     config_uint8_numeric
     ec_batch_pending_backpressure
+    workload_backup_budget
     ec_batch_worker_private
     ec_diagnostic_counter
     ec_isal_codec

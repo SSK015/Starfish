@@ -640,7 +640,7 @@ class SmallObjectStripeManager {
   size_t stripe_capacity_ = 0;
   size_t shard_binding_count_ = 0;
   std::atomic<uint64_t> stripe_count_{0};
-  uint64_t backup_growth_limit_stripes_ = 0;
+  std::atomic<uint64_t> backup_growth_limit_stripes_{0};
   std::atomic<uint64_t> backup_growth_stripes_{0};
   std::mutex recovery_replacement_mutex_;
   std::atomic<uint64_t> recovery_replacement_limit_stripes_{0};
@@ -1697,7 +1697,9 @@ class SmallObjectStripeManager {
     if (backup_growth) {
       auto used = backup_growth_stripes_.load(std::memory_order_relaxed);
       do {
-        if (used >= backup_growth_limit_stripes_) return nullptr;
+        if (used >= backup_growth_limit_stripes_.load(
+                         std::memory_order_acquire))
+          return nullptr;
       } while (!backup_growth_stripes_.compare_exchange_weak(
           used, used + 1, std::memory_order_relaxed));
     }
@@ -1838,7 +1840,7 @@ class SmallObjectStripeManager {
     stripe_storage_.clear();
     stripe_storage_.reserve(stripe_capacity_);
     stripe_count_.store(0, std::memory_order_relaxed);
-    backup_growth_limit_stripes_ = 0;
+    backup_growth_limit_stripes_.store(0, std::memory_order_relaxed);
     backup_growth_stripes_.store(0, std::memory_order_relaxed);
     recovery_replacement_limit_stripes_.store(0, std::memory_order_relaxed);
     recovery_replacement_stripes_.store(0, std::memory_order_relaxed);
@@ -1847,16 +1849,24 @@ class SmallObjectStripeManager {
 
   void configure_backup_growth(uint64_t data_bytes) {
     const uint64_t quantum = kDataShards * shard_table_.shard_size();
-    backup_growth_limit_stripes_ =
+    const uint64_t limit =
         data_bytes / quantum + uint64_t(data_bytes % quantum != 0);
+    uint64_t current =
+        backup_growth_limit_stripes_.load(std::memory_order_relaxed);
+    while (current < limit &&
+           !backup_growth_limit_stripes_.compare_exchange_weak(
+               current, limit, std::memory_order_release,
+               std::memory_order_relaxed)) {
+    }
   }
 
   bool backup_growth_enabled() const {
-    return backup_growth_limit_stripes_ != 0;
+    return backup_growth_limit_stripes_.load(std::memory_order_acquire) != 0;
   }
 
   uint64_t backup_growth_data_limit_bytes() const {
-    return backup_growth_limit_stripes_ * kDataShards *
+    return backup_growth_limit_stripes_.load(std::memory_order_acquire) *
+           kDataShards *
            shard_table_.shard_size();
   }
 

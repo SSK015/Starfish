@@ -47,6 +47,15 @@ SIZES = {
 }
 
 
+# Reference footprints for the published full workloads, in bytes.
+# Other inputs use the runtime's observed live allocation high-water mark.
+WORKLOAD_MEMORY_BYTES = {
+    ("full", "bfs"): 17_520_802_816,
+    ("full", "mg"): 28_520_742_912,
+    ("full", "llama"): 26_954_711_068,
+}
+
+
 def config_text(fields):
     for value in fields.values():
         if not str(value) or any(c.isspace() for c in str(value)):
@@ -78,7 +87,18 @@ def read_site(path, app, profile):
     if (memory.get("numa_node") is not None and int(memory["numa_node"]) < 0
             or int(memory.get("ib_port", 1)) <= 0):
         raise ValueError("invalid memory NUMA node or InfiniBand port")
-    return compute, memory, paths, local, remote, workers, recipes, port
+    pct = tuning.get("remote_backup_budget_pct", site.get("remote_backup_budget_pct", 10))
+    footprint = tuning.get("workload_memory_bytes", WORKLOAD_MEMORY_BYTES.get((profile, app), 0))
+    if type(pct) is not int or not 0 <= pct <= 100:
+        raise ValueError("remote_backup_budget_pct must be an integer from 0 to 100")
+    if type(footprint) is not int or not 0 <= footprint <= 2**64 - 1:
+        raise ValueError("workload_memory_bytes must be an unsigned 64-bit integer")
+    backup = {
+        "enable_selective_backup": int(pct > 0), "remote_backup_mode": "ranked",
+        "remote_backup_budget_pct": pct, "remote_backup_budget_bytes": 0,
+        "workload_memory_bytes": footprint,
+    }
+    return compute, memory, paths, local, remote, workers, recipes, port, backup
 
 
 def ssh_args(host, command):
@@ -341,7 +361,7 @@ def main():
                         help="include detailed runtime teardown diagnostics")
     args = parser.parse_args()
     app, profile = args.app, args.profile
-    compute, memory, paths, local, remote_bytes, references, recipes, port = read_site(args.site, app, profile)
+    compute, memory, paths, local, remote_bytes, references, recipes, port, backup = read_site(args.site, app, profile)
     build = Path(paths["build_dir"]).expanduser().resolve()
     data = (args.data_dir or Path(paths["data_dir"])).expanduser().resolve()
     output = Path(paths["output_dir"]).expanduser().resolve()
@@ -355,7 +375,7 @@ def main():
         print(json.dumps({
             "app": app, "profile": profile, "target": target,
             "memory_host": memory["ssh"], "ports": list(range(port, port + count)),
-            "client_bytes": local, "bytes_per_server": remote_bytes,
+            "client_bytes": local, "bytes_per_server": remote_bytes, "backup": backup,
             "reference_workers": dict(zip(("app", "background", "mark"), references)),
             "inputs": [str(path) for path in inputs], "output_dir": str(output),
         }, indent=2))
@@ -392,6 +412,7 @@ def main():
         config = {**dict(line.split() for line in template if line and not line.startswith("#")), **config}
         config["local_resident_budget_bytes"] = local * 4 // 5
 
+    config.update(backup)
     check_memory("client", node, config)
     output.mkdir(parents=True, exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix=f"{app}-{profile}-", dir=output))

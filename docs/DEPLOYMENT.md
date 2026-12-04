@@ -105,17 +105,23 @@ may require rebuilding locally.
 
 ## Remote backup ranking
 
-Use `exclusive_cache 1`, `enable_selective_backup 1`, and
-`remote_backup_mode ranked` in the client configuration to enable budgeted
-selection by expected avoided protection work per backup byte. Ranked
-mode fills available capacity and applies scores when fetches compete
-for backup budget. Set `remote_backup_budget_bytes` for an explicit limit,
-or use `remote_backup_budget_pct` to allocate a fraction of remote memory
-(10% by default). Under budget pressure, the runtime considers a bounded,
-sampled set of retained candidates. Budgets up to 64 MiB and exact profiling
-(`logical_object_profile_sample_shift 0`) use a complete candidate index.
-`FARLIB_RUNTIME_DIAGNOSTICS=1` includes the admission and reclaim counters
-in the shutdown report.
+Exclusive caching defaults to ranked backups. The default budget is 10% of
+the workload's all-local memory requirement. Supply `workload_memory_bytes`
+to use a measured footprint, or leave it at 0 for an online estimate from
+the peak total size of simultaneously live far allocations. Set
+`remote_backup_budget_pct` to choose a different integer percentage.
+A positive `remote_backup_budget_bytes` overrides the percentage.
+Set `enable_selective_backup 0` to disable backups regardless of budget,
+or use 0% with no byte override. Remote capacity bounds the effective budget.
+
+Ranked mode fills available capacity and uses the expected avoided protection
+work per backup byte to choose among competing fetches. Under pressure it
+samples retained candidates. Exact profiling (`logical_object_profile_sample_shift 0`)
+or a budget ceiling of at most 64 MiB uses a complete candidate index.
+For an estimated workload, the index uses the remote capacity as its ceiling
+so its sampling rate stays fixed throughout the run. Set
+`FARLIB_RUNTIME_DIAGNOSTICS=1` to report the budget, peak reserved bytes,
+and admission and reclaim counters at shutdown.
 
 `test_backup_ranking_rdma` is a manual RDMA regression. Build it with
 `-DSTARFISH_BUILD_TESTS=ON`, then run it with a live memory endpoint, FT

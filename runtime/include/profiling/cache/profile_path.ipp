@@ -185,13 +185,32 @@ inline void detail::FullPopulationFrequencyTracker::move_entry(
   }
 }
 
-inline void ConcurrentArrayCache::register_live_entry(FarObjectEntry *entry) {
+inline void ConcurrentArrayCache::register_live_entry(FarObjectEntry *entry,
+                                                       size_t size) {
   full_population_frequency_tracker.register_entry(entry);
+  if (workload_memory_footprint != nullptr) {
+    const uint64_t old_budget = workload_memory_footprint->budget_bytes();
+    const uint64_t new_budget = workload_memory_footprint->record_allocation(
+        local_allocation_footprint(size));
+    if (new_budget > old_budget) {
+      if (batched_backup_budget)
+        batched_backup_budget->increase_limit(new_budget);
+      if (::starfish::ec_benchmark_phase::enabled()) {
+        remote_allocator.small_object_stripe_manager()
+            .configure_backup_growth(new_budget);
+      }
+    }
+  }
 }
 
-inline void ConcurrentArrayCache::unregister_live_entry(FarObjectEntry *entry) {
+inline void ConcurrentArrayCache::unregister_live_entry(FarObjectEntry *entry,
+                                                         size_t size) {
   full_population_frequency_tracker.unregister_entry(entry);
   unregister_ranked_backup_candidate(entry);
+  if (workload_memory_footprint != nullptr) {
+    ASSERT(workload_memory_footprint->record_deallocation(
+        local_allocation_footprint(size)));
+  }
 }
 
 inline void ConcurrentArrayCache::move_live_entry(FarObjectEntry *from,

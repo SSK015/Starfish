@@ -2,7 +2,8 @@
 
 How much of an InfiniBand link can Starfish use for random object accesses?
 This demo runs the standalone `bandwidth_microbenchmark` against one memory
-node with fault tolerance off. A reference run on two 100 Gbit/s hosts reached
+node using the default 10% ranked backup budget and `ft_method none`.
+An earlier run with backups disabled on two 100 Gbit/s hosts reached
 **94.32 Gbit/s of RDMA READ payload** at 48 application fibres (two rounds).
 The client reports the result for your hardware.
 
@@ -66,8 +67,10 @@ Stop the memory service with **Ctrl-C** when the client finishes.
 
 ## Reading the result
 
-Each client process initializes a 16 GiB working set of 4,000-byte objects.
-It then issues uniform random accesses over the full population with no pacing.
+Each client configures a nominal 16 GiB hot/cold workload using 4,000-byte
+objects, then issues uniform random accesses over the full population with
+no pacing. The runtime sizes the backup budget from the observed allocation
+footprint.
 Exclusive caching uses a 5.13 GiB local buffer and a 28.38 GiB remote buffer.
 By default, two fresh client processes each run three stages with 1, 2, and 3
 fibres per application worker for about 10 seconds per stage. The middle

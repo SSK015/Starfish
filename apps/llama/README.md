@@ -93,5 +93,9 @@ The client prints the path to `runtime.log` at startup. This file records
 placement diagnostics while the terminal displays the conversation.
 
 This configuration uses one memory server, an exclusive cache with a 4.8 GiB
-resident budget, and no fault tolerance or backup. Greedy decoding uses a
-shared limit of 512 positions for prompts and replies together.
+resident budget, and `ft_method none` (EC recovery disabled). Selective
+backup inherits the runtime's ranked mode and 10% budget. Unless
+`demo.config` sets `workload_memory_bytes`, the client launcher sets it to
+the selected checkpoint file's size, so replacement models use their own
+workload size. Greedy decoding uses a shared limit of 512 positions for
+prompts and replies together.

@@ -98,6 +98,18 @@ the full log path. Pass
 and LLaMA, 64 MiB for Wordcount, and 2 GiB for MG. Their remote allocations
 are 256 MiB each for BFS, LLaMA, and Wordcount and 32 GiB for MG.
 
+The default exclusive cache uses ranked Design 1 backups with a budget of 10%
+of the workload's all-local memory requirement. Set `remote_backup_budget_pct`
+in the site JSON to any integer from 0 (off) to 100. A value under
+`profiles.<profile>.<app>` overrides the site value. Full BFS, MG and LLaMA
+use the reference footprints for Friendster, the 1024³ grid and the 7B
+checkpoint. Set
+`profiles.<profile>.<app>.workload_memory_bytes` for a different input, or use
+0 to estimate the footprint from the peak simultaneous live allocations, as
+the other presets do. The memory server's capacity bounds the resulting budget.
+Pass `--runtime-diagnostics` to see the effective budget and the peak bytes
+actually reserved.
+
 You can set `compute.app_cores`, `compute.background_cores` and
 `compute.mark_cores` to override automatic core allocation. Override cache
 and endpoint capacities with `profiles.<profile>.<app>.client_bytes` and

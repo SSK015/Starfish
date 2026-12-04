@@ -34,7 +34,8 @@ class BatchedBackupBudget {
     void unlock() { busy.clear(std::memory_order_release); }
   };
   struct State {
-    const uint64_t limit, quantum;
+    std::atomic<uint64_t> limit;
+    const uint64_t quantum;
     alignas(128) std::atomic<uint64_t> issued{0};
     alignas(128) std::atomic<uint64_t> peak{0};
     mutable std::mutex registry;
@@ -54,10 +55,11 @@ class BatchedBackupBudget {
     bool grant(Account &a, uint64_t need) {
       uint64_t current = issued.load(std::memory_order_relaxed);
       for (;;) {
-        assert(current <= limit);
-        if (limit - current < need) return false;
+        const uint64_t limit_bytes = limit.load(std::memory_order_acquire);
+        assert(current <= limit_bytes);
+        if (limit_bytes - current < need) return false;
         const uint64_t amount =
-            std::min(limit - current, std::max(quantum, need));
+            std::min(limit_bytes - current, std::max(quantum, need));
         ++a.grant_attempts;
         if (issued.compare_exchange_weak(current, current + amount,
                                          std::memory_order_relaxed,
@@ -141,9 +143,19 @@ class BatchedBackupBudget {
  public:
   explicit BatchedBackupBudget(uint64_t limit, uint64_t quantum = 256 * 1024)
       : state(std::make_shared<State>(limit, quantum)) {}
+  // Dynamic workload caps only grow; already issued credits remain valid.
+  void increase_limit(uint64_t limit) {
+    assert(limit <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()));
+    uint64_t current = state->limit.load(std::memory_order_relaxed);
+    while (current < limit &&
+           !state->limit.compare_exchange_weak(current, limit,
+                                               std::memory_order_release,
+                                               std::memory_order_relaxed)) {
+    }
+  }
   bool acquire(Handle &handle, uint64_t bytes,
                bool reclaim_idle_on_failure = true) {
-    if (bytes > state->limit) return false;
+    if (bytes > state->limit.load(std::memory_order_acquire)) return false;
     auto &a = local(handle);
     const unsigned attempts = reclaim_idle_on_failure ? 2 : 1;
     for (unsigned attempt = 0; attempt != attempts; ++attempt) {
@@ -195,13 +207,14 @@ class BatchedBackupBudget {
     out.handles = state->accounts.size();
     out.issued_bytes = state->issued.load(std::memory_order_relaxed);
     out.peak_issued_bytes = state->peak.load(std::memory_order_relaxed);
-    assert(actual <= state->limit);
+    assert(actual <= state->limit.load(std::memory_order_acquire));
     out.actual_bytes = static_cast<int64_t>(actual);
     assert(out.actual_bytes >= 0);
     assert(static_cast<uint64_t>(out.actual_bytes) + out.cached_bytes ==
            out.issued_bytes);
-    assert(out.issued_bytes <= state->limit &&
-           out.peak_issued_bytes <= state->limit);
+    const uint64_t limit_bytes = state->limit.load(std::memory_order_acquire);
+    assert(out.issued_bytes <= limit_bytes &&
+           out.peak_issued_bytes <= limit_bytes);
     for (auto it = state->accounts.rbegin(); it != state->accounts.rend(); ++it)
       (*it)->unlock();
     return out;

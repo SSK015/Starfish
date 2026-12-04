@@ -41,11 +41,7 @@ inline size_t ConcurrentArrayCache::ranked_backup_candidate_shard(
 }
 
 inline size_t ConcurrentArrayCache::ranked_backup_candidate_sample_shift() const {
-  return logical_object_profile_sample_shift == 0 ||
-                 retained_backup_budget_bytes <=
-                     kRankedBackupExactIndexBudgetBytes
-             ? 0
-             : kRankedBackupCandidateSampleShift;
+  return ranked_backup_candidate_sample_shift_value;
 }
 
 inline bool ConcurrentArrayCache::ranked_backup_candidate_selected(

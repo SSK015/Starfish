@@ -12,8 +12,40 @@ inline void ConcurrentArrayCache::print_design1_diagnostics() const {
            peak_retained_backup_bytes.load() == 0);
     std::cout << "remote backup peak kind: issued_upper_bound" << std::endl;
   }
-  std::cout << "remote backup budget bytes: " << retained_backup_budget_bytes
+  std::cout << "remote backup budget bytes: "
+            << current_backup_budget_bytes() << std::endl;
+  std::cout << "remote backup budget source: "
+            << (backup_budget_plan.source ==
+                        design1::BackupBudgetSource::AbsoluteBytes
+                    ? "absolute_bytes"
+                    : (backup_budget_plan.source ==
+                               design1::BackupBudgetSource::
+                                   ExplicitWorkloadPercentage
+                           ? "explicit_workload_percentage"
+                           : (backup_budget_plan.source ==
+                                      design1::BackupBudgetSource::
+                                          ObservedWorkloadPercentage
+                                  ? "observed_workload_percentage"
+                                  : "off")))
             << std::endl;
+  const uint64_t workload_t_bytes =
+      explicit_workload_memory_bytes != 0
+          ? explicit_workload_memory_bytes
+          : (workload_memory_footprint != nullptr
+                 ? workload_memory_footprint->high_water_bytes()
+                 : 0);
+  const char *workload_t_source =
+      explicit_workload_memory_bytes != 0
+          ? "explicit"
+          : (workload_memory_footprint != nullptr
+                 ? "observed_live_high_water"
+                 : "not_estimated");
+  std::cout << "workload_memory_T_bytes=" << workload_t_bytes
+            << " source=" << workload_t_source;
+  if (workload_memory_footprint != nullptr)
+    std::cout << " current_live_bytes="
+              << workload_memory_footprint->live_bytes();
+  std::cout << std::endl;
   std::cout << "remote backup current bytes: " << backup_usage_snapshot()
             << std::endl;
   std::cout << "remote backup peak bytes: " << backup_peak_snapshot()
@@ -24,13 +56,11 @@ inline void ConcurrentArrayCache::print_design1_diagnostics() const {
     ASSERT(peak_retained_backup_bytes.load() == 0);
     ASSERT(backup_usage_snapshot() == 0);
   }
-  std::cout << "remote backup mode: "
-            << (object_profiled_backup_mode
-                    ? "object_profiled"
-                    : (profiled_backup_mode
-                           ? "profiled"
-                           : (segmented_backup_mode ? "segmented" : "greedy")))
-            << std::endl;
+  const char *backup_mode_name =
+      backup_budget_plan.source == design1::BackupBudgetSource::Disabled
+          ? "off"
+          : ::starfish::get_config().remote_backup_mode.c_str();
+  std::cout << "remote backup mode: " << backup_mode_name << std::endl;
   std::cout << "resident local budget bytes: " << resident_local_budget_bytes
             << std::endl;
   std::cout << "resident local current bytes: "

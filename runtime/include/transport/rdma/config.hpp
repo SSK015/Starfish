@@ -70,6 +70,11 @@ struct Configure {
   // Derived values
   size_t remote_total = 0;  // server_count * server_buffer_size
 
+  bool selective_backup_requested() const {
+    return exclusive_cache && enable_selective_backup &&
+           (remote_backup_budget_bytes != 0 || remote_backup_budget_pct != 0);
+  }
+
   // Parsed endpoint addresses (populated after from_file)
   std::vector<std::string> server_addr_list;
   std::vector<std::string> server_port_list;
@@ -267,6 +272,11 @@ struct Configure {
           std::string(
               "ft_method must be one of none, sponge, ec_batch (got \"") +
           ft_method + "\")");
+    }
+
+    if (selective_backup_requested() && remote_backup_budget_bytes == 0 &&
+        remote_backup_budget_pct > 100) {
+      config_error("remote_backup_budget_pct must be <= 100");
     }
 
     profiling_enabled = profiling_method != "disabled";

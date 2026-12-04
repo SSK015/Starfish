@@ -21,5 +21,6 @@
     "data_dir": "data",
     "output_dir": "runs"
   },
+  "remote_backup_budget_pct": 10,
   "profiles": {}
 }

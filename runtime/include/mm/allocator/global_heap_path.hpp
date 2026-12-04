@@ -112,7 +112,7 @@ inline void GlobalHeap::register_heap(void *buffer, size_t size) {
     const bool legacy_invalid =
         !simple_region_heat::enabled() || !list_only_six::enabled() ||
         config.enable_region_resident_placement || !config.exclusive_cache ||
-        config.enable_selective_backup;
+        config.selective_backup_requested();
     const bool resident_invalid =
         !simple_region_heat::enabled() || !list_only_six::enabled() ||
         !simple_region_budget::six_enabled() ||

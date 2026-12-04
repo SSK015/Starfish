@@ -3,6 +3,7 @@
 #include "mm/placement/backup_usage_shards.hpp"
 #include "mm/placement/batched_backup_budget.hpp"
 #include "mm/placement/backup_policy.hpp"
+#include "mm/placement/workload_backup_budget.hpp"
 #include <x86intrin.h>
 
 #include <array>
@@ -400,7 +401,12 @@ class ConcurrentArrayCache {
       std::atomic<uint64_t> peak_retained_backup_bytes{0};
   alignas(STARFISH_BACKUP_ACCOUNTING_CACHELINE_ISOLATION
               ? 64
-              : alignof(uint64_t)) uint64_t retained_backup_budget_bytes{0};
+              : alignof(design1::BackupBudgetPlan))
+      design1::BackupBudgetPlan backup_budget_plan{};
+  std::unique_ptr<design1::ObservedWorkloadFootprint>
+      workload_memory_footprint;
+  uint64_t explicit_workload_memory_bytes{0};
+  size_t ranked_backup_candidate_sample_shift_value{0};
   // Keep the next mutable field off the read-mostly budget's cache line.
   alignas(STARFISH_BACKUP_ACCOUNTING_CACHELINE_ISOLATION
               ? 64
@@ -716,14 +722,31 @@ class ConcurrentArrayCache {
   void release_resident_placement_allocation(const FarObjectEntry &entry,
                                              uint64_t footprint_bytes);
 
+  uint64_t current_backup_budget_bytes() const {
+    if (backup_budget_plan.source ==
+        design1::BackupBudgetSource::ObservedWorkloadPercentage) {
+      return workload_memory_footprint == nullptr
+                 ? 0
+                 : std::min(backup_budget_plan.cap_bytes,
+                            workload_memory_footprint->budget_bytes());
+    }
+    return backup_budget_plan.cap_bytes;
+  }
+
+  bool dynamic_backup_budget() const {
+    return backup_budget_plan.source ==
+           design1::BackupBudgetSource::ObservedWorkloadPercentage;
+  }
+
   bool ranked_backup_policy_enabled() const {
     return ranked_backup_candidates != nullptr;
   }
 
   bool selective_backup_enabled() const {
     const auto &config = ::starfish::get_config();
-    return config.exclusive_cache && config.enable_selective_backup &&
-           retained_backup_budget_bytes != 0;
+    return config.selective_backup_requested() &&
+           backup_budget_plan.source != design1::BackupBudgetSource::Disabled &&
+           current_backup_budget_bytes() != 0;
   }
 
   bool local_placement_allows_remote_backup(const FarObjectEntry &entry) const {
@@ -1116,9 +1139,8 @@ class ConcurrentArrayCache {
 
   bool try_acquire_remote_backup_budget(size_t bytes,
                                         bool fibre_context = false) {
-    if (!selective_backup_enabled() || bytes > retained_backup_budget_bytes) {
-      return false;
-    }
+    const uint64_t budget = current_backup_budget_bytes();
+    if (!selective_backup_enabled() || bytes > budget) return false;
     if (batched_backup_budget) {
       auto &handle = fibre_context ? current_backup_budget_handle()
                                    : current_backup_thread_handle();
@@ -1130,7 +1152,7 @@ class ConcurrentArrayCache {
       return true;
     }
     uint64_t current = retained_backup_bytes.load(std::memory_order_relaxed);
-    while (current <= retained_backup_budget_bytes - bytes) {
+    while (current <= budget - bytes) {
       if (retained_backup_bytes.compare_exchange_weak(
               current, current + bytes, std::memory_order_acq_rel,
               std::memory_order_relaxed)) {
@@ -1168,7 +1190,7 @@ class ConcurrentArrayCache {
       std::cerr << event
                 << " ordinal=" << reject_ordinal << " bytes=" << bytes
                 << " retained=" << backup_usage_snapshot()
-                << " budget=" << retained_backup_budget_bytes << std::endl;
+                << " budget=" << current_backup_budget_bytes() << std::endl;
     }
     profile::count_remote_backup_rejected(bytes);
   }
@@ -1177,7 +1199,8 @@ class ConcurrentArrayCache {
                                        FarObjectEntry &requester) {
     ASSERT(segmented_backup_enabled());
     profile::count_remote_backup_admission_attempt();
-    if (bytes > retained_backup_budget_bytes) {
+    const uint64_t budget = current_backup_budget_bytes();
+    if (bytes > budget) {
       profile::count_remote_backup_rejected(bytes);
       return false;
     }
@@ -1204,9 +1227,7 @@ class ConcurrentArrayCache {
             const uint64_t used_bytes =
                 used_snapshot > 0 ? static_cast<uint64_t>(used_snapshot) : 0;
             const uint64_t available_bytes =
-                used_bytes >= retained_backup_budget_bytes
-                    ? 0
-                    : retained_backup_budget_bytes - used_bytes;
+                used_bytes >= budget ? 0 : budget - used_bytes;
             const uint64_t deficit_bytes =
                 bytes > available_bytes ? bytes - available_bytes : 0;
             const bool reclaimed =
@@ -1251,7 +1272,7 @@ class ConcurrentArrayCache {
       std::cerr << "profiled_backup.budget_full action=wait"
                 << " ordinal=" << wait_ordinal << " bytes=" << bytes
                 << " retained=" << backup_usage_snapshot()
-                << " budget=" << retained_backup_budget_bytes << std::endl;
+                << " budget=" << current_backup_budget_bytes() << std::endl;
     }
     const uint64_t wait_start = get_cycles();
     bool suspended = profile::suspend_work();
@@ -4695,7 +4716,7 @@ class ConcurrentArrayCache {
         // or the entry is recycled.
         entry.clear_recompute_metadata();
         entry.reset_frequency_profile();
-        unregister_live_entry(&entry);
+        unregister_live_entry(&entry, size);
         deallocate_local(entry.local_addr(), entry);
         {
           uint64_t remote_addr = entry.remote_addr();
@@ -4735,7 +4756,7 @@ class ConcurrentArrayCache {
         // lifetime independent of the eventual entry destructor.
         entry.clear_recompute_metadata();
         entry.reset_frequency_profile();
-        unregister_live_entry(&entry);
+        unregister_live_entry(&entry, size);
         {
           uint64_t remote_addr = entry.remote_addr();
           if (remote_addr == FarObjectEntry::RemoteAddrInvalid48) {
@@ -4860,7 +4881,7 @@ class ConcurrentArrayCache {
     };
     const auto retained_offset = member_offset(&retained_backup_bytes);
     const auto peak_offset = member_offset(&peak_retained_backup_bytes);
-    const auto budget_offset = member_offset(&retained_backup_budget_bytes);
+    const auto budget_offset = member_offset(&backup_budget_plan);
     const auto resident_offset = member_offset(&resident_local_bytes);
     if constexpr (STARFISH_BACKUP_ACCOUNTING_CACHELINE_ISOLATION) {
       if (reinterpret_cast<uintptr_t>(this) % 64 != 0 ||
@@ -4956,14 +4977,18 @@ class ConcurrentArrayCache {
         config.resident_profile_migration_budget_objects;
     resident_local_budget_bytes =
         std::min<uint64_t>(config.local_resident_budget_bytes, local_buf_size);
-    if (config.exclusive_cache && config.enable_selective_backup) {
-      uint64_t configured_budget = config.remote_backup_budget_bytes;
-      if (configured_budget == 0) {
-        configured_budget =
-            remote_buf_size * config.remote_backup_budget_pct / 100;
-      }
-      retained_backup_budget_bytes =
-          std::min<uint64_t>(configured_budget, remote_buf_size);
+    explicit_workload_memory_bytes = config.workload_memory_bytes;
+    backup_budget_plan = design1::resolve_backup_budget(
+        config.exclusive_cache, config.enable_selective_backup, remote_buf_size,
+        config.remote_backup_budget_bytes, config.remote_backup_budget_pct,
+        config.workload_memory_bytes);
+    if (backup_budget_plan.source ==
+        design1::BackupBudgetSource::ObservedWorkloadPercentage) {
+      workload_memory_footprint =
+          std::make_unique<design1::ObservedWorkloadFootprint>(
+              backup_budget_plan.cap_bytes, config.remote_backup_budget_pct);
+    }
+    if (backup_budget_plan.source != design1::BackupBudgetSource::Disabled) {
       if (config.remote_backup_mode != "greedy" &&
           config.remote_backup_mode != "segmented" &&
           config.remote_backup_mode != "profiled" &&
@@ -4982,12 +5007,21 @@ class ConcurrentArrayCache {
       if (segmented_backup_mode && !ranked_backup_mode) {
         ASSERT(resident_local_budget_bytes != 0);
       }
+      if (ranked_backup_mode) {
+        ranked_backup_candidate_sample_shift_value =
+            logical_object_profile_sample_shift == 0 ||
+                    backup_budget_plan.cap_bytes <=
+                        kRankedBackupExactIndexBudgetBytes
+                ? 0
+                : kRankedBackupCandidateSampleShift;
+      }
     }
     if (::starfish::ec_benchmark_phase::enabled()) {
       auto &stripes = remote_allocator.small_object_stripe_manager();
-      stripes.configure_backup_growth(retained_backup_budget_bytes);
+      stripes.configure_backup_growth(current_backup_budget_bytes());
       std::cout << "INFO: ec_backup_growth budget_data_bytes="
-                << retained_backup_budget_bytes << " capacity_data_limit_bytes="
+                << current_backup_budget_bytes()
+                << " capacity_data_limit_bytes="
                 << stripes.backup_growth_data_limit_bytes()
                 << " allocation_unit_data_bytes="
                 << 4 * stripes.shard_table().shard_size()
@@ -4996,8 +5030,8 @@ class ConcurrentArrayCache {
     const uint64_t max_transient_local_bytes =
         local_buf_size - resident_local_budget_bytes;
     backup_covers_transient_window =
-        segmented_backup_mode &&
-        retained_backup_budget_bytes >= max_transient_local_bytes;
+        segmented_backup_mode && !dynamic_backup_budget() &&
+        current_backup_budget_bytes() >= max_transient_local_bytes;
     if (ranked_backup_mode && !backup_covers_transient_window) {
       ranked_backup_candidates =
           std::make_unique<RankedBackupCandidateRegistry>();
@@ -5006,6 +5040,10 @@ class ConcurrentArrayCache {
     all_nonresident_backup_mode =
         env_flag_or_default("FARLIB_ALL_NONRESIDENT_BACKUP", false);
     if (all_nonresident_backup_mode) {
+      if (dynamic_backup_budget()) {
+        ERROR(
+            "all-nonresident backup requires explicit workload_memory_bytes or remote_backup_budget_bytes");
+      }
       if (!config.enable_region_resident_placement ||
           !selective_backup_enabled() || !segmented_backup_enabled() ||
           !backup_covers_transient_window) {
@@ -5017,7 +5055,7 @@ class ConcurrentArrayCache {
           << " local_bytes=" << local_buf_size
           << " resident_budget_bytes=" << resident_local_budget_bytes
           << " transient_capacity_bytes=" << max_transient_local_bytes
-          << " backup_budget_bytes=" << retained_backup_budget_bytes
+          << " backup_budget_bytes=" << current_backup_budget_bytes()
           << std::endl;
     }
     std::cout << "remote backup covers transient window: "
@@ -5053,12 +5091,14 @@ class ConcurrentArrayCache {
     // Keep the stable branch default; v13's credit policy is available
     // only when explicitly selected for its recovery experiment.
     if (env_flag_or_default("FARLIB_BACKUP_CREDITS", false)) {
-      if (!selective_backup_enabled() || bypass_backup_usage) {
+      if (backup_budget_plan.source ==
+              design1::BackupBudgetSource::Disabled ||
+          bypass_backup_usage) {
         ERROR(
             "backup credits require enabled backup and cannot combine with counter bypass");
       }
       batched_backup_budget = std::make_unique<BatchedBackupBudget>(
-          retained_backup_budget_bytes, ::starfish::allocator::RegionSize);
+          current_backup_budget_bytes(), ::starfish::allocator::RegionSize);
       std::cout
           << "backup_credits enabled=1 capacity_check=strict"
           << " acquire=fibre_fetch_or_native_completion release=os_thread_local"
@@ -5085,7 +5125,7 @@ class ConcurrentArrayCache {
       if (!::starfish::simple_region_budget::six_enabled() ||
           !::starfish::simple_region_heat::enabled() ||
           ::starfish::allocator::six_group::enabled() ||
-          !config.exclusive_cache || config.enable_selective_backup)
+          !config.exclusive_cache || config.selective_backup_requested())
         throw std::invalid_argument(
             "dirty observer requires simple-six exclusive, backup OFF");
 #ifdef REMOTE_REGION_ALLOCATOR
@@ -5439,7 +5479,7 @@ class ConcurrentArrayCache {
         ::starfish::simple_region_heat::local_resident_enabled();
     s.backup_used_bytes = backup_usage_snapshot();
     s.backup_peak_bytes = backup_peak_snapshot();
-    s.backup_budget_bytes = retained_backup_budget_bytes;
+    s.backup_budget_bytes = current_backup_budget_bytes();
     s.resident_regions = heap.get_resident_reserved_regions();
     s.resident_budget_regions = heap.get_resident_region_budget();
     s.resident_bytes = s.resident_regions * ::starfish::allocator::RegionSize;
@@ -5491,8 +5531,8 @@ class ConcurrentArrayCache {
     default_instance.reset();
   }
 
-  void register_live_entry(FarObjectEntry *entry);
-  void unregister_live_entry(FarObjectEntry *entry);
+  void register_live_entry(FarObjectEntry *entry, size_t size);
+  void unregister_live_entry(FarObjectEntry *entry, size_t size);
   void move_live_entry(FarObjectEntry *from, FarObjectEntry *to);
 
   struct LogicalObjectProfileSnapshot {
@@ -5830,7 +5870,7 @@ class ConcurrentArrayCache {
           .resident_current_bytes.fetch_add(resident_footprint,
                                             std::memory_order_relaxed);
     }
-    register_live_entry(entry);
+    register_live_entry(entry, size);
     return {obj, local_ptr};
   }
 

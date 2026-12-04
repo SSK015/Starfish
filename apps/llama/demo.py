@@ -181,6 +181,8 @@ def main():
             "evacuate_thread_cnt": len(background_cpus),
             "mark_thread_cnt": mark_count,
         }
+        if "workload_memory_bytes" not in config:
+            worker_config["workload_memory_bytes"] = model.stat().st_size
 
     build = args.build_dir.expanduser().resolve()
     build.mkdir(parents=True, exist_ok=True)
