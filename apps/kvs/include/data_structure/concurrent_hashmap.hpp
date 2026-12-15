@@ -28,10 +28,20 @@ private:
         Val val;
     };
 
+    // The low bits choose the home bucket. A mismatch in the high bits
+    // proves that a candidate is unrelated without fetching its far value.
+    static constexpr uint16_t tag_of(size_t hash) noexcept {
+        return static_cast<uint16_t>(hash >> (sizeof(hash) * 8 - 16));
+    }
+
     struct BucketEntry {
         constexpr static uintptr_t kBusyPtr = 0x1;
         std::atomic_uint32_t bitmap;
         Spinlock spin;
+        // Occupies padding before timestamp. The publishing home bucket's
+        // lock protects this field, not this physical slot's own lock.
+        // Never inspect it during an optimistic, unlocked read.
+        uint16_t key_tag{0};
         std::atomic_uint64_t timestamp;
         UniqueFarPtr<KVData> ptr;
 
@@ -66,7 +76,16 @@ private:
         }
 
         bool cas_busy() { return ptr.cas_null_to_busy(); }
+
+        void relocate_to(BucketEntry &destination) {
+            ptr.atomic_move_to_and_set_busy(destination.ptr);
+            destination.key_tag = key_tag;
+        }
     };
+
+    static_assert(sizeof(BucketEntry) == 2 * sizeof(uint64_t) +
+                                           sizeof(UniqueFarPtr<KVData>),
+                  "key tag must fit in the existing bucket");
 
     constexpr static uint32_t kNeighborhood = 32;
     constexpr static uint32_t kMaxRetries = 2;
@@ -90,13 +109,14 @@ private:
         }
     }
 
-    LiteAccessor<KVData> access_entry(BucketEntry *entry, __DMH__,
-                                      DereferenceScope &scope) {
+    template <bool Mut = false>
+    LiteAccessor<KVData, Mut> access_entry(BucketEntry *entry, __DMH__,
+                                           DereferenceScope &scope) {
         if (deref_stats_enabled()) {
             bool at_local = cache::at_local(entry->ptr.obj());
             record_deref(at_local);
         }
-        return entry->ptr.access(__on_miss__, scope);
+        return entry->ptr.template access<Mut>(__on_miss__, scope);
     }
 
 public:
@@ -113,6 +133,10 @@ public:
     bool get(const Key &key, Val *val, __DMH__, DereferenceScope &scope,
              bool debug_locked = false);
     bool put(const Key &key, Val val, __DMH__, DereferenceScope &scope);
+    // Precondition: this key belongs to a fully populated, fixed key set.
+    // For arbitrary keys (including insertions), use put().
+    bool update_known_present(const Key &key, const Val &val, __DMH__,
+                              DereferenceScope &scope);
     bool remove(const Key &key, __DMH__, DereferenceScope &scope);
     template <typename Fn>
     void for_each_locked(Fn &&fn, __DMH__, DereferenceScope &scope);
@@ -432,7 +456,7 @@ public:
                     auto *from_entry = &(hash_map->buckets_[idx + offset]);
                     auto *to_entry = &(hash_map->buckets_[bucket_idx]);
 
-                    from_entry->ptr.atomic_move_to_and_set_busy(to_entry->ptr);
+                    from_entry->relocate_to(*to_entry);
                     assert(!anchor_entry->has_bitmap(1u << distance));
                     anchor_entry->add_bitmap(1u << distance);
                     anchor_entry->set_timestamp(anchor_entry->get_timestamp() +
@@ -464,6 +488,7 @@ public:
             // Write object.
             data->key = *Context::get_key();
             data->val = Context::get_value();
+            final_entry->key_tag = tag_of(hash_map->get_hash(data->key));
 
             // Update the bitmap of the final bucket.
             assert(!bucket->has_bitmap(1u << distance_to_orig_bucket));
@@ -477,6 +502,15 @@ public:
     };
 
     std::atomic<size_t> size;
+
+    // The fixed array has one inline far pointer per bucket, including
+    // empty slots and the neighborhood tail. No table scan is required.
+    struct BucketStorage {
+        static constexpr size_t bucket_bytes = sizeof(BucketEntry);
+        static constexpr size_t reference_bytes = sizeof(decltype(BucketEntry::ptr));
+        size_t count;
+    };
+    BucketStorage bucket_storage() const noexcept { return {kNumEntries_}; }
 
     template <bool Mut>
     struct DefaultGetCont {
@@ -764,7 +798,7 @@ public:
                     auto *from_entry = &(map->buckets_[idx + offset]);
                     auto *to_entry = &(map->buckets_[bucket_idx]);
 
-                    from_entry->ptr.atomic_move_to_and_set_busy(to_entry->ptr);
+                    from_entry->relocate_to(*to_entry);
                     assert(!anchor_entry->has_bitmap(1u << distance));
                     anchor_entry->add_bitmap(1u << distance);
                     anchor_entry->set_timestamp(anchor_entry->get_timestamp() +
@@ -797,6 +831,7 @@ public:
             // Write object.
             data->key = std::move(key);
             data->val = std::move(val);
+            final_entry->key_tag = tag_of(map->get_hash(data->key));
 
             // Update the bitmap of the final bucket.
             assert(!bucket->has_bitmap(1u << distance_to_orig_bucket));
@@ -834,7 +869,7 @@ inline bool ConcurrentHashMap<Key, Val, Hash>::get(const Key &key, Val *val,
                                                    __DMH__,
                                                    DereferenceScope &scope,
                                                    bool debug_locked) {
-    uint32_t hash = get_hash(key);
+    const size_t hash = get_hash(key);
     uint32_t bucket_idx = hash & kHashMask_;
     BucketEntry *bucket = &(buckets_[bucket_idx]);
 
@@ -847,11 +882,15 @@ inline bool ConcurrentHashMap<Key, Val, Hash>::get(const Key &key, Val *val,
             bucket->spin.lock(scope);
         }
 
-        timestamp = bucket->get_timestamp();
+        if constexpr (!Lock) timestamp = bucket->get_timestamp();
         uint32_t bitmap = bucket->load_bitmap();
         while (bitmap) {
             auto offset = __builtin_ctz(bitmap);
+            bitmap &= bitmap - 1;
             entry = &buckets_[bucket_idx + offset];
+            if constexpr (Lock) {
+                if (entry->key_tag != tag_of(hash)) continue;
+            }
             if (!entry->ptr.is_null()) [[likely]] {
                 LiteAccessor<KVData> data = access_entry(entry, __on_miss__, scope);
                 if (!data.is_null() && data->key == key) {
@@ -863,7 +902,6 @@ inline bool ConcurrentHashMap<Key, Val, Hash>::get(const Key &key, Val *val,
                 }
             }
 
-            bitmap ^= (1 << offset);
         }
 
         if constexpr (Lock) {
@@ -895,11 +933,48 @@ inline bool ConcurrentHashMap<Key, Val, Hash>::get(const Key &key, Val *val,
 }
 
 template <typename Key, typename Val, typename Hash>
+inline bool ConcurrentHashMap<Key, Val, Hash>::update_known_present(
+    const Key &key, const Val &val, __DMH__, DereferenceScope &scope) {
+    const size_t hash = get_hash(key);
+    auto *bucket = &buckets_[hash & kHashMask_];
+    bucket->spin.lock(scope);
+    uint32_t candidates = 0;
+    for (auto bits = bucket->load_bitmap(); bits; bits &= bits - 1) {
+        const auto offset = __builtin_ctz(bits);
+        if (bucket[offset].key_tag == tag_of(hash)) candidates |= 1u << offset;
+    }
+    // A tag collision requires read-only disambiguation. Never dirty a
+    // different key or discard its retained backup while looking for ours.
+    if (candidates & (candidates - 1)) {
+        while (candidates) {
+            auto *slot = bucket + __builtin_ctz(candidates);
+            auto data = access_entry(slot, __on_miss__, scope);
+            if (data->key == key) break;
+            candidates &= candidates - 1;
+        }
+    }
+    if (!candidates) {
+        bucket->spin.unlock();
+        return false;
+    }
+
+    // With known membership, a sole candidate must be the requested key.
+    // The mutable access still fetches the real object and invalidates its
+    // backup. Verify the full key before replacing any payload bytes.
+    auto *slot = bucket + __builtin_ctz(candidates);
+    auto data = access_entry<true>(slot, __on_miss__, scope);
+    ASSERT(data->key == key);
+    data->val = val;
+    bucket->spin.unlock();
+    return true;
+}
+
+template <typename Key, typename Val, typename Hash>
 inline bool ConcurrentHashMap<Key, Val, Hash>::put(const Key &key, Val val,
                                                    __DMH__,
                                                    DereferenceScope &scope) {
     // 1. get bucket index
-    uint32_t hash = get_hash(key);
+    const size_t hash = get_hash(key);
     uint32_t bucket_idx = hash & kHashMask_;
     BucketEntry *bucket = &(buckets_[bucket_idx]);
     uint32_t orig_bucket_idx = bucket_idx;
@@ -909,7 +984,9 @@ inline bool ConcurrentHashMap<Key, Val, Hash>::put(const Key &key, Val val,
     uint32_t bitmap = bucket->load_bitmap();
     while (bitmap) {
         auto offset = __builtin_ctz(bitmap);
+        bitmap &= bitmap - 1;
         BucketEntry *entry = bucket + offset;
+        if (entry->key_tag != tag_of(hash)) continue;
         assert(!entry->ptr.is_null());
         LiteAccessor<KVData> data = access_entry(entry, __on_miss__, scope);
 
@@ -919,17 +996,11 @@ inline bool ConcurrentHashMap<Key, Val, Hash>::put(const Key &key, Val val,
             // of upgrading a read accessor in place.  Selective-backup mode
             // must invalidate a retained remote copy before this write; the
             // mutable path owns that state transition and its move-lock.
-            if (deref_stats_enabled()) {
-                bool at_local = cache::at_local(entry->ptr.obj());
-                record_deref(at_local);
-            }
-            auto mutable_data =
-                entry->ptr.template access<true>(__on_miss__, scope);
+            auto mutable_data = access_entry<true>(entry, __on_miss__, scope);
             mutable_data->val = std::move(val);
             bucket->spin.unlock();
             return true;
         }
-        bitmap ^= (1 << offset);
     }
 
     // 2.2 not exists, find empty slot to insert
@@ -978,7 +1049,7 @@ inline bool ConcurrentHashMap<Key, Val, Hash>::put(const Key &key, Val val,
             auto *to_entry = &buckets_[bucket_idx];
 
             // now, to is busy, from is valid
-            from_entry->ptr.atomic_move_to_and_set_busy(to_entry->ptr);
+            from_entry->relocate_to(*to_entry);
             // now, from is busy, to is valid
             assert(!anchor_entry->has_bitmap(1u << distance));
             anchor_entry->add_bitmap(1u << distance);
@@ -1010,6 +1081,7 @@ inline bool ConcurrentHashMap<Key, Val, Hash>::put(const Key &key, Val val,
     // Write object.
     data->key = key;
     data->val = std::move(val);
+    final_entry->key_tag = tag_of(hash);
 
     // Update the bitmap of the final bucket.
     assert(!bucket->has_bitmap(1u << distance_to_orig_bucket));

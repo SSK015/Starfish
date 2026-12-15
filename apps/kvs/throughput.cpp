@@ -10,6 +10,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -21,11 +22,16 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "latency_mode.hpp"
 #include "logging.hpp"
+#include "queue_validation.hpp"
 #include "profiling/benchmark_memory.hpp"
+#if !defined(STARFISH_KVS_NONFT_COMPAT) && !defined(NO_REMOTE)
+#include "profiling/runtime_metadata_reporter.hpp"
+#endif
 #include "completion_series.hpp"
 #include "async/stream_runner.hpp"
 #include "mm/cache/cache.hpp"
@@ -189,12 +195,14 @@ public:
     struct Request {
         OpType op_type;
         const str_key_t& key;
-        const str_value_t& value;
+        // For checked queues this is also the host copy of the last
+        // acknowledged value. Producers only bind references to fixed data.
+        str_value_t& value;
         uint64_t mutation_version;
         size_t queue_index;
         uint64_t request_start_ns;
 
-        Request(OpType op_type, const str_key_t& key, const str_value_t& value,
+        Request(OpType op_type, const str_key_t& key, str_value_t& value,
                 uint64_t mutation_version = 0)
             : op_type(op_type), key(key), value(value),
               mutation_version(mutation_version), queue_index(0) {}
@@ -281,7 +289,7 @@ public:
             " request_fingerprint=", receipt.fingerprint);
     }
 
-    void verify_mutating_values(size_t requested_samples) {
+    void verify_mutating_values(size_t requested_samples, bool latest = false) {
         if (!mutating_values_enabled() || requested_samples == 0) return;
         const size_t samples = std::min(requested_samples, data.size());
         RootDereferenceScope scope;
@@ -290,6 +298,7 @@ public:
             str_value_t value;
             ASSERT(remote_hash_table.get(data[idx].first, &value, scope));
             ASSERT(valid_versioned_value(value, data[idx].second));
+            ASSERT(!latest || value == data[idx].second);
         }
         kvs_logging::write_record(stdout, "kvs_post_verify checked=", samples,
                                   " failures=0");
@@ -302,7 +311,7 @@ public:
                                    size_t qi_end);
 
     void run_direct(const Config& config, size_t fibres, bool miss_yield);
-    template<bool RecordCompletions>
+    template<bool RecordCompletions, bool VerifyLatest>
     void run_direct_observed(const Config& config, size_t fibres, bool miss_yield);
 
     bool run_latency(const Config& config, size_t fibres,
@@ -319,27 +328,30 @@ private:
             kvs_logging::write_record(stdout, "Initialize: loading ",
                                       initial_count, " K-V pairs");
         data.reserve(initial_count);
-        local_hash_table.reserve(initial_count);
+        if constexpr (EnableLocalBench) local_hash_table.reserve(initial_count);
         std::optional<boost::timer::progress_display> progress;
         if (verbose) {
             kvs_logging::write_record(stdout, "Loading Data...");
             progress.emplace(initial_count);
         }
+        InitialDataRandom input;
         RootDereferenceScope scope;
         for (size_t i = 0; i < initial_count; i++) {
-            str_key_t key = str_key_t::random();
-            str_value_t value = str_value_t::random();
+            str_key_t key = str_key_t::random(input);
+            str_value_t value = str_value_t::random(input);
             str_value_t stored_value = value;
             if (mutating_values_enabled()) {
                 stamp_version(stored_value, (1ULL << 63) | (i + 1));
             }
             ASSERT(remote_hash_table.put(key, stored_value, scope));
-            data.push_back({key, value});
+            data.push_back({key, stored_value});
             if constexpr (EnableLocalBench) {
                 local_hash_table[key] = stored_value;
             }
             if (progress) ++*progress;
         }
+        kvs_logging::write_record(stdout, "kvs_input_stream private_state=",
+                                  input.local(), " count=", initial_count);
     }
 
 private:
@@ -383,7 +395,13 @@ protected:
     size_t n_queue;
     std::atomic_bool serving;
     RequestQueue request_queue[MaxNQueue];
-    std::array<std::array<uint64_t, 3>, MaxNQueue> completed_by_queue{};
+    using InlineQueue = kvs_validation::SyncQueue<Workload::Request, QueueCap>;
+    std::unique_ptr<InlineQueue[]> sync_queues;
+    struct alignas(64) QueueCounts {
+        std::array<uint64_t, 3> completed{};
+        kvs_validation::Receipt<RootDereferenceScope> checked{};
+    };
+    std::array<QueueCounts, MaxNQueue> counts_{};
 
 public:
     Server(size_t n_queue) : n_queue(n_queue) {
@@ -395,10 +413,20 @@ public:
 
     virtual void serve(size_t qi) = 0;
 
+    // Only SyncServer consumes a copied descriptor. Other servers can keep
+    // a pointer beyond the pop, so preserve their original ownership model.
+    template<class... Args>
+    Workload::Request* make_request(std::optional<Workload::Request>& local,
+                                    Args&&... args) {
+        if (sync_queues) return &local.emplace(std::forward<Args>(args)...);
+        return new Workload::Request(std::forward<Args>(args)...);
+    }
+
     bool send_request(size_t qi, Workload::Request* req) {
         req->queue_index = qi;
         req->request_start_ns = get_time_ns();
-        bool sent = request_queue[qi].push(req);
+        bool sent = sync_queues ? sync_queues[qi].push(*req)
+                                : request_queue[qi].push(req);
         door_bell(qi);
         return sent;
     }
@@ -408,14 +436,15 @@ public:
     virtual void finish_serving() { serving.store(false); }
 
     bool has_pending_requests(size_t qi) {
-        return !request_queue[qi].empty();
+        return sync_queues ? !sync_queues[qi].empty()
+                           : !request_queue[qi].empty();
     }
 
     std::array<uint64_t, 3> completed_counts() const {
         std::array<uint64_t, 3> totals{};
-        for (const auto& queue_counts : completed_by_queue) {
+        for (const auto& queue_counts : counts_) {
             for (size_t op = 0; op < totals.size(); ++op) {
-                totals[op] += queue_counts[op];
+                totals[op] += queue_counts.completed[op];
             }
         }
         return totals;
@@ -438,14 +467,21 @@ protected:
         return false;
     }
 
+    void record_response(const Workload::Request& request,
+                         Workload::Response& response) {
+        response.service_latency_ns = get_time_ns() - request.request_start_ns;
+        ++counts_[request.queue_index].completed[request.op_type];
+    }
+
     void send_response(Workload::Request* request,
                        Workload::Response& response) {
-        response.service_latency_ns = get_time_ns() - request->request_start_ns;
-        ++completed_by_queue[request->queue_index][request->op_type];
+        record_response(*request, response);
         delete request;
     }
 
-    bool is_serving() { return serving.load(std::memory_order::relaxed); }
+    // Pair with finish_serving after all generators join. A consumer
+    // that observes shutdown must also observe the final queue pushes.
+    bool is_serving() { return serving.load(std::memory_order_acquire); }
 };
 
 class DryServer : public Server {
@@ -516,53 +552,110 @@ protected:
 
 class SyncServer : public RemotableServer {
 public:
-    SyncServer(size_t n_queue, Workload& workload)
-        : RemotableServer(n_queue, workload) {}
+    SyncServer(size_t n_queue, Workload& workload, bool allow_missing,
+               bool verify_latest)
+        : RemotableServer(n_queue, workload), allow_missing_(allow_missing),
+          guards_(verify_latest ? std::make_unique<Spinlock[]>(kStripes)
+                                : nullptr) {
+        ASSERT(!guards_ || (!allow_missing_ && mutating_values_enabled()));
+        sync_queues = std::make_unique<InlineQueue[]>(n_queue);
+    }
+
+    void report_validation() const {
+        if (!guards_) return;
+        uint64_t gets = 0, puts = 0;
+        for (const auto& counts : counts_) {
+            gets += counts.checked.gets;
+            puts += counts.checked.puts;
+        }
+        const auto completed = completed_counts();
+        ASSERT(gets == completed[Workload::GET]);
+        ASSERT(puts == completed[Workload::PUT]);
+        ASSERT(completed[Workload::REMOVE] == 0);
+        kvs_logging::write_record(stdout,
+            "kvs_queue_verify mode=latest_value checked_get=", gets,
+            " checked_put=", puts, " failures=0");
+    }
 
     void serve(size_t qi) override {
-        RootDereferenceScope scope;
         while (is_serving() || has_pending_requests(qi)) {
-            Workload::Request* request;
+            std::optional<Workload::Request> request;
             Workload::Response response;
-            if (get_request(qi, request, response)) {
+            if (sync_queues[qi].pop(request)) {
+                response.in_queue_lat_ns = get_time_ns() - request->request_start_ns;
                 auto start = get_time_ns();
-                switch (request->op_type) {
+                // Strict runs serialize requests for the same key, including
+                // the oracle update. No table internals are used as evidence.
+                if (guards_) {
+                    auto& lock = guards_[std::hash<str_key_t>{}(request->key) %
+                                         kStripes];
+                    auto& checked = counts_[qi].checked;
+                    if (request->op_type == Workload::GET) {
+                        ASSERT(checked.get(lock, request->value,
+                            [&](auto& out, auto& scope) {
+                                return hash_table->get(request->key, &out, scope);
+                            }));
+                    } else {
+                        ASSERT(request->op_type == Workload::PUT &&
+                               request->mutation_version != 0);
+                        ASSERT(checked.put(lock, request->value,
+                            [&](const auto& base) {
+                                return make_versioned_value(
+                                    base, request->mutation_version);
+                            },
+                            [&](const auto& next, auto& scope) {
+                                return hash_table->put(request->key, next, scope);
+                            }));
+                    }
+                } else switch (request->op_type) {
                 case Workload::GET: {
                     str_value_t value;
                     for (size_t attempt = 0; attempt < KVSValidationMaxAttempts;
                          ++attempt) {
+                        if (attempt != 0) uthread::yield();
+                        RootDereferenceScope scope;
                         const bool found =
                             hash_table->get(request->key, &value, scope);
+                        ASSERT(found || allow_missing_);
                         if (!found || !mutating_values_enabled() ||
                             valid_versioned_value(value, request->value)) {
                             break;
                         }
                         ASSERT(attempt + 1 < KVSValidationMaxAttempts);
-                        uthread::yield();
                     }
                     break;
                 }
                 case Workload::PUT: {
                     ASSERT(!mutating_values_enabled() ||
                            request->mutation_version != 0);
-                    hash_table->put(
+                    RootDereferenceScope scope;
+                    ASSERT(hash_table->put(
                         request->key, mutating_values_enabled()
                             ? make_versioned_value(request->value,
                                                    request->mutation_version)
                             : request->value,
-                        scope);
+                        scope));
                     break;
                 }
                 case Workload::REMOVE: {
+                    RootDereferenceScope scope;
                     hash_table->remove(request->key, scope);
                 }
                 }
                 auto end = get_time_ns();
                 hdr_record_value_atomic(hist, end - start);
-                send_response(request, response);
+                record_response(*request, response);
+            } else {
+                // An idle queue must not pin a cache epoch or starve its producer.
+                uthread::yield();
             }
         }
     }
+
+private:
+    static constexpr size_t kStripes = 65536;
+    const bool allow_missing_;
+    std::unique_ptr<Spinlock[]> guards_;
 };
 
 class UThreadServer : public RemotableServer {
@@ -866,8 +959,9 @@ uint64_t Workload::gen_requests(Server& server, const Config& config,
         local_fingerprint *= 1099511628211ULL;
         const uint64_t version = op_type == PUT && mutating_values_enabled()
             ? mutation_version(qi, op_count) : 0;
-        Request* request = new Request(op_type, data[idx].first,
-                                       data[idx].second, version);
+        std::optional<Request> local;
+        auto* request = server.make_request(local, op_type, data[idx].first,
+                                            data[idx].second, version);
         // send request until success
         bool sent;
         do {
@@ -915,9 +1009,8 @@ Workload::Receipt Workload::gen_requests_max_speed(
         1469598103934665603ULL ^ static_cast<uint64_t>(client_index);
     while (config.fixed_request_count ? op_count < fixed_quota
                                       : get_time_ns() < final_deadline) {
-        const uint64_t now = get_time_ns();
         const bool phase_b = config.hotset_shift_ns != 0 &&
-            now - phase_start_ns >= config.hotset_shift_ns;
+            get_time_ns() - phase_start_ns >= config.hotset_shift_ns;
         const int rank = rank_generator(random_engine);
         int idx = static_cast<int>((*rank_to_id)[rank]);
         if (phase_b) {
@@ -940,26 +1033,18 @@ Workload::Receipt Workload::gen_requests_max_speed(
         local_fingerprint *= 1099511628211ULL;
         const uint64_t version = op_type == PUT && mutating_values_enabled()
             ? mutation_version(client_index, put_sequence++) : 0;
-        Request* request = new Request(op_type, data[idx].first,
-                                       data[idx].second, version);
-        // send request until success
-        bool request_sent = false;
-        while (true) {
-            assert(qi >= qi_start && qi < qi_end);
-            bool sent = server.send_request(qi, request);
-            qi = qi + 1 >= qi_end ? qi_start : qi + 1;
-            if (sent) {
-                request_sent = true;
-                break;
-            }
-            if (!config.fixed_request_count &&
-                get_time_ns() >= final_deadline) [[unlikely]] {
-                delete request;
-                break;
-            }
-            uthread::yield();
-        }
-        if (!request_sent) {
+        std::optional<Request> local;
+        auto* request = server.make_request(local, op_type, data[idx].first,
+                                            data[idx].second, version);
+        ASSERT(qi >= qi_start && qi < qi_end);
+        const bool sent = kvs_validation::submit_round_robin(
+            qi, qi_start, qi_end, local.has_value(),
+            [&](size_t lane) { return server.send_request(lane, request); },
+            [&] { return !config.fixed_request_count &&
+                         get_time_ns() >= final_deadline; },
+            [] { uthread::yield(); });
+        if (!sent) {
+            if (!local) delete request;
             break;
         }
         op_count++;
@@ -978,7 +1063,7 @@ constexpr size_t ColumnWidth = 16;
 constexpr size_t ColumnCount = sizeof(ColumnNames) / sizeof(*ColumnNames);
 
 void run(const char* name, Server* server, Workload* workload,
-         const Workload::Config& config) {
+         const Workload::Config& config, bool verify_latest = false) {
     init_hist();
     async::StreamRunnerProfiler::reset();
     profile::reset_all();
@@ -1084,7 +1169,7 @@ void run(const char* name, Server* server, Workload* workload,
         const char* env = std::getenv("FARLIB_KVS_POST_VERIFY_SAMPLES");
         const size_t samples = env == nullptr ? size_t{4096}
             : static_cast<size_t>(std::strtoull(env, nullptr, 0));
-        workload->verify_mutating_values(samples);
+        workload->verify_mutating_values(samples, verify_latest);
     }
     workload->print_phase_counts(name, total_receipt);
     print_hist();
@@ -1114,11 +1199,18 @@ void run(const char* name, Server* server, Workload* workload,
 void Workload::run_direct(const Config& config, size_t fibres, bool miss_yield) {
     const bool record = kvs_observation::completion_series_enabled(
         std::getenv("FARLIB_KVS_COMPLETION_SERIES"));
-    if (record) return run_direct_observed<true>(config, fibres, miss_yield);
-    return run_direct_observed<false>(config, fibres, miss_yield);
+    const char* latest = std::getenv("FARLIB_KVS_VERIFY_LATEST");
+    if (latest && std::strcmp(latest, "1") == 0) {
+        if (!mutating_values_enabled() || config.remove_ratio != 0.0)
+            ERROR("Direct latest-value verification requires real PUTs and no removes");
+        if (record) return run_direct_observed<true, true>(config, fibres, miss_yield);
+        return run_direct_observed<false, true>(config, fibres, miss_yield);
+    }
+    if (record) return run_direct_observed<true, false>(config, fibres, miss_yield);
+    return run_direct_observed<false, false>(config, fibres, miss_yield);
 }
 
-template<bool RecordCompletions>
+template<bool RecordCompletions, bool VerifyLatest>
 void Workload::run_direct_observed(const Config& config, size_t fibres, bool miss_yield) {
     ASSERT(fibres > 0 && fibres < (1ULL << 15));
     const char* lock_env = std::getenv("FARLIB_KVS_DEBUG_LOCKED_GET");
@@ -1127,11 +1219,12 @@ void Workload::run_direct_observed(const Config& config, size_t fibres, bool mis
     kvs_logging::write_record(stdout, "kvs_deref_stats enabled=",
                               RemoteHashTable::deref_stats_enabled());
     RemoteHashTable::reset_deref_counts();
+    const bool mutating_values = mutating_values_enabled();
     const char* validate_env = std::getenv("FARLIB_KVS_VALIDATE_GET");
-    const bool validate_get = validate_env == nullptr ||
+    const bool validate_get = VerifyLatest || validate_env == nullptr ||
         std::strtoull(validate_env, nullptr, 10) != 0;
     kvs_logging::write_record(stdout, "kvs_validation_config get_content=",
-                              validate_get, " real_put=", mutating_values_enabled());
+                              validate_get, " real_put=", mutating_values);
     const char* hist_env = std::getenv("FARLIB_KVS_HIST_SAMPLE_PERIOD");
     const uint64_t hist_period = hist_env == nullptr ? 1024 : std::strtoull(hist_env, nullptr, 10);
     ASSERT(hist_period == 1 || hist_period == 1024);
@@ -1140,6 +1233,13 @@ void Workload::run_direct_observed(const Config& config, size_t fibres, bool mis
         " selector=one_per_block_rotating_offset timestamps_only_when_selected=1");
     init_hist();
     reset_phase_counts();
+    constexpr size_t stripes = 65536;
+    std::unique_ptr<Spinlock[]> guards;
+    const bool fixed_keys = config.remove_ratio == 0.0 &&
+                            (shared_get_lock || VerifyLatest);
+    if (fixed_keys) ASSERT(remote_hash_table.size.load() == data.size());
+    if constexpr (VerifyLatest)
+        guards = std::make_unique<Spinlock[]>(stripes);
     std::vector<Receipt> receipts(fibres);
     std::vector<std::array<uint64_t, 3>> completed(fibres);
     std::vector<std::array<uint64_t, 2>> hist_counts(fibres);
@@ -1164,15 +1264,19 @@ void Workload::run_direct_observed(const Config& config, size_t fibres, bool mis
     kvs_logging::write_record(
         stdout, "kvs_direct_config fibres=", fibres, " miss_yield=", miss_yield,
         " fairness_yield_every=64 shared_deadline=1 object_bytes=", KVSObjectBytes,
-        " initial_count=", data.size(), " put_ratio=", config.put_ratio);
+        " initial_count=", data.size(), " put_ratio=", config.put_ratio,
+        " fixed_key_updates=", fixed_keys);
     auto worker = [&](size_t tid) {
         auto random_engine = make_request_random_engine(config, tid);
         auto operation_engine = make_operation_random_engine(config, tid);
         std::uniform_real_distribution<float> op_type_dist(0.0, 1.0);
         ZipfianGenerator<true> rank_generator(initial_data_count(),
                                              config.zipfian_constant);
-        Receipt& receipt = receipts[tid];
-        auto& done = completed[tid];
+        // No consumer reads a receipt before the join. Keep adjacent
+        // fibres from bouncing the same counter lines across sockets.
+        Receipt receipt{};
+        std::array<uint64_t, 3> done{};
+        kvs_validation::Receipt<RootDereferenceScope> checked;
         uint64_t sequence = 0;
         uint64_t operations = 0;
         uint64_t hist_selected = 0, hist_retained = 0;
@@ -1199,11 +1303,17 @@ void Workload::run_direct_observed(const Config& config, size_t fibres, bool mis
         ON_MISS_BEGIN
             if (miss_yield) uthread::yield();
         ON_MISS_END
+        auto put = [&](const str_key_t& key, const str_value_t& value,
+                       RootDereferenceScope& scope) {
+            return fixed_keys
+                ? remote_hash_table.update_known_present(key, value,
+                                                         __on_miss__, scope)
+                : remote_hash_table.put(key, value, __on_miss__, scope);
+        };
         while (config.fixed_request_count ? operations < quota
                                           : steady_time_ns() < deadline) {
-            const uint64_t now = steady_time_ns();
             const bool phase_b = config.hotset_shift_ns != 0 &&
-                                 now - start >= config.hotset_shift_ns;
+                                 steady_time_ns() - start >= config.hotset_shift_ns;
             const int rank = rank_generator(random_engine);
             size_t idx = (*rank_to_id)[rank];
             if (phase_b) {
@@ -1219,7 +1329,7 @@ void Workload::run_direct_observed(const Config& config, size_t fibres, bool mis
             fingerprint ^= idx; fingerprint *= 1099511628211ULL;
             fingerprint ^= static_cast<uint64_t>(op);
             fingerprint *= 1099511628211ULL;
-            const uint64_t version = op == PUT && mutating_values_enabled()
+            const uint64_t version = op == PUT && mutating_values
                 ? mutation_version(tid, sequence++) : 0;
             // One sample per 1024-request block per fibre, with a rotating
             // offset so sampling does not stay aligned with the 64-op yield.
@@ -1227,7 +1337,28 @@ void Workload::run_direct_observed(const Config& config, size_t fibres, bool mis
             const bool sample_hist = hist_period == 1 ||
                 (operations & 1023ULL) == (((operations >> 10) * 17 + tid * 37) & 1023ULL);
             const uint64_t operation_start = sample_hist ? get_time_ns() : 0;
-            {
+            if constexpr (VerifyLatest) {
+                // Serialize a key and its independent host reference together.
+                // Acquire the stripe before entering a far-memory scope so a
+                // waiter cannot block eviction for the current holder.
+                auto& [key, expected] = data[idx];
+                auto& lock = guards[idx % stripes];
+                if (op == GET) {
+                    ASSERT(checked.get(lock, expected, [&](auto& out, auto& scope) {
+                        return remote_hash_table.get(key, &out, __on_miss__, scope,
+                                                     shared_get_lock);
+                    }));
+                } else {
+                    ASSERT(op == PUT && version != 0);
+                    ASSERT(checked.put(lock, expected,
+                        [&](const auto& old) {
+                            return make_versioned_value(old, version);
+                        },
+                        [&](const auto& next, auto& scope) {
+                            return put(key, next, scope);
+                        }));
+                }
+            } else {
                 RootDereferenceScope scope;
                 const auto& [key, base] = data[idx];
                 switch (op) {
@@ -1238,7 +1369,7 @@ void Workload::run_direct_observed(const Config& config, size_t fibres, bool mis
                         const bool found = remote_hash_table.get(
                             key, &value, __on_miss__, scope, shared_get_lock);
                         ASSERT(found);
-                        if (!found || !validate_get || !mutating_values_enabled() ||
+                        if (!found || !validate_get || !mutating_values ||
                             valid_versioned_value(value, base)) break;
                         ASSERT(attempt + 1 < KVSValidationMaxAttempts);
                         uthread::yield();
@@ -1246,11 +1377,9 @@ void Workload::run_direct_observed(const Config& config, size_t fibres, bool mis
                     break;
                 }
                 case PUT:
-                    ASSERT(!mutating_values_enabled() || version != 0);
-                    remote_hash_table.put(key,
-                        mutating_values_enabled() ? make_versioned_value(base, version)
-                                                  : base,
-                        __on_miss__, scope);
+                    ASSERT(!mutating_values || version != 0);
+                    ASSERT(put(key, mutating_values
+                        ? make_versioned_value(base, version) : base, scope));
                     break;
                 case REMOVE:
                     remote_hash_table.remove(key, __on_miss__, scope);
@@ -1268,7 +1397,11 @@ void Workload::run_direct_observed(const Config& config, size_t fibres, bool mis
             // Bound non-yielding local-hit streaks without retaining a scope.
             if ((operations & 63) == 0) uthread::yield();
         }
+        if constexpr (VerifyLatest)
+            ASSERT(checked.gets == done[GET] && checked.puts == done[PUT]);
         receipt.fingerprint = fingerprint;
+        receipts[tid] = receipt;
+        completed[tid] = done;
         hist_counts[tid] = {hist_selected, hist_retained};
     };
     uthread::fork_join(fibres, worker, "kvs_direct");
@@ -1320,6 +1453,8 @@ void Workload::run_direct_observed(const Config& config, size_t fibres, bool mis
         done[PUT], " completed_remove=", done[REMOVE],
         " accepted_equals_completed=", (total.total_accepted() == completed_total),
         " request_fingerprint=", total.fingerprint);
+    if (config.remove_ratio == 0.0)
+        ASSERT(remote_hash_table.size.load() == data.size());
     ASSERT(total.total_generated() == completed_total);
     ASSERT(!config.fixed_request_count || completed_total == config.max_serve_count);
     ASSERT(static_cast<uint64_t>(hist->total_count) == hist_retained_total);
@@ -1331,9 +1466,15 @@ void Workload::run_direct_observed(const Config& config, size_t fibres, bool mis
     kvs_logging::write_record(stdout, "kvs_deref_receipt local=",
                               RemoteHashTable::local_deref_count(), " remote=",
                               RemoteHashTable::remote_deref_count());
-    if (mutating_values_enabled() && config.remove_ratio == 0.0) {
+    if (mutating_values && config.remove_ratio == 0.0) {
         const char* env = std::getenv("FARLIB_KVS_POST_VERIFY_SAMPLES");
-        verify_mutating_values(env == nullptr ? 4096 : std::strtoull(env, nullptr, 0));
+        verify_mutating_values(env == nullptr ? 4096 : std::strtoull(env, nullptr, 0),
+                               VerifyLatest);
+    }
+    if constexpr (VerifyLatest) {
+        kvs_logging::write_record(stdout,
+            "kvs_direct_verify mode=latest_value checked_get=", done[GET],
+            " checked_put=", done[PUT], " keys=", data.size(), " failures=0");
     }
     print_phase_counts("direct", total);
     print_hist();
@@ -1626,6 +1767,35 @@ bool Workload::run_latency(const Config& config, size_t fibres,
 bool run(size_t n_server_core, const std::optional<LatencyOptions>& latency_options) {
     constexpr size_t NEvalRepeat = 1;
     Workload workload;
+#if !defined(STARFISH_KVS_NONFT_COMPAT) && !defined(NO_REMOTE)
+    // init_data() has returned and no request, warmup or Work timer has
+    // started. Read the map's successful live insert count, not input size
+    // or request count. The fixed bucket allocation survives every phase.
+    if (starfish::runtime_metadata::enabled_from_environment()) {
+        const auto& table = *workload.get_remote_hash_table();
+        const auto storage = table.bucket_storage();
+        const size_t live = table.size.load(std::memory_order_relaxed);
+        constexpr size_t entry = sizeof(starfish::cache::FarObjectEntry);
+        constexpr size_t ref = RemoteHashTable::BucketStorage::reference_bytes;
+        constexpr size_t bucket = RemoteHashTable::BucketStorage::bucket_bytes;
+        static_assert(entry <= ref && ref <= bucket);
+        // One record, no table traversal or auxiliary allocation. These
+        // nested sizeof totals exclude remote payload and allocator overhead.
+        std::fprintf(stdout,
+            "kvs_reference_metadata schema_version=1 phase=post_load_pre_work"
+            " scope=remote_hash_table basis=sizeof_times_count"
+            " entry_in_ref=1 ref_in_bucket=1 live_subset_of_allocated=1"
+            " included_in_runtime_metadata=0 table_includes_payload=0"
+            " far_object_entry_bytes=%zu unique_far_ptr_bytes=%zu bucket_bytes=%zu"
+            " allocated_buckets=%zu live_references=%zu"
+            " live_reference_bytes=%zu allocated_reference_bytes=%zu"
+            " bucket_table_bytes=%zu record_bytes=%zu live_payload_bytes=%zu\n",
+            entry, ref, bucket, storage.count, live, live * ref,
+            storage.count * ref, storage.count * bucket, KVSObjectBytes,
+            live * KVSObjectBytes);
+        std::fflush(stdout);
+    }
+#endif
     Workload::Config config{
         .n_server_thread = n_server_core,
         .n_client_thread = n_server_core / 2,
@@ -1788,13 +1958,17 @@ bool run(size_t n_server_core, const std::optional<LatencyOptions>& latency_opti
         profile::print_profile_data();
         allocator::remote::remote_global_heap.print_used_memory();
     } else {
-    SyncServer server(n_server_core, workload);
+    const char* latest = std::getenv("FARLIB_KVS_VERIFY_LATEST");
+    const bool verify_latest = latest && std::strcmp(latest, "1") == 0;
+    SyncServer server(n_server_core, workload, config.remove_ratio != 0.0,
+                      verify_latest);
 
     profile::reset_all();
     perf_profile([&] {
         profile::start_work();
         profile::thread_start_work();
-        run("warm-up", &server, &workload, config);
+        run("warm-up", &server, &workload, config, verify_latest);
+        server.report_validation();
         profile::thread_end_work();
         profile::end_work();
     }).print();
