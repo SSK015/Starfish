@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -17,6 +18,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -33,10 +35,14 @@ struct Edge {
     std::uint64_t destination;
 };
 
-struct ShardData {
-    std::set<std::uint64_t> vertices;
+template <typename VertexIds>
+struct Shard {
+    VertexIds vertices;
     std::vector<Edge> edges;
 };
+
+using ShardData = Shard<std::set<std::uint64_t>>;
+using SortedShard = Shard<std::vector<std::uint64_t>>;
 
 class AtomicFlagGuard {
 public:
@@ -260,7 +266,10 @@ inline std::vector<fs::path> resolve_input(const fs::path &input_path) {
     return resolve_legacy_prefix(input_path);
 }
 
-inline void read_edge_file(const fs::path &path, ShardData &data) {
+template <typename InputShard>
+inline void read_edge_file(const fs::path &path, InputShard &data) {
+    static_assert(std::is_same_v<InputShard, ShardData> ||
+                  std::is_same_v<InputShard, SortedShard>);
     require_regular_file(path);
     std::ifstream input(path, std::ios::binary);
     if (!input.is_open()) fail(path, 0, "cannot open graph shard");
@@ -272,11 +281,28 @@ inline void read_edge_file(const fs::path &path, ShardData &data) {
         ++line_number;
         Edge edge{};
         if (!parse_edge_line(line, path, line_number, edge)) continue;
-        data.vertices.insert(edge.source);
-        data.vertices.insert(edge.destination);
+        if constexpr (std::is_same_v<InputShard, ShardData>) {
+            data.vertices.insert(edge.source);
+            data.vertices.insert(edge.destination);
+        }
         data.edges.push_back(edge);
     }
     if (input.bad()) fail(path, line_number + 1, "I/O error while reading graph shard");
+    if constexpr (std::is_same_v<InputShard, SortedShard>) {
+        // Read the file once. Reserve exactly two raw identifiers per edge,
+        // then retain only this shard's sorted distinct IDs until the merge.
+        auto &ids = data.vertices;
+        if (data.edges.size() > ids.max_size() / 2)
+            fail(path, 0, "shard vertex index exceeds vector capacity");
+        ids.reserve(data.edges.size() * 2);
+        for (const auto &edge : data.edges) {
+            ids.push_back(edge.source);
+            ids.push_back(edge.destination);
+        }
+        std::sort(ids.begin(), ids.end());
+        ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+        ids.shrink_to_fit();
+    }
 }
 
 inline int exception_error_code(std::exception_ptr error) noexcept {
@@ -359,7 +385,51 @@ void run_shard_workers(std::size_t shard_count, const char *phase,
     if (failure) std::rethrow_exception(failure);
 }
 
-template <typename Affinity>
+template <typename Progress>
+std::set<std::uint64_t> merge_vertices(const std::vector<ShardData> &shard_data,
+                                       const Progress &progress) {
+    std::set<std::uint64_t> all_vertices;
+    for (std::size_t index = 0; index < shard_data.size(); ++index) {
+        all_vertices.insert(shard_data[index].vertices.begin(),
+                            shard_data[index].vertices.end());
+        if ((index + 1) % 4 == 0 || index + 1 == shard_data.size())
+            progress("merge_vertices",
+                     "merged_shards=" + std::to_string(index + 1) +
+                         " vertices_so_far=" +
+                         std::to_string(all_vertices.size()));
+    }
+    return all_vertices;
+}
+
+// Merge only the index, never the edge lists. Pairwise set union preserves
+// ascending raw-ID order across any shard count. Discard both source runs
+// at each merge so the temporary indices do not coexist with adjacency data.
+template <typename Progress>
+std::vector<std::uint64_t> merge_vertices(std::vector<SortedShard> &shards,
+                                          const Progress &progress) {
+    if (shards.empty()) return {};
+    for (std::size_t width = 1; width < shards.size(); width *= 2) {
+        for (std::size_t i = 0; i + width < shards.size(); i += 2 * width) {
+            auto &left = shards[i].vertices;
+            auto &right = shards[i + width].vertices;
+            std::vector<std::uint64_t> combined;
+            if (left.size() > combined.max_size() - right.size())
+                throw std::length_error("merged vertex index exceeds vector capacity");
+            combined.reserve(left.size() + right.size());
+            std::set_union(left.begin(), left.end(), right.begin(), right.end(),
+                           std::back_inserter(combined));
+            left.swap(combined);
+            std::vector<std::uint64_t>().swap(right);
+        }
+    }
+    progress("merge_vertices", "merged_shards=" + std::to_string(shards.size()) +
+                 " vertices_so_far=" + std::to_string(shards[0].vertices.size()));
+    std::vector<std::uint64_t> result;
+    result.swap(shards[0].vertices);
+    return result;
+}
+
+template <typename Affinity, typename InputShard = ShardData>
 bool read_graph(const std::string &input_name,
                 std::vector<std::vector<std::uint64_t>> &adjacency,
                 std::uint64_t &vertex_count, const Affinity &affinity,
@@ -376,7 +446,7 @@ bool read_graph(const std::string &input_name,
         progress("start", "files=" + std::to_string(shards.size()) +
                                " base=" + input_name);
 
-        std::vector<ShardData> shard_data(shards.size());
+        std::vector<InputShard> shard_data(shards.size());
         std::mutex progress_mutex;
         run_shard_workers(
             shards.size(), "read", affinity,
@@ -395,7 +465,7 @@ bool read_graph(const std::string &input_name,
             });
 
         std::uint64_t total_edges = 0;
-        for (const ShardData &data : shard_data) {
+        for (const auto &data : shard_data) {
             if (data.edges.size() >
                 std::numeric_limits<std::uint64_t>::max() - total_edges)
                 fail(input_path, 0, "total edge count exceeds uint64");
@@ -407,16 +477,7 @@ bool read_graph(const std::string &input_name,
         progress("read_shards_joined", "input_edges=" +
                                              std::to_string(total_edges));
 
-        std::set<std::uint64_t> all_vertices;
-        for (std::size_t index = 0; index < shard_data.size(); ++index) {
-            all_vertices.insert(shard_data[index].vertices.begin(),
-                                shard_data[index].vertices.end());
-            if ((index + 1) % 4 == 0 || index + 1 == shard_data.size())
-                progress("merge_vertices",
-                         "merged_shards=" + std::to_string(index + 1) +
-                             " vertices_so_far=" +
-                             std::to_string(all_vertices.size()));
-        }
+        auto all_vertices = merge_vertices(shard_data, progress);
         if (all_vertices.size() >=
             static_cast<std::size_t>(std::numeric_limits<std::uint64_t>::max()))
             fail(input_path, 0, "vertex count cannot accommodate sentinel list");
@@ -429,7 +490,9 @@ bool read_graph(const std::string &input_name,
         for (const std::uint64_t vertex : all_vertices)
             vertex_map.emplace(vertex, dense_id++);
 
-        adjacency.resize(all_vertices.size() + 1);
+        if constexpr (std::is_same_v<InputShard, SortedShard>)
+            std::vector<std::uint64_t>().swap(all_vertices);
+        adjacency.resize(static_cast<std::size_t>(vertex_count) + 1);
         progress("adjacency_resize_done",
                  "adjacency_lists=" + std::to_string(adjacency.size()));
         if (progress_enabled) {

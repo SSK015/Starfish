@@ -3,6 +3,12 @@
 #include <iostream>
 
 int main() {
+    for (const size_t count : {1, 48, 49, 2000000}) {
+        size_t actual = 0;
+        for (size_t tid = 0; tid < 48; ++tid)
+            actual += nq_latency::worker_queries(count, 48, tid);
+        assert(actual == count);
+    }
     const std::vector<std::vector<uint64_t>> graph{{1, 2}, {0}, {0, 3}, {2}};
     const std::array<uint64_t, 4> expected{5, 3, 5, 3};
     for (size_t i = 0; i < graph.size(); ++i)

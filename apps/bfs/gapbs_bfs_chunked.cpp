@@ -513,21 +513,22 @@ public:
 };
 
 template <bool Optimize, typename Callback>
-void scan_out_lists(Graph &graph, size_t worker_count, Callback &callback) {
+void scan_out_lists(Graph &graph, size_t worker_count, Callback &callback,
+                    bool verify_layout = false) {
     const char *distance = std::getenv("GAPBS_CHUNK_PREFETCH_DISTANCE");
     const size_t prefetch_distance = distance && *distance
         ? std::max<size_t>(1, std::strtoull(distance, nullptr, 0))
         : Graph::default_prefetch_distance;
     if (worker_count <= 24) {
-        graph.template for_each_out_list<Optimize, 24>(callback, prefetch_distance);
+        graph.template for_each_out_list<Optimize, 24>(callback, prefetch_distance, verify_layout);
     } else if (worker_count <= 48) {
-        graph.template for_each_out_list<Optimize, 48>(callback, prefetch_distance);
+        graph.template for_each_out_list<Optimize, 48>(callback, prefetch_distance, verify_layout);
     } else if (worker_count <= 64) {
-        graph.template for_each_out_list<Optimize, 64>(callback, prefetch_distance);
+        graph.template for_each_out_list<Optimize, 64>(callback, prefetch_distance, verify_layout);
     } else if (worker_count <= 128) {
-        graph.template for_each_out_list<Optimize, 128>(callback, prefetch_distance);
+        graph.template for_each_out_list<Optimize, 128>(callback, prefetch_distance, verify_layout);
     } else {
-        graph.template for_each_out_list<Optimize, 256>(callback, prefetch_distance);
+        graph.template for_each_out_list<Optimize, 256>(callback, prefetch_distance, verify_layout);
     }
 }
 
@@ -630,7 +631,8 @@ BfsVerifyStats verify_bfs_tree(
         }
     };
 
-    scan_out_lists<Optimize>(graph, worker_count, verify_edges);
+    scan_out_lists<Optimize>(graph, worker_count, verify_edges,
+                             /*verify_layout=*/true);
 
     stats.parent_errors +=
         parent_edge_errors.load(std::memory_order_relaxed);
@@ -1080,6 +1082,7 @@ int main(int argc, char *argv[]) {
                   << " depth_checksum=" << verify_stats.depth_checksum
                   << " parent_errors=" << verify_stats.parent_errors
                   << " edge_depth_errors=" << verify_stats.edge_depth_errors
+                  << " verified_chunks=" << graph.far_object_count()
                   << std::endl;
         print_phase_stats("verification", verify_elapsed_s,
                           graph.edge_count(),
@@ -1088,7 +1091,9 @@ int main(int argc, char *argv[]) {
     }
 
     runtime_quiesce_cache();
-    graph.release_without_deallocate();
+    // The cache is quiescent but its allocator and replica directory are
+    // still alive. Retire each chunk through its owning far pointer.
+    graph.clear();
     runtime_destroy();
     return 0;
 }

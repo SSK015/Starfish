@@ -15,6 +15,7 @@
 #include <unordered_map>
 #include <fstream>
 
+#include "adjacency_layout.hpp"
 #include "latency_mode.hpp"
 #include "mm/cache/cache.hpp"
 #include "lib/control.hpp"
@@ -32,8 +33,6 @@ using namespace starfish;
 const int HOP_NUM = 3;
 // const int RANDOM_NUM = 20;
 const int DEFAULT_RANDOM_NUM = 50;
-const int PIN_THRESHOLD = cache::ConcurrentArrayCache::STAT_THRESHOLD;
-// const int PIN_THRESHOLD = 208;
 // data structure:
 // adjacency list
 constexpr size_t RealSize[] = {
@@ -196,13 +195,17 @@ bool readGraph(const std::string& filename,
                std::vector<std::vector<uint64_t>>& adjList,
                uint64_t& numVertices,
                const GraphLoadAffinity &load_affinity,
-               std::vector<nq_latency::OracleQuery>* latency_oracle = nullptr) {
+               std::vector<nq_latency::OracleQuery>* latency_oracle,
+               std::size_t resident_bytes, std::size_t local_bytes, bool compact) {
 
     uint64_t start_time = read_tsc();
     auto progress_start = std::chrono::steady_clock::now();
-    if (!graph_input::read_graph(filename, adjList, numVertices, load_affinity)) {
-        return false;
-    }
+    const bool loaded = compact
+        ? graph_input::read_graph<GraphLoadAffinity, graph_input::SortedShard>(
+              filename, adjList, numVertices, load_affinity)
+        : graph_input::read_graph(filename, adjList, numVertices, load_affinity);
+    if (!loaded) return false;
+    if (compact) std::cout << "nhop_compact_load sorted_runs=1" << std::endl;
     if (latency_oracle) {
         if (numVertices != 65608366 || adjList.size() != 65608367)
             throw std::invalid_argument("NQ latency requires the full Friendster graph");
@@ -234,38 +237,41 @@ bool readGraph(const std::string& filename,
     };
     const size_t progress_step = std::max<size_t>(1, adjList.size() / 100);
     print_build_progress("start", 0);
-    for (size_t i = 0; i < adjList.size(); i++) {
-        #ifdef DEBUGGING
-        if (i == 120) {
-            for (size_t j = 0; j < adjList[i].size(); j++) {
-                std::cout << "adjList[" << i << "][" << j << "]: " << adjList[i][j] << ", ";
-            }
-            std::cout << std::endl;
-        }
-        #endif
-
-        uint64_t tmp_size = (adjList[i].size() + 1) * sizeof(uint64_t);
-        real_size += align_to_real_size(tmp_size);
-        total_size += tmp_size;
-        LiteAccessor<AdjacencyList, true> acc; 
-        if (tmp_size <= PIN_THRESHOLD) {
-            acc = adjacency_lists[i].allocate_lite_with_size(tmp_size, scope);
-        } else {
-            acc = adjacency_lists[i].allocate_lite_with_size(tmp_size, scope);
-        }
-        auto accessor = acc.as_mut();
-        accessor->size = (adjList[i].size());
-        for (size_t j = 0; j < adjList[i].size(); j++) {
-            accessor->ngbrs[j] = (uint64_t)adjList[i][j];
-            // if (accessor->ngbrs[j] > 4000000) {
-            //     std::cerr << "ngbrs[j] > 4000000, ngbrs[j] = " << accessor->ngbrs[j] << ", size = " << accessor->size << std::endl;
-            //     ASSERT(false);
-            // }
-        }
-        if ((i + 1) % progress_step == 0 || i + 1 == adjList.size()) {
-            print_build_progress("build_adjacency_lists", i + 1);
-        }
+    nq_layout::Layout layout;
+#ifndef STARFISH_NQ_NONFT_COMPAT
+    if (resident_bytes) {
+        layout = nq_layout::plan(adjList, resident_bytes, local_bytes,
+            [](std::size_t degree) {
+                const auto bytes = (degree + 1) * sizeof(uint64_t) +
+                                   allocator::BlockHeadSize;
+                if (bytes > allocator::get_bin_size(allocator::RegionBinCount - 2))
+                    throw std::length_error("adjacency list exceeds region capacity");
+                return allocator::get_bin_size(allocator::bin_from_wsize(
+                    allocator::wsize_from_size(bytes)));
+            });
+        std::cout << "nhop_degree_layout resident_min=" << layout.resident_min
+                  << " tail_min=" << layout.tail_min
+                  << " resident_bytes=" << resident_bytes
+                  << " local_bytes=" << local_bytes << std::endl;
     }
+#endif
+    std::size_t built = 0;
+    nq_layout::visit(adjList, layout, [&](std::size_t i) {
+        const auto& neighbors = adjList[i];
+        const auto bytes = (neighbors.size() + 1) * sizeof(uint64_t);
+        real_size += align_to_real_size(bytes);
+        total_size += bytes;
+        auto acc = adjacency_lists[i].allocate_lite_with_size(bytes, scope);
+        auto accessor = acc.as_mut();
+        accessor->size = neighbors.size();
+        for (size_t j = 0; j < neighbors.size(); ++j)
+            accessor->ngbrs[j] = neighbors[j];
+        ++built;
+        if (built % progress_step == 0 || built == adjList.size())
+            print_build_progress("build_adjacency_lists", built);
+    });
+    if (built != adjList.size())
+        throw std::runtime_error("incomplete adjacency build");
 
     print_build_progress("done", adjList.size());
     std::cout << "real_size: " << real_size << std::endl;
@@ -377,9 +383,15 @@ int main(int argc, char *argv[]) {
         std::cerr << "Usage: " << argv[0] << " <config_path> <graph_path>" << std::endl;
         return -EINVAL;
     }
+    size_t fixed_queries = 0;
     std::optional<nq_latency::Options> latency_options;
     try {
         latency_options = nq_latency::options_from_env();
+        if (const char *count = std::getenv("NHOP_QUERY_COUNT")) {
+            fixed_queries = kv_latency::parse_unsigned(count, "NHOP_QUERY_COUNT");
+            if (!fixed_queries || latency_options)
+                throw std::invalid_argument("NHOP_QUERY_COUNT needs a positive closed-loop count");
+        }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "\nnq_latency_error reason=configuration detail=%s\n",
                      error.what());
@@ -398,6 +410,37 @@ int main(int argc, char *argv[]) {
 
     starfish::rdma::Configure config;
     config.from_file(config_path.c_str());
+    const char* compact_env = std::getenv("NHOP_COMPACT_LOAD");
+    const bool compact = compact_env && std::string(compact_env) == "1";
+    if (compact_env && !compact && std::string(compact_env) != "0") {
+        std::cerr << "NHOP_COMPACT_LOAD must be 0 or 1" << std::endl;
+        return 2;
+    }
+    std::size_t resident_bytes = 0;
+    if (const char* value = std::getenv("NHOP_DEGREE_LAYOUT")) {
+        const std::string requested(value);
+        if (requested != "0" && requested != "1") {
+            std::cerr << "NHOP_DEGREE_LAYOUT must be 0 or 1" << std::endl;
+            return 2;
+        }
+        if (requested == "1") {
+#ifdef STARFISH_NQ_NONFT_COMPAT
+            std::cerr << "NHOP_DEGREE_LAYOUT requires Starfish" << std::endl;
+            return 2;
+#else
+            if (latency_options || !config.enable_region_resident_placement ||
+                !config.enable_region_hotness_placement ||
+                config.region_placement_bind_groups ||
+                !config.local_resident_budget_bytes ||
+                config.local_resident_budget_bytes >= config.client_buffer_size) {
+                std::cerr << "NHOP_DEGREE_LAYOUT requires throughput mode and "
+                             "a partial hot-region budget" << std::endl;
+                return 2;
+            }
+            resident_bytes = config.local_resident_budget_bytes;
+#endif
+        }
+    }
     runtime_init(config);
     perf_init();
 
@@ -410,7 +453,8 @@ int main(int argc, char *argv[]) {
     bool loaded = false;
     try {
         loaded = readGraph(graph_path, adjList, numVertices, graph_load_affinity,
-                           latency_options ? &latency_oracle : nullptr);
+                           (latency_options || fixed_queries) ? &latency_oracle : nullptr,
+                           resident_bytes, config.client_buffer_size, compact);
     } catch (const std::exception &error) {
         const char *tag = latency_options ? "nq_latency_error reason=graph_load"
                                           : "nq_graph_load_error";
@@ -498,8 +542,9 @@ int main(int argc, char *argv[]) {
     profile::reset_all();
     const size_t worker_count = config.max_thread_cnt * get_uthread_factor();
     const size_t random_num = get_random_num();
-    const size_t queries_per_worker = numVertices / random_num;
-    const size_t query_count = worker_count * queries_per_worker;
+    const size_t query_count = fixed_queries ? fixed_queries
+                                             : worker_count * (numVertices / random_num);
+    const size_t queries_per_worker = query_count / worker_count;
     std::cout << "nhop_work_config"
               << " worker_count=" << worker_count
               << " max_thread_cnt=" << config.max_thread_cnt
@@ -532,14 +577,15 @@ int main(int argc, char *argv[]) {
             std::mt19937_64 gen(0x9e3779b97f4a7c15ULL + tid);
             std::uniform_int_distribution<uint64_t> dist(0, numVertices - 1);
             uint64_t local_result = 0;
-            for (size_t i = 0; i < queries_per_worker; i++) {
+            const size_t assigned = nq_latency::worker_queries(query_count, worker_count, tid);
+            for (size_t i = 0; i < assigned; i++) {
                 local_result += benchmark_lite(dist(gen), scope);
                 if (((i + 1) & 0xff) == 0) {
                     completed_queries.fetch_add(0x100,
                                                 std::memory_order_relaxed);
                 }
             }
-            completed_queries.fetch_add(queries_per_worker & 0xff,
+            completed_queries.fetch_add(assigned & 0xff,
                                         std::memory_order_relaxed);
             
             benchmark_lite_results.fetch_add(local_result, std::memory_order_relaxed);
@@ -557,6 +603,14 @@ int main(int argc, char *argv[]) {
         std::chrono::duration<double>(work_stop - work_start).count();
     print_phase_stats("work", elapsed_s, query_count,
                       collect_phase_stats() - phase_before);
+    bool passed = completed_queries.load() == query_count;
+    if (fixed_queries) {
+        auto query = [](uint64_t vertex) {
+            RootDereferenceScope scope;
+            return benchmark_lite(vertex, scope);
+        };
+        passed &= nq_latency::post_verify(latency_oracle, query);
+    }
     if (resident_state_check_enabled()) {
         // Validation is outside the Work timer and after its counter receipt.
         Cache::quiesce_default();
@@ -582,5 +636,5 @@ int main(int argc, char *argv[]) {
     print_resident_state("after_cleanup", true);
     runtime_destroy();
 
-    return 0;
+    return passed ? 0 : 2;
 }

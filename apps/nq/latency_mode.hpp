@@ -14,6 +14,12 @@
 
 namespace nq_latency {
 
+// Keep the total exact even when a closed-loop count is not divisible
+// by the number of query fibres. Extra requests go to the first fibres.
+constexpr size_t worker_queries(size_t total, size_t workers, size_t tid) {
+    return total / workers + (tid < total % workers);
+}
+
 constexpr size_t Fibres = 48;
 constexpr uint64_t ArrivalSeed = 20260917;
 constexpr uint64_t VertexSeed = 0x9e3779b97f4a7c15ULL;

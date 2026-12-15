@@ -80,6 +80,40 @@ class ChunkedGraph {
     degree_t degree;
   };
 
+  // Post-traversal verification of the regular vertex-ordered builder.
+  // A valid but misdirected chunk can have perfectly plausible lengths,
+  // so check both directions against the independent local vertex index.
+  static bool valid_chunk_layout(size_t index, size_t chunk_count,
+                                 const EdgeListChunkHeader *chunk,
+                                 size_t capacity,
+                                 const std::vector<EdgeListRef> &refs) {
+    if (index >= chunk_count || !chunk ||
+        capacity < sizeof(EdgeListChunkHeader) || chunk->count == 0 ||
+        chunk->size_in_bytes > capacity)
+      return false;
+    const size_t used = chunk->size_in_bytes;
+    size_t offset = sizeof(EdgeListChunkHeader);
+    size_t v = 0;
+    for (size_t i = 0; i < chunk->count; ++i) {
+      if (offset > used || used - offset < sizeof(EdgeList)) return false;
+      const auto *list = chunk->get_list(offset);
+      if (i == 0) {
+        v = list->vertex_id;
+        if (v >= refs.size() || (index == 0 ? v != 0 :
+            v == 0 || refs[v - 1].chunk_idx != index - 1)) return false;
+      }
+      if (v >= refs.size() || list->vertex_id != v ||
+          refs[v].chunk_idx != index || refs[v].offset != offset ||
+          refs[v].degree != list->degree ||
+          list->degree > (used - offset - sizeof(EdgeList)) / sizeof(edge_t))
+        return false;
+      offset += sizeof(EdgeList) + size_t{list->degree} * sizeof(edge_t);
+      ++v;
+    }
+    return offset == used && (index + 1 == chunk_count
+        ? v == refs.size() : v < refs.size() && refs[v].chunk_idx == index + 1);
+  }
+
   using ChunkPtr = UniqueFarPtr<void>;
 
   // edge lists for all vertices
@@ -143,7 +177,8 @@ class ChunkedGraph {
     // should not in dereference scope
     template <bool Optimize = true, size_t MaxThreadCount = 1,
               size_t Granularity = 64, std::invocable<const EdgeList *> Fn>
-    void for_each(Fn &&fn, size_t prefetch_distance = default_prefetch_distance) const {
+    void for_each(Fn &&fn, size_t prefetch_distance = default_prefetch_distance,
+                  const std::vector<EdgeListRef> *verify_index = nullptr) const {
       std::atomic_size_t next_chunk{0};
       auto scan_chunk = [&](size_t j, size_t &prefetch_idx,
                             DereferenceScope &scope) {
@@ -167,6 +202,13 @@ class ChunkedGraph {
         }
         ON_MISS_END
         LiteAccessor<EdgeListChunkHeader> chunk(chunks[j], __on_miss__, scope);
+        if (verify_index && !valid_chunk_layout(j, chunks.size(), chunk.as_ptr(),
+                                                chunks[j].size(), *verify_index)) {
+          std::cerr << "graph_chunk_layout_error index=" << j
+                    << " lists=" << chunk->count << " bytes=" << chunk->size_in_bytes
+                    << " capacity=" << chunks[j].size() << std::endl;
+          ERROR("chunk does not match the local vertex index");
+        }
         size_t offset = sizeof(EdgeListChunkHeader);
         for (size_t i = 0; i < chunk->count; i++) {
           const EdgeList *list = chunk->get_list(offset);
@@ -268,9 +310,9 @@ class ChunkedGraph {
       EdgeList list_header{.vertex_id = vertex_id, .degree = degree};
       count_t list_size = list_header.size_in_bytes();
       if (accessor->size_in_bytes + list_size > current_chunk.size()) {
-        // can not allocate in a chunk
-        accessor = {};
-        output.add_chunk(std::move(current_chunk));
+        // The very first list can already exceed the default capacity.
+        // Never publish the empty initial block as chunk zero.
+        close();
         size_t chunk_size =
             std::max(ChunkSize, list_size + sizeof(EdgeListChunkHeader));
         accessor = current_chunk.allocate_lite<true>(chunk_size, scope)
@@ -297,10 +339,12 @@ class ChunkedGraph {
     }
 
     void close() {
-      if (accessor->count != 0) {
-        accessor = {};
-        output.add_chunk(std::move(current_chunk));
-      }
+      if (accessor.is_null()) return;
+      const bool populated = accessor->count != 0;
+      // Drop the accessor before allocate_lite resets an empty block and
+      // possibly yields. The scope must never pin a retired allocation.
+      accessor = {};
+      if (populated) output.add_chunk(std::move(current_chunk));
     }
   };
 
@@ -583,10 +627,12 @@ class ChunkedGraph {
 
   template <bool Optimize, size_t MaxThreadCount = 1, size_t Granularity = 64,
             std::invocable<const EdgeList *> Fn>
-  void for_each_out_list(Fn &&fn, size_t prefetch_distance = default_prefetch_distance) {
+  void for_each_out_list(Fn &&fn, size_t prefetch_distance = default_prefetch_distance,
+                         bool verify_layout = false) {
     uint64_t start_tsc = get_cycles();
     out_edge_lists.template for_each<Optimize, MaxThreadCount, Granularity, Fn>(
-        std::forward<Fn>(fn), prefetch_distance);
+        std::forward<Fn>(fn), prefetch_distance,
+        verify_layout ? &out_edges : nullptr);
     uint64_t end_tsc = get_cycles();
     dense_edge_map_cycles += end_tsc - start_tsc;
   }

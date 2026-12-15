@@ -12,6 +12,11 @@ endif()
 if(STARFISH_BUILD_TESTS)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
+    add_executable(bfs_chunk_layout_test tests/chunk_layout.cpp)
+    target_compile_options(bfs_chunk_layout_test PRIVATE -UNDEBUG)
+    target_link_libraries(bfs_chunk_layout_test PRIVATE hdr_histogram::hdr_histogram ${COMMON_LIBS})
+    add_test(NAME bfs_chunk_layout COMMAND bfs_chunk_layout_test)
+
     add_executable(graph_loader_affinity_test tests/graph_loader_affinity.cpp)
     target_include_directories(graph_loader_affinity_test PRIVATE
                                "${CMAKE_CURRENT_SOURCE_DIR}")
