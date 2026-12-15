@@ -1,5 +1,8 @@
 #pragma once
 
+#include <algorithm>
+#include <array>
+#include <bit>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -50,6 +53,37 @@ struct ParallelScanStats {
   int64_t rdma_write_posts{0};
   int64_t rdma_write_bytes{0};
 };
+
+namespace detail {
+// A single owner walks a quiescent table. Keep each entry's home bucket
+// alongside it, including for a displaced entry in the final neighborhood.
+// Copying finishes before any callback can allocate, yield, or retire rows.
+template <size_t Capacity, class Bucket, class Copy, class Visit, class Retire>
+void visit_hash_windows(Bucket *buckets, size_t homes, size_t window,
+                        Copy copy, Visit visit, Retire retire) {
+  assert(window && window <= Capacity);
+  std::array<Bucket *, Capacity> entries, owners;
+  size_t count = 0;
+  auto flush = [&] {
+    copy(entries.data(), count);
+    for (size_t i = 0; i < count; ++i) {
+      visit(i);
+      retire(owners[i], entries[i]);
+    }
+    count = 0;
+  };
+  for (size_t index = 0; index < homes; ++index) {
+    for (auto bits = buckets[index].load_bitmap(); bits; bits &= bits - 1) {
+      auto *entry = &buckets[index + std::countr_zero(bits)];
+      if (entry->ptr.is_null()) continue;
+      owners[count] = buckets + index;
+      entries[count++] = entry;
+      if (count == window) flush();
+    }
+  }
+  if (count) flush();
+}
+}  // namespace detail
 
 template <typename Key, typename Val, typename Hash = std::hash<Key>>
 class ConcurrentHashMap {
@@ -135,12 +169,40 @@ class ConcurrentHashMap {
     if (object_allocated_hook_ != nullptr) object_allocated_hook_(obj);
   }
 
+  using ScanItem = std::pair<Key, Val>;
+  static constexpr size_t kReadWindowLimit = 32;
+
+  // The table's entry array is stable during a quiescent scan. A prefetch
+  // may yield or trigger eviction, so keep only entry pointers across
+  // requests. The normal demand path must still fetch and validate each row.
+  void copy_read_window(BucketEntry *const *entries, size_t count,
+                        ScanItem *out, DereferenceScope &scope) {
+    assert(count <= kReadWindowLimit);
+#ifndef NO_REMOTE
+    if (count > 1) {
+      for (size_t i = 0; i < count; ++i) {
+        const auto &ptr = entries[i]->ptr;
+        if (!cache::at_local(ptr.obj())) ptr.prefetch(scope);
+      }
+    }
+#endif
+    for (size_t i = 0; i < count; ++i) {
+      ON_MISS_BEGIN
+      ON_MISS_END
+      auto data = access_entry(entries[i], __on_miss__, scope);
+      ASSERT(!data.is_null());
+      out[i] = {data->key, data->val};
+    }
+  }
+
   template <bool ObserveRemote>
   bool get_impl(const Key &key, Val *val, __DMH__, DereferenceScope &scope,
                 bool debug_locked, bool *was_remote);
 
+  template <typename Combine = std::nullptr_t>
   bool put_impl(const Key &key, Val val, __DMH__, DereferenceScope &scope,
-                const recompute::Inputs *recipe_inputs, uint64_t recipe_arg);
+                const recompute::Inputs *recipe_inputs, uint64_t recipe_arg,
+                Combine combine = nullptr);
   bool put_recomputable(const Key &key, Val val,
                         const recompute::Inputs &inputs, uint64_t locator,
                         __DMH__, DereferenceScope &scope);
@@ -458,16 +520,64 @@ class ConcurrentHashMap {
   bool get(const Key &key, Val *val, __DMH__, DereferenceScope &scope,
            bool debug_locked = false);
   bool put(const Key &key, Val val, __DMH__, DereferenceScope &scope);
+
+  // For a copied input row, combine with an existing value under the same
+  // bucket lock as insertion. The callback must not block, retain references
+  // or access the cache. A new key is inserted with the incoming value.
+  template <typename Combine>
+  bool insert_or_combine(const Key &key, Val incoming, Combine combine,
+                         DereferenceScope &scope) {
+    static_assert(std::is_nothrow_invocable_v<Combine &, Val &, const Val &>);
+    ON_MISS_BEGIN
+    ON_MISS_END
+    return put_impl(key, std::move(incoming), __on_miss__, scope, nullptr, 0,
+                    std::move(combine));
+  }
   bool remove(const Key &key, __DMH__, DereferenceScope &scope);
   template <typename Fn>
   void for_each_locked(Fn &&fn, __DMH__, DereferenceScope &scope,
                        LockedScanStats *stats = nullptr);
   template <typename Fn>
   void for_each_snapshot(Fn &&fn, __DMH__, DereferenceScope &scope);
+ private:
+  template <typename Fn, typename Retire>
+  void visit_windows(Fn &&fn, DereferenceScope &scope, size_t window,
+                     Retire retire) {
+    window = std::clamp<size_t>(window, 1, kReadWindowLimit);
+    std::vector<ScanItem> rows(window);
+    detail::visit_hash_windows<kReadWindowLimit>(
+        buckets_.get(), static_cast<size_t>(kHashMask_) + 1, window,
+        [&](BucketEntry *const *entries, size_t count) {
+          copy_read_window(entries, count, rows.data(), scope);
+        },
+        [&](size_t i) { fn(rows[i].first, rows[i].second, scope); }, retire);
+  }
+
+ public:
+  // One reader per independent input map. No concurrent table mutation is
+  // permitted. Callbacks see owned copies in bucket order and can allocate
+  // in another map without holding an input lock or a far-memory accessor.
+  template <typename Fn>
+  void for_each_readonly_window(Fn &&fn, DereferenceScope &scope, size_t window) {
+    visit_windows(fn, scope, window, [](BucketEntry *, BucketEntry *) {});
+  }
+
+  // Requires exclusive ownership. A normal callback return consumes the
+  // row. If it throws, that row and the remaining suffix are still present.
+  // The bucket array and the replay ordinals of surviving entries stay put.
+  template <typename Fn>
+  void drain_window(Fn &&fn, DereferenceScope &scope, size_t window) {
+    visit_windows(fn, scope, window, [&](BucketEntry *home, BucketEntry *entry) {
+      do_remove(home, entry);
+      size.fetch_sub(1, std::memory_order_relaxed);
+    });
+  }
+
   // Quiescent-table API: no concurrent insert/remove/update is permitted.
   // Reads are parallel; callbacks run serially in the original bucket order.
   template <typename Fn>
-  ParallelScanStats for_each_readonly_parallel(Fn &&fn, size_t readers);
+  ParallelScanStats for_each_readonly_parallel(Fn &&fn, size_t readers,
+                                              size_t read_window = 1);
   static uint64_t local_deref_count() {
     return local_deref_count_.load(std::memory_order_relaxed);
   }
@@ -1279,16 +1389,19 @@ inline bool ConcurrentHashMap<Key, Val, Hash>::put_recomputable(
 }
 
 template <typename Key, typename Val, typename Hash>
+template <typename Combine>
 inline bool ConcurrentHashMap<Key, Val, Hash>::put_impl(
     const Key &key, Val val, __DMH__, DereferenceScope &scope,
-    const recompute::Inputs *recipe_inputs, uint64_t recipe_arg) {
+    const recompute::Inputs *recipe_inputs, uint64_t recipe_arg,
+    Combine combine) {
+  constexpr bool merging = !std::is_same_v<Combine, std::nullptr_t>;
   // 1. get bucket index
   uint32_t hash = get_hash(key);
   uint32_t bucket_idx = hash & kHashMask_;
   BucketEntry *bucket = &(buckets_[bucket_idx]);
   uint32_t orig_bucket_idx = bucket_idx;
 
-  bucket->spin.lock(scope);
+  bucket->spin.lock(scope, merging);
 
   uint32_t bitmap = bucket->load_bitmap();
   while (bitmap) {
@@ -1308,6 +1421,7 @@ inline bool ConcurrentHashMap<Key, Val, Hash>::put_impl(
         record_deref(at_local);
       }
       auto mutable_data = entry->ptr.template access<true>(__on_miss__, scope);
+      if constexpr (merging) combine(val, std::as_const(mutable_data->val));
       mutable_data->val = std::move(val);
       bucket->spin.unlock();
       return true;
@@ -1342,7 +1456,7 @@ inline bool ConcurrentHashMap<Key, Val, Hash>::put_impl(
       }
 
       // Lock and recheck bitmap.
-      anchor_entry->spin.lock(scope);
+      anchor_entry->spin.lock(scope, merging);
       auto bitmap = anchor_entry->load_bitmap();
       if (!bitmap) {
         anchor_entry->spin.unlock();
@@ -1487,8 +1601,9 @@ template <typename Key, typename Val, typename Hash>
 template <typename Fn>
 inline ParallelScanStats
 ConcurrentHashMap<Key, Val, Hash>::for_each_readonly_parallel(
-    Fn &&fn, size_t readers) {
+    Fn &&fn, size_t readers, size_t read_window) {
   assert(readers > 1);
+  read_window = std::clamp<size_t>(read_window, 1, kReadWindowLimit);
   constexpr size_t batch_limit = 65536;
   using Item = std::pair<Key, Val>;
   std::vector<BucketEntry *> entries;
@@ -1531,16 +1646,13 @@ ConcurrentHashMap<Key, Val, Hash>::for_each_readonly_parallel(
     const auto w0 = profile::collect_rdma_write_post_count();
     const auto wb0 = profile::collect_rdma_write_post_bytes();
     part_start = std::chrono::steady_clock::now();
+    const size_t windows = (entries.size() + read_window - 1) / read_window;
     uthread::parallel_for_with_scope<1>(
-        readers, entries.size(), [&](size_t i, auto &scope) {
-          ON_MISS_BEGIN
-          ON_MISS_END
-          LiteAccessor<KVData> data =
-              access_entry(entries[i], __on_miss__, scope);
-          assert(!data.is_null());
-          // Copy while the reader scope protects this payload; no far
-          // pointer or accessor escapes to the serial consumer.
-          items[i] = {data->key, data->val};
+        readers, windows, [&](size_t window, auto &scope) {
+          const size_t first = window * read_window;
+          const size_t end = std::min(first + read_window, entries.size());
+          copy_read_window(entries.data() + first, end - first,
+                           items.data() + first, scope);
         });
     const auto fetch_stop = std::chrono::steady_clock::now();
     fetch_s += std::chrono::duration<double>(fetch_stop - part_start).count();

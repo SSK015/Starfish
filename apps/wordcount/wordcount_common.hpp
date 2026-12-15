@@ -34,8 +34,6 @@
 
 namespace starfish::wordcount {
 
-constexpr size_t kGlobalLockCount = 4096;
-
 struct MappedFile {
     int fd{-1};
     const char *data{nullptr};
@@ -220,12 +218,11 @@ inline CountValue make_count_value(const FixedWord &word, uint64_t count) {
 
 inline void add_to_map(FarWordMap &map, const FixedWord &word, uint64_t delta,
                 starfish::DereferenceScope &scope) {
-    CountValue value{};
-    uint64_t count = delta;
-    if (map.get(word, &value, scope)) {
-        count += value.count;
-    }
-    ASSERT(map.put(word, make_count_value(word, count), scope));
+    ASSERT(map.insert_or_combine(
+        word, make_count_value(word, delta),
+        [](CountValue &incoming, const CountValue &prior) noexcept {
+            incoming.count += prior.count;
+        }, scope));
 }
 
 inline ThreadStats count_chunk_native(auto &counts, const char *data,

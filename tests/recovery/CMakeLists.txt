@@ -74,6 +74,12 @@ target_link_libraries(test_partition_recipes PRIVATE ${COMMON_LIBS})
 add_test(NAME recovery_partition_recipes COMMAND test_partition_recipes)
 set_tests_properties(recovery_partition_recipes PROPERTIES TIMEOUT 30)
 
+add_executable(test_wordcount_reduce wordcount_reduce.cpp)
+target_compile_options(test_wordcount_reduce PRIVATE -UNDEBUG)
+target_link_libraries(test_wordcount_reduce PRIVATE ${COMMON_LIBS})
+add_test(NAME recovery_wordcount_reduce COMMAND test_wordcount_reduce)
+set_tests_properties(recovery_wordcount_reduce PROPERTIES TIMEOUT 30)
+
 add_executable(test_ordinal_table ordinal_table.cpp)
 target_include_directories(test_ordinal_table PRIVATE "${PROJECT_SOURCE_DIR}/runtime/include")
 target_compile_options(test_ordinal_table PRIVATE -UNDEBUG)

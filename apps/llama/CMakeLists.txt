@@ -6,3 +6,9 @@ if(DEFINED STARFISH_LLAMA_OUTPUT_DIR)
                           PROPERTIES RUNTIME_OUTPUT_DIRECTORY
                                      "${STARFISH_LLAMA_OUTPUT_DIR}")
 endif()
+
+if(STARFISH_BUILD_TESTS)
+    add_executable(test_llama_grouped_matmul tests/grouped_matmul.cpp)
+    target_compile_options(test_llama_grouped_matmul PRIVATE -UNDEBUG)
+    add_test(NAME llama_grouped_matmul COMMAND test_llama_grouped_matmul)
+endif()

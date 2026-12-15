@@ -497,6 +497,13 @@ class FarVector<T, GroupSize>::LiteIterator : public GenericIterator<Mut> {
     return nextn_copy(-offs, scope);
   }
 
+  // Finish a bounded traversal without touching the next group. A
+  // short-lived row iterator may end in the middle of the current object.
+  FORCE_INLINE void flush_profile() {
+    prof_flush(prof_cnt);
+    prof_cnt = 0;
+  }
+
   void pin() const { lite_accessor.pin(); }
 
   void unpin() const { lite_accessor.unpin(); }

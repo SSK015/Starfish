@@ -21,7 +21,12 @@ target_compile_options(mg_common PRIVATE -Wall -Wextra)
 
 target_link_libraries(mg PRIVATE ${COMMON_LIBS} $<TARGET_OBJECTS:mg_common>)
 
-add_executable(test_mg_iterator_boundaries EXCLUDE_FROM_ALL tests/iterator_boundaries.cpp)
+if(STARFISH_BUILD_TESTS)
+    add_executable(test_mg_iterator_boundaries tests/iterator_boundaries.cpp)
+    add_test(NAME mg_iterator_boundaries COMMAND test_mg_iterator_boundaries)
+else()
+    add_executable(test_mg_iterator_boundaries EXCLUDE_FROM_ALL tests/iterator_boundaries.cpp)
+endif()
 target_compile_options(test_mg_iterator_boundaries PRIVATE -UNDEBUG)
 target_link_libraries(test_mg_iterator_boundaries PRIVATE ${COMMON_LIBS})
 

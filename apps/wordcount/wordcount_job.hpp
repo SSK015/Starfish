@@ -12,12 +12,12 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "data_structure/partitioned_hashmaps.hpp"
 #include "wordcount_common.hpp"
+#include "wordcount_reduce.hpp"
 
 namespace starfish::wordcount {
 
@@ -160,6 +160,11 @@ int run_wordcount_job(int argc, char **argv,
             (map_uthreads + chunks.size() - 1) / chunks.size();
         size_t map_task_count = chunks.size() * subtasks_per_chunk;
 
+        const auto merge_window = std::clamp<size_t>(
+            env_size("FARLIB_WORDCOUNT_MERGE_PREFETCH", 1), 1, 32);
+        const size_t reduce_readers = env_size("FARLIB_WORDCOUNT_REDUCE_READERS", 1);
+        const size_t reduce_window = reduce_readers > 1 ? std::clamp<size_t>(
+            env_size("FARLIB_WORDCOUNT_REDUCE_PREFETCH", 1), 1, 32) : 1;
         std::cout << target_name << " start file=" << argv[2]
                   << " bytes=" << size
                   << " threads=" << chunks.size()
@@ -170,13 +175,22 @@ int run_wordcount_job(int argc, char **argv,
                   << " local_map_shift=" << local_map_shift
                   << " sizeof_key=" << sizeof(FixedWord)
                   << " sizeof_value=" << sizeof(CountValue)
+                  << " merge_window=" << merge_window
+                  << " reduce_window=" << reduce_window
                   << "\n";
         starfish::runtime_init(config);
+        struct RuntimeExit {
+            ~RuntimeExit() { starfish::runtime_destroy(); }
+        } runtime_exit;
         {
             starfish::PartitionedHashMaps<FarWordMap> local_maps(
                 map_task_count, local_map_shift);
             FarWordMap global_map(global_map_shift);
-            std::array<starfish::Spinlock, kGlobalLockCount> global_locks;
+            // Quiesce before either far map is destroyed, including when
+            // final verification rejects a missing or duplicate entry.
+            struct QuiesceMaps {
+                ~QuiesceMaps() { starfish::runtime_quiesce_cache(); }
+            } quiesce_maps;
             std::vector<ThreadStats> task_stats(map_task_count);
             using NativeCountMap = FarWordMap::PublicationTable<TrackRecipes>;
             std::vector<std::unique_ptr<NativeCountMap>>
@@ -274,22 +288,26 @@ int run_wordcount_job(int argc, char **argv,
             starfish::uthread::parallel_for_with_scope<1, true>(
                 merge_worker_count, map_task_count,
                 [&](size_t tid, auto &scope) {
-                    local_maps[tid]->for_each_snapshot(
-                        [&](const FixedWord &word, const CountValue &value,
-                            auto &inner_scope) {
-                            size_t lock_idx =
-                                FixedWordHash{}(word) &
-                                (kGlobalLockCount - 1);
-                            // Merge uses copied rows; release the read epoch while the lock owner allocates.
-                            global_locks[lock_idx].lock(inner_scope, true);
-                            add_to_map(global_map, word, value.count,
-                                       inner_scope);
-                            global_locks[lock_idx].unlock();
-                            ++merged_unique;
-                        },
-                        scope);
+                    size_t rows_merged = 0;
+                    auto merge_row = [&](const FixedWord &word,
+                                         const CountValue &value, auto &inner) {
+                        add_to_map(global_map, word, value.count, inner);
+                        ++rows_merged;
+                    };
+                    // Only this worker consumes the published partition. Keep
+                    // its input recipe until the last row, but retire each
+                    // windowed source as its global update succeeds.
+                    if (merge_window > 1) {
+                        local_maps[tid]->drain_window(merge_row, scope, merge_window);
+                        ASSERT(local_maps[tid]->size.load() == 0);
+                    } else {
+                        local_maps[tid]->for_each_snapshot(merge_row, scope);
+                    }
+                    merged_unique.fetch_add(rows_merged, std::memory_order_relaxed);
                     local_maps[tid].reset();
                 });
+            if (merged_unique.load(std::memory_order_relaxed) != total_native_unique)
+                throw std::runtime_error("Wordcount partition scan size mismatch");
             auto merge_stop = std::chrono::steady_clock::now();
             double merge_elapsed =
                 std::chrono::duration<double>(merge_stop - merge_start).count();
@@ -299,18 +317,17 @@ int run_wordcount_job(int argc, char **argv,
 
             auto reduce_stats_before = collect_phase_stats();
             auto reduce_start = std::chrono::steady_clock::now();
-            std::unordered_map<std::string, uint64_t> native_counts;
-            native_counts.reserve(global_map.size.load());
-            const size_t reduce_readers =
-                env_size("FARLIB_WORDCOUNT_REDUCE_READERS", 1);
+            // Keep owning copies of the complete global rows as they arrive.
+            const size_t expected = global_map.size.load();
+            std::vector<std::pair<std::string, uint64_t>> sorted;
+            sorted.reserve(expected);
+            auto append = [&](const FixedWord &word, const CountValue &value) {
+                sorted.emplace_back(word.view(), value.count);
+            };
             if (reduce_readers > 1) {
                 const starfish::ParallelScanStats scan_stats =
                     global_map.for_each_readonly_parallel(
-                        [&](const FixedWord &word, const CountValue &value) {
-                            native_counts.emplace(std::string(word.view()),
-                                                  value.count);
-                        },
-                        reduce_readers);
+                        append, reduce_readers, reduce_window);
                 print_wordcount_parallel_scan_diag(scan_stats);
             } else {
                 const char *diag_env = std::getenv("FARLIB_WC_REDUCE_DIAG");
@@ -320,23 +337,16 @@ int run_wordcount_job(int argc, char **argv,
                 global_map.for_each_locked(
                     [&](const FixedWord &word, const CountValue &value,
                         auto &) {
-                        native_counts.emplace(std::string(word.view()),
-                                              value.count);
+                        append(word, value);
                     },
                     scope, diag_enabled ? &scan_stats : nullptr);
                 if (diag_enabled) {
                     print_wordcount_locked_scan_diag(scan_stats);
                 }
             }
-            std::vector<std::pair<std::string, uint64_t>> sorted;
-            sorted.reserve(native_counts.size());
-            for (auto &entry : native_counts) {
-                sorted.emplace_back(entry.first, entry.second);
-            }
-            std::sort(sorted.begin(), sorted.end(),
-                      [](const auto &a, const auto &b) {
-                          return a.first < b.first;
-                      });
+            const size_t sort_workers = std::min(threads, reduce_readers);
+            order_wordcount_keys(sorted, expected, sort_workers);
+            verify_wordcount_total(sorted, total_words);
             uint64_t checksum = checksum_counts(sorted);
 
             std::vector<std::pair<std::string_view, uint64_t>> top;
@@ -344,13 +354,10 @@ int run_wordcount_job(int argc, char **argv,
             for (const auto &entry : sorted) {
                 top.emplace_back(std::string_view(entry.first), entry.second);
             }
-            std::sort(top.begin(), top.end(),
-                      [](const auto &a, const auto &b) {
-                          if (a.second != b.second) {
-                              return a.second > b.second;
-                          }
-                          return a.first < b.first;
-                      });
+            sort_wordcount_rows(top, sort_workers, [](const auto &a, const auto &b) {
+                if (a.second != b.second) return a.second > b.second;
+                return a.first < b.first;
+            });
             auto reduce_stop = std::chrono::steady_clock::now();
             double reduce_elapsed =
                 std::chrono::duration<double>(reduce_stop - reduce_start)
@@ -382,10 +389,7 @@ int run_wordcount_job(int argc, char **argv,
                           << " count=" << top[i].second
                           << "\n";
             }
-
-            starfish::runtime_quiesce_cache();
         }
-        starfish::runtime_destroy();
     } catch (const std::exception &ex) {
         std::cerr << "error: " << ex.what() << "\n";
         return 1;

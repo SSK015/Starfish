@@ -51,12 +51,14 @@ Authors of the C++ code:
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <numeric>
 #include <sstream>
 #include <thread>
 
 #include "mm/cache/cache.hpp"
 #include "common/npb-CPP.hpp"
+#include "finest_sweep.hpp"
 #include "data_structure/far_vector.hpp"
 #include "npbparams.hpp"
 #include "transport/rdma/client.hpp"
@@ -101,7 +103,7 @@ static constexpr uint64_t T_BENCH = 1;
 static constexpr uint64_t T_MG3P = 2;
 static constexpr uint64_t T_PSINV = 3;
 static constexpr uint64_t T_RESID = 4;
-static constexpr uint64_t T_RESID2 = 5;
+static constexpr uint64_t T_FINE_SWEEP = 5;
 static constexpr uint64_t T_RPRJ3 = 6;
 static constexpr uint64_t T_INTERP = 7;
 static constexpr uint64_t T_NORM2 = 8;
@@ -263,7 +265,8 @@ static void setup(int* n1, int* n2, int* n3, int k);
  * comm3 organizes the communication on all borders
  * ---------------------------------------------------------------------
  */
-static void comm3_caller(DoubleVec& u, int n1, int n2, int n3, int offset) {
+static void comm3_caller(DoubleVec& u, int n1, int n2, int n3, int offset,
+                         bool x_ready = false) {
     if (timeron) {
         timer_start(T_COMM3);
     }
@@ -285,38 +288,40 @@ static void comm3_caller(DoubleVec& u, int n1, int n2, int n3, int offset) {
         Scope(DereferenceScope* scope) : DereferenceScope(scope) {}
     };
 
-    _fork_join(id, 1, n3 - 1, int64_t, i3_start, i3_end) {
-        Scope scp(&scope);
-        auto& it0 = scp.it0;
-        auto& it1 = scp.it1;
-        auto& it2 = scp.it2;
-        auto& it3 = scp.it3;
-        INIT_PREFETCH_ITER(it0,
-                           calculate_offset(offset, 1, i3_start, n1, n2, n3),
-                           (i3_end - i3_start) * n2 * n1 - n1, u, scp);
-        INIT_PREFETCH_CONST_ITER(
-            it1, calculate_offset(offset + n1 - 2, 1, i3_start, n1, n2, n3),
-            (i3_end - i3_start) * n2 * n1 - n1, u, scp);
-        INIT_PREFETCH_ITER(
-            it2, calculate_offset(offset + n1 - 1, 1, i3_start, n1, n2, n3),
-            (i3_end - i3_start) * n2 * n1 - n1, u, scp);
-        INIT_PREFETCH_CONST_ITER(
-            it3, calculate_offset(offset + 1, 1, i3_start, n1, n2, n3),
-            (i3_end - i3_start) * n2 * n1 - n1, u, scp);
+    if (!x_ready) {
+        _fork_join(id, 1, n3 - 1, int64_t, i3_start, i3_end) {
+            Scope scp(&scope);
+            auto& it0 = scp.it0;
+            auto& it1 = scp.it1;
+            auto& it2 = scp.it2;
+            auto& it3 = scp.it3;
+            INIT_PREFETCH_ITER(it0,
+                               calculate_offset(offset, 1, i3_start, n1, n2, n3),
+                               (i3_end - i3_start) * n2 * n1 - n1, u, scp);
+            INIT_PREFETCH_CONST_ITER(
+                it1, calculate_offset(offset + n1 - 2, 1, i3_start, n1, n2, n3),
+                (i3_end - i3_start) * n2 * n1 - n1, u, scp);
+            INIT_PREFETCH_ITER(
+                it2, calculate_offset(offset + n1 - 1, 1, i3_start, n1, n2, n3),
+                (i3_end - i3_start) * n2 * n1 - n1, u, scp);
+            INIT_PREFETCH_CONST_ITER(
+                it3, calculate_offset(offset + 1, 1, i3_start, n1, n2, n3),
+                (i3_end - i3_start) * n2 * n1 - n1, u, scp);
 
-        for (int64_t i3 = i3_start; i3 < i3_end; i3++) {
-            for (int64_t i2 = 1; i2 < n2 - 1; i2++) {
-                *it0 = *it1;
-                *it2 = *it3;
-                forward_iters_by_same_step(scp, 0, 1, 0, n1, n2, n3, it0, it1,
-                                           it2, it3);
+            for (int64_t i3 = i3_start; i3 < i3_end; i3++) {
+                for (int64_t i2 = 1; i2 < n2 - 1; i2++) {
+                    *it0 = *it1;
+                    *it2 = *it3;
+                    forward_iters_by_same_step(scp, 0, 1, 0, n1, n2, n3, it0, it1,
+                                               it2, it3);
+                }
+                // turn (X, n2 - 1, i3) to (X, 1, i3 + 1)
+                forward_iters_by_same_step(scp, 0, -(n2 - 1 - 1), 1, n1, n2, n3,
+                                           it0, it1, it2, it3);
             }
-            // turn (X, n2 - 1, i3) to (X, 1, i3 + 1)
-            forward_iters_by_same_step(scp, 0, -(n2 - 1 - 1), 1, n1, n2, n3,
-                                       it0, it1, it2, it3);
         }
+        _fork_join_end {}
     }
-    _fork_join_end {}
 
     _fork_join(id, 1, n3 - 1, int64_t, i3_start, i3_end) {
         Scope scp(&scope);
@@ -1606,8 +1611,58 @@ static void interp_caller(DoubleVec& z, int mm1, int mm2, int mm3, DoubleVec& u,
 
 }
 
-static void mg3P_caller(DoubleVec& u, DoubleVec& v, DoubleVec& r, double a[4],
-                        double c[4], int n1, int n2, int n3, int k) {
+// The finest-grid correction and the following residual are consecutive in
+// both warmup and Work. Keep all three arrays in the original FarVectors.
+static void finest_sweep(DoubleVec& u, DoubleVec& v, DoubleVec& r,
+                         const double a[4], const double c[4],
+                         int n1, int n2, int n3) {
+    const mg_sweep::Grid grid{n2 - 2, n3 - 2};
+    const bool profile_elements =
+        starfish::Cache::hybrid_profile_dereference_access_enabled();
+    const auto phase = [&](mg_sweep::Phase part) {
+        if (timeron) timer_start(T_FINE_SWEEP);
+        uthread::parallel_for_with_scope<1, true>(
+            UthreadCount, grid.count(),
+            [&](size_t i, auto& scratch, DereferenceScope& scope) {
+                const auto read = [&](mg_sweep::Field field, int z, int y, double* row) {
+                    const DoubleVec& vec = field == mg_sweep::Field::U ? u :
+                        field == mg_sweep::Field::R ? r : v;
+                    const size_t start = calculate_offset(0, y, z, n1, n2, n3);
+                    mg_sweep::transfer<false, DoubleVec::GROUP_SIZE>(
+                        vec.get_const_lite_iter(start, scope, start, start + n1),
+                        scope, start, n1, row, profile_elements);
+                };
+                const auto write = [&](mg_sweep::Field field, int z, int y, double* row) {
+                    DoubleVec& vec = field == mg_sweep::Field::U ? u : r;
+                    const size_t start = calculate_offset(0, y, z, n1, n2, n3);
+                    mg_sweep::transfer<true, DoubleVec::GROUP_SIZE>(
+                        vec.get_lite_iter(start, scope, start, start + n1),
+                        scope, start, n1, row, profile_elements);
+                };
+                mg_sweep::visit(grid.tile(i), part,
+                    [&](mg_sweep::Stage stage, int z, int y0, int y1) {
+                        scratch->run(stage, z, y0, y1, n1, a, c, read, write);
+                    });
+            },
+            [](size_t) {
+                return std::make_unique_for_overwrite<mg_sweep::Scratch<M>>();
+            });
+        if (timeron) timer_stop(T_FINE_SWEEP);
+    };
+
+    // Every phase joins all workers. The global outer rows of R still
+    // hold A for the first wrap. B's remaining rows read only that version.
+    phase(mg_sweep::Phase::Interior);
+    comm3_caller(r, n1, n2, n3, 0, true);
+    phase(mg_sweep::Phase::SmoothEdges);
+    comm3_caller(u, n1, n2, n3, 0, true);
+    phase(mg_sweep::Phase::ResidualEdges);
+    comm3_caller(r, n1, n2, n3, 0, true);
+}
+
+static void mg3P_and_resid(DoubleVec& u, DoubleVec& v, DoubleVec& r,
+                            double a[4], double c[4],
+                            int n1, int n2, int n3, int k) {
     int j;
     {
         for (k = lt; k >= lb + 1; k--) {
@@ -1650,8 +1705,7 @@ static void mg3P_caller(DoubleVec& u, DoubleVec& v, DoubleVec& r, double a[4],
     j = lt - 1;
     k = lt;
     interp_caller(u, m1[j], m2[j], m3[j], u, n1, n2, n3, k, ir[j], 0);
-    resid_caller(u, v, r, n1, n2, n3, a, k, 0, 0, 0);
-    psinv_caller(r, u, n1, n2, n3, c, k, 0, 0);
+    finest_sweep(u, v, r, a, c, n1, n2, n3);
 }
 
 static bool load_mg_input(const char* explicit_path, int& nit, char& class_npb) {
@@ -1779,7 +1833,8 @@ static void do_work(int nit, char class_npb) {
     timeron = TRUE;
     t_names[T_INIT] = (char*)"init";
     t_names[T_BENCH] = (char*)"benchmk";
-    t_names[T_MG3P] = (char*)"mg3P";
+    t_names[T_MG3P] = (char*)"mg3P+res";
+    t_names[T_FINE_SWEEP] = (char*)"fine-RPR";
     t_names[T_PSINV] = (char*)"psinv";
     t_names[T_RESID] = (char*)"resid";
     t_names[T_RPRJ3] = (char*)"rprj3";
@@ -1846,8 +1901,7 @@ static void do_work(int nit, char class_npb) {
      * one iteration for startup
      * ---------------------------------------------------------------------
      */
-    mg3P_caller(u_vec, v_vec, r_vec, a, c, n1, n2, n3, k);
-    resid_caller(u_vec, v_vec, r_vec, n1, n2, n3, a, k, 0, 0, 0);
+    mg3P_and_resid(u_vec, v_vec, r_vec, a, c, n1, n2, n3, k);
 
     setup(&n1, &n2, &n3, k);
 
@@ -1890,13 +1944,7 @@ static void do_work(int nit, char class_npb) {
 #ifdef STARFISH_MG_RUNTIME
     const auto work_start_tsc = get_cycles();
 #endif
-    if (timeron) {
-        timer_start(T_RESID2);
-    }
     resid_caller(u_vec, v_vec, r_vec, n1, n2, n3, a, k, 0, 0, 0);
-    if (timeron) {
-        timer_stop(T_RESID2);
-    }
     norm2u3_caller(r_vec, n1, n2, n3, &rnm2, &rnmu, nx[lt], ny[lt], nz[lt], 0);
     for (it = 1; it <= nit; it++) {
         if ((it == 1) || (it == nit) || ((it % 5) == 0)) {
@@ -1905,17 +1953,10 @@ static void do_work(int nit, char class_npb) {
         if (timeron) {
             timer_start(T_MG3P);
         }
-        mg3P_caller(u_vec, v_vec, r_vec, a, c, n1, n2, n3, k);
+        mg3P_and_resid(u_vec, v_vec, r_vec, a, c, n1, n2, n3, k);
 
         if (timeron) {
             timer_stop(T_MG3P);
-        }
-        if (timeron) {
-            timer_start(T_RESID2);
-        }
-        resid_caller(u_vec, v_vec, r_vec, n1, n2, n3, a, k, 0, 0, 0);
-        if (timeron) {
-            timer_stop(T_RESID2);
         }
         if (phase_replan &&
             static_cast<size_t>(it) <= phase_replan_iterations) {
@@ -2032,14 +2073,8 @@ static void do_work(int nit, char class_npb) {
         printf("  SECTION   Time (secs)\n");
         for (i = T_BENCH; i < T_LAST; i++) {
             t = timer_read(i);
-            if (i == T_RESID2) {
-                t = timer_read(T_RESID) - t;
-                printf("    --> %8s:%9.3f  (%6.2f%%)\n", "mg-resid", t,
-                       t * 100.0 / tmax);
-            } else {
-                printf("  %-8s:%9.3f  (%6.2f%%)\n", t_names[i], t,
-                       t * 100.0 / tmax);
-            }
+            printf("  %-8s:%9.3f  (%6.2f%%)\n", t_names[i], t,
+                   t * 100.0 / tmax);
         }
     }
 }

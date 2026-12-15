@@ -11,12 +11,14 @@
 #include <time.h>
 #include <x86intrin.h>
 
+#include <algorithm>
 #include <chrono>
 #include <iostream>
 #include <string>
 #include <vector>
 
 #include "mm/cache/accessor.hpp"
+#include "grouped_matmul.hpp"
 #include "mm/allocator/region_based_allocator.hpp"
 #include "data_structure/far_vector.hpp"
 #include "transport/rdma/client.hpp"
@@ -455,6 +457,37 @@ void softmax(float* x, int size) {
 //     }
 // }
 
+// Each worker owns [begin, end) in row-major order. A FarVector group can
+// end mid-row, or contain the end of one row and the start of the next.
+static void matmul_rows(float* out, const float* x, const FarVector<float>& weights,
+                        size_t begin, size_t end, size_t width,
+                        DereferenceScope& parent) {
+    constexpr size_t group_size = FarVector<float>::GROUP_SIZE;
+    struct WeightScope final : DereferenceScope {
+        LiteAccessor<float> current;
+        explicit WeightScope(DereferenceScope& parent) : DereferenceScope(&parent) {}
+        void pin() const override { current.pin(); }
+        void unpin() const override { current.unpin(); }
+    } scope(parent);
+
+    scope.current = weights.at(begin, scope);
+    llama::grouped_matmul<group_size>(
+        out, x, begin, end, width, scope.current,
+        [&](size_t index, auto& consume) {
+            struct OnMiss final : cache::DataMissHandler {
+                decltype(consume) compute;
+                explicit OnMiss(decltype(consume) fn) : compute(fn) {}
+                void call(cache::FarObjectEntry*, cache::fetch_ddl_t) const override {
+                    // fetch_lite suspends the worker's compute timer on a miss.
+                    profile::thread_start_work();
+                    compute();
+                    profile::thread_end_work();
+                }
+            } on_miss(consume);
+            return weights.at(index, scope, on_miss);
+        });
+}
+
 void matmul(float* xout, float* x, FarVector<float>& weight_fv, size_t wstart,
             int n, int d) {
     // W (d,n) @ x (n,) -> xout (d,)
@@ -469,6 +502,12 @@ void matmul(float* xout, float* x, FarVector<float>& weight_fv, size_t wstart,
             const size_t idx_start = wstart + d_start * n;
             const size_t idx_end = wstart + d_end * n;
             if (d_start >= d_end) {
+                return;
+            }
+            // Keep per-cache-line dereference sampling on the iterator path.
+            if (n > 0 && !Cache::hybrid_profile_dereference_access_enabled()) {
+                matmul_rows(xout + d_start, x, weight_fv, idx_start, idx_end,
+                            static_cast<size_t>(n), scope);
                 return;
             }
             using it_t = decltype(weight_fv.clbegin());
