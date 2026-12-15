@@ -125,6 +125,12 @@ class EcSizeClassBuilderT {
     return static_cast<size_t>(behavior_group) * kBinCount + bin;
   }
 
+  static size_t layout_key(uint32_t behavior, uint32_t bin, Granularity kind) {
+    return lookup_index(behavior, bin) +
+           (kind == Granularity::Fine ? kBaseKeyCount :
+            kind == Granularity::CoarsePacked ? 2 * kBaseKeyCount : 0);
+  }
+
   void initialize_lookup() { open_lookup_.fill(kInvalidOpenIndex); }
 
   OpenGroup *open_group_for(size_t index) {
@@ -340,6 +346,12 @@ class EcSizeClassBuilderT {
     return sealed_by_key_[lookup_index(behavior_group, bin)];
   }
 
+  bool has_open_group(uint32_t behavior, uint32_t bin, Granularity kind) const {
+    return behavior < kEcSizeClassBehaviorGroupCount && bin < kBinCount &&
+           valid_granularity(kind) &&
+           open_group_for(layout_key(behavior, bin, kind)) != nullptr;
+  }
+
   size_t staged_count(uint32_t behavior_group, uint32_t bin) const {
     if (behavior_group >= kEcSizeClassBehaviorGroupCount || bin >= kBinCount) {
       return 0;
@@ -377,14 +389,12 @@ class EcSizeClassBuilderT {
     last_behavior_group_ = behavior_group;
     const auto bin = layout.member_bin;
     const auto member_stride = layout.member_stride;
-    const bool coarse = granularity == Granularity::CoarsePacked;
     const bool fine = granularity == Granularity::Fine;
     const bool packed = layout.members_per_shard > 1;
     // Key by the decision even if a coarse shard cannot hold four
     // members. For 16 KiB < stride <= 32 KiB the regular path can still
     // pack two, so sharing an open group would mix incompatible offsets.
-    const size_t index = lookup_index(behavior_group, bin) +
-        (coarse ? 2 * kBaseKeyCount : fine ? kBaseKeyCount : 0);
+    const size_t index = layout_key(behavior_group, bin, granularity);
     OpenGroup *current = open_group_for(index);
     if (current && (current->fine != fine ||
                     static_cast<bool>(current->packed) != packed ||

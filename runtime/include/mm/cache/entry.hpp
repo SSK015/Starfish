@@ -148,7 +148,21 @@ class FarObjectEntry {
   std::atomic<uint16_t> object_trace_slot_{0};
   // Zero means unsampled; the stable handle follows the logical object
   // across entries.
+  // When inputs is null, arg may hold a retired EC address plus one.
+  // It confers no ownership. Real binding, move, reset and free already
+  // replace, transfer or clear the entire pair.
   recompute::Binding recompute_binding_{};
+
+  bool can_use_ec_hint_locked(EntryStateBits held) const {
+    // A relocating accessor pins the source before copying the binding.
+    // Reject a pin or BUSY before reading either non-atomic binding field.
+    return held.invalid && !held.ref_cnt && !held.ec_write_pending &&
+           (held.state == LOCAL || held.state == MARKED ||
+            held.state == FETCHING) &&
+           !has_recompute_recipe() && !is_recomputable() &&
+           remote_invalid() && !has_remote_backup_reservation() &&
+           recompute_binding_.inputs == nullptr;
+  }
 
   static constexpr uint64_t MASK_HIGH = ((1ULL << 16) - 1) << 32;
   static constexpr uint64_t MASK_LOW = (1ULL << 32) - 1;
@@ -392,7 +406,26 @@ class FarObjectEntry {
     return input_state;
   }
 
-  recompute::Binding recompute_binding() const { return recompute_binding_; }
+  recompute::Binding recompute_binding() const {
+    return recompute_binding_.inputs ? recompute_binding_ : recompute::Binding{};
+  }
+
+  // The caller holds the entry's existing invalid lock. A hint may be
+  // dropped at any time; only a fresh reservation can authorize a write.
+  bool remember_retired_ec_hint_locked(EntryStateBits held, uint64_t addr) {
+    if (addr >= RemoteAddrInvalid48 || !can_use_ec_hint_locked(held))
+      return false;
+    recompute_binding_.arg = addr + 1;
+    return true;
+  }
+
+  uint64_t take_retired_ec_hint_locked(EntryStateBits held) {
+    if (held.state != MARKED || !can_use_ec_hint_locked(held))
+      return RemoteAddrInvalid48;
+    const uint64_t encoded = recompute_binding_.arg;
+    recompute_binding_.arg = 0;
+    return encoded ? encoded - 1 : RemoteAddrInvalid48;
+  }
 
   // Bind one immutable input set and callback before the entry has acquired
   // its first remote address. The entry invalid bit is the existing per-entry

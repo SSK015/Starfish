@@ -1060,7 +1060,8 @@ inline bool ConcurrentArrayCache::stage_ec_batch_object(
     FarObjectEntry *entry, uint32_t behavior_group, bool direct_split_write,
     bool force_fresh_ec,
     std::optional<design2::behavior_group::ProtectionDecision> protection,
-    bool attempt_replication, bool replica_only_source, bool direct_source) {
+    bool attempt_replication, bool replica_only_source, bool direct_source,
+    uint64_t preferred_addr) {
   buffers.last_stage_owns_old_remote = false;
   auto *block = static_cast<::starfish::allocator::BlockHead *>(local_addr) - 1;
   struct ReplicaStageGuard {
@@ -1111,9 +1112,10 @@ inline bool ConcurrentArrayCache::stage_ec_batch_object(
     const bool incremental = direct_source && !force_fresh_ec &&
         ::starfish::get_config().ft_incremental_update &&
         ec_update_workers_ && buffers.direct_builder;
-    auto try_update = [&](bool pressure) {
+    auto try_update = [&](bool pressure, uint32_t members_per_shard = 0) {
       if (!stage_ec_incremental_object(buffers, local_addr, size, entry,
-                                       behavior_group, pressure))
+                                       behavior_group, pressure,
+                                       members_per_shard, fine, preferred_addr))
         return false;
       policy_counts_.updates.fetch_add(1, std::memory_order_relaxed);
       return true;
@@ -1139,7 +1141,26 @@ inline bool ConcurrentArrayCache::stage_ec_batch_object(
                     protection->ec_granularity,
                     layout.member_stride, layout.slot_size,
                     layout.members_per_shard, direct);
-      if (!batched && try_update(false)) return true;
+      if (!batched) {
+        if (try_update(false)) return true;
+      } else {
+        // A dense stream justifies filling a group already being assembled.
+        // It does not make retained holes free. Before opening another group,
+        // check compatible durable slots under the same threshold, cost and
+        // lifetime rules as a sparse update. A stale hint cannot consume an
+        // object, and an actual fresh allocation failure still probes fully.
+        auto &manager = remote_allocator.small_object_stripe_manager();
+        if (manager.has_ec_holes(size)) {
+          const bool open = direct
+              ? buffers.direct_builder->has_open_group(behavior_group,
+                                                       layout.member_bin)
+              : buffers.size_class_builder &&
+                    buffers.size_class_builder->has_open_group(
+                        behavior_group, layout.member_bin,
+                        protection->ec_granularity);
+          if (!open && try_update(false, layout.members_per_shard)) return true;
+        }
+      }
     }
     if (direct)
       policy_counts_.scan.fetch_add(1, std::memory_order_relaxed);
@@ -1152,9 +1173,12 @@ inline bool ConcurrentArrayCache::stage_ec_batch_object(
           buffers, local_addr, size, entry, behavior_group,
           protection->ec_granularity, direct_source, allow_rejection);
     };
-    if (!batched) return fresh(false);
-    return ec_update_workers_[buffers.direct_owner].stage_batched(fresh,
-                                                                  try_update);
+    // A sparse exact-class miss can coincide with a recent vacancy in
+    // another class. A capacity refusal must expose that fallback before
+    // a blocking allocation, just as it does for dense fresh groups.
+    if (!batched && !(incremental && fine)) return fresh(false);
+    return ec_update_workers_[buffers.direct_owner].stage_batched(
+        fresh, try_update, batched);
   }
 
   if (direct_split_write) {
@@ -1184,7 +1208,8 @@ inline bool ConcurrentArrayCache::stage_ec_batch_object(
   if (!force_fresh_ec && ::starfish::get_config().ft_incremental_update &&
       !::starfish::get_config().ft_incremental_one_sided &&
       stage_ec_incremental_object(buffers, local_addr, size, entry,
-                                  behavior_group))
+                                  behavior_group, false, 0, false,
+                                  preferred_addr))
     return true;
   if (!force_fresh_ec && buffers.direct_builder &&
       ::starfish::allocator::ec_write_source_borrowed(

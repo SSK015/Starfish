@@ -248,18 +248,26 @@ class ProtectionProfiles {
         group_state.published_predicate_bits.load(std::memory_order_relaxed));
     aggregate.large_object = bytes > 4096;
     aggregate.replication_budget_slack = rep_slack;
-    if (region == 0) return aggregate;
+    const auto fallback = [&] {
+      // A class can start seeing lifecycle events long after its first
+      // snapshot. Use actual events, never a prior region's class or an
+      // extrapolation from a short observation interval.
+      if (!aggregate.frequent_lifecycle)
+        aggregate.frequent_lifecycle = confirm_open_window(group_state);
+      return aggregate;
+    };
+    if (region == 0) return fallback();
 
     const auto bucket = size_bucket(bytes);
     auto *specific = region_state_for(group, region, bucket, false);
-    if (specific == nullptr) return aggregate;
+    if (specific == nullptr) return fallback();
 
     refresh_conflicts(group, bucket, now);
     const auto context = context_index(aggregate.large_object, rep_slack,
                                        fine_available);
     const auto refinement =
         specific->refinement.load(std::memory_order_acquire);
-    if ((refinement & (kFirstContextBit << context)) == 0) return aggregate;
+    if ((refinement & (kFirstContextBit << context)) == 0) return fallback();
 
     auto result = unpack_predicates(refinement);
     result.large_object = aggregate.large_object;
@@ -808,6 +816,45 @@ class ProtectionProfiles {
                          window.frees);
   }
 
+  static constexpr std::uint64_t kMinEvidenceEvents = 8;
+  static constexpr std::uint64_t kFrequentLifecyclePerSecond = 4;
+  static constexpr std::uint32_t kFrequentBit = 1u << 1;
+
+  // Confirm the same rate as the next completed snapshot only when the
+  // open window ALONE already covers the entire upcoming history horizon.
+  // Even if all historical events were zero and the rest of the interval
+  // were idle, these events meet the unchanged count and rate thresholds.
+  // A delayed refresh spanning several intervals cannot be used here.
+  static bool confirm_open_window(GroupState &state) noexcept {
+    std::unique_lock lock(state.history_mutex, std::try_to_lock);
+    if (!lock || !state.initialized) return false;
+    const auto bits =
+        state.published_predicate_bits.load(std::memory_order_relaxed);
+    if (bits & kFrequentBit) return true;
+    const auto &c = state.counters;
+    const auto &old = state.previous_totals;
+    const auto events = add_saturated(
+        add_saturated(difference(c.fetches.load(std::memory_order_relaxed),
+                                 old.fetches),
+                      difference(c.dirty_evictions.load(std::memory_order_relaxed),
+                                 old.dirty_evictions)),
+        difference(c.frees.load(std::memory_order_relaxed), old.frees));
+    const auto horizon =
+        std::min(kHistoryWindows, state.history_count + 1) * kProfileWindowNs;
+    if (events < kMinEvidenceEvents ||
+        !rate_at_least(events, horizon, kFrequentLifecyclePerSecond))
+      return false;
+    const auto end = monotonic_now_ns();
+    if (end < state.last_snapshot_ns ||
+        end - state.last_snapshot_ns >= kProfileWindowNs)
+      return false;
+    // The next normal refresh replaces this bit. Do not move a snapshot
+    // boundary, consume an event, or change any other predicate.
+    state.published_predicate_bits.store(bits | kFrequentBit,
+                                         std::memory_order_release);
+    return true;
+  }
+
   static bool has_policy_evidence(const Window &aggregate) noexcept {
     return lifecycle_events(aggregate) >= 8 ||
            add_saturated(aggregate.demand_reads, aggregate.demand_writes) >= 8 ||
@@ -821,11 +868,9 @@ class ProtectionProfiles {
     for (std::size_t i = 0; i < history_count; ++i)
       add_window(aggregate, history[i]);
 
-    constexpr std::uint64_t kMinEvidenceEvents = 8;
     constexpr std::uint64_t kTransientDirtyPpm = 500'000;
     constexpr std::uint64_t kShortProtectedLifetimeNs = 5'000'000'000ULL;
     constexpr std::uint64_t kLongProtectedLifetimeNs = 60'000'000'000ULL;
-    constexpr std::uint64_t kFrequentLifecyclePerSecond = 4;
     constexpr std::uint64_t kStableColdMaxDemandRefsPerWindow = 32;
     constexpr std::uint64_t kLowSplitExtraRequestsPpm = 250'000;
     constexpr std::size_t kStableColdWindows = 3;
@@ -871,7 +916,7 @@ class ProtectionProfiles {
         aggregate.demand_reads >= kMinEvidenceEvents &&
         split_extra_requests_ppm <= kLowSplitExtraRequestsPpm;
 
-    return (transient ? 1u << 0 : 0) | (frequent ? 1u << 1 : 0) |
+    return (transient ? 1u << 0 : 0) | (frequent ? kFrequentBit : 0) |
            (stable_cold ? 1u << 2 : 0) | (low_fanout ? 1u << 3 : 0);
   }
 
@@ -904,7 +949,7 @@ class ProtectionProfiles {
   static ProtectionPredicates unpack_predicates(std::uint32_t bits) noexcept {
     return {
         .transient = (bits & (1u << 0)) != 0,
-        .frequent_lifecycle = (bits & (1u << 1)) != 0,
+        .frequent_lifecycle = (bits & kFrequentBit) != 0,
         .stable_cold = (bits & (1u << 2)) != 0,
         .low_fanout_sensitivity = (bits & (1u << 3)) != 0,
     };

@@ -25,6 +25,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <unordered_map>
 #include <utility>
@@ -33,6 +34,7 @@
 #include "profiling/runtime_metadata.hpp"
 #include "mm/allocator/region_remote_allocator.hpp"
 #include "ft/ec/ec_geometry.hpp"
+#include "ft/ec/ec_update_protocol.hpp"
 #include "ft/ec/small_object_stripe_codec.hpp"
 
 #include "ft/ec/ec_benchmark_phase.hpp"
@@ -269,7 +271,7 @@ class SmallObjectStripeManager {
     uint64_t parity_bytes = 0;
     uint64_t trapped_hole_bytes = 0;
     uint64_t padding_bytes = 0;
-    std::array<uint64_t, 5> group_counts_by_live{};
+    std::array<uint64_t, kSmallObjectStripeDataShards + 1> group_counts_by_live{};
     uint64_t split_groups = 0;
     uint64_t in_progress_groups = 0;
     uint64_t reusable_groups = 0;
@@ -408,17 +410,27 @@ class SmallObjectStripeManager {
   // revalidates under the same mutex before reserving.
   struct AtomicBitmap {
     std::unique_ptr<std::atomic<uint64_t>[]> words;
+    // Used only by normal 2PC. Each stripe's bit changes under its own
+    // mutex, so only the first/last matching hole updates this count.
+    std::atomic<size_t> update_stripes{0};
     size_t word_count = 0;
     size_t bit_count = 0;
 
     void init(size_t bits) {
       bit_count = bits;
+      update_stripes.store(0, std::memory_order_relaxed);
       word_count = (bits + kBitsPerWord - 1) / kBitsPerWord;
       words.reset(word_count == 0 ? nullptr
                                   : new std::atomic<uint64_t>[word_count]);
       for (size_t i = 0; i < word_count; i++) {
         words[i].store(0, std::memory_order_relaxed);
       }
+    }
+
+    bool test(size_t bit) const {
+      return bit < bit_count &&
+             (words[bit / kBitsPerWord].load(std::memory_order_relaxed) &
+              (uint64_t{1} << (bit % kBitsPerWord))) != 0;
     }
 
     void set(size_t bit) {
@@ -492,6 +504,137 @@ class SmallObjectStripeManager {
     }
   };
 
+  // Under stripe.mutex, a page of equal nonzero lengths needs just one
+  // value and a presence mask per group. Presence includes tombstones: a
+  // retired segment retains its length for 2PC, unlike a never-written hole.
+  // The independent unknown mask still describes live estimates only.
+  class GroupPayloadSizes {
+    static constexpr size_t kGroups = 64;
+    using Row = std::array<uint32_t, kDataShards>;
+    struct Page {
+      uint32_t common = 0;
+      std::unique_ptr<Row[]> rows;
+    };
+    std::unique_ptr<Page[]> pages_;
+    std::unique_ptr<uint8_t[]> present_;
+    size_t count_ = 0;
+
+    size_t page_size(size_t page) const {
+      return std::min(kGroups, count_ - page * kGroups);
+    }
+
+    // Expand only at seal or before a reservation. Never shrink: other
+    // slots in this page may already have pending generation-fenced writes.
+    bool expand(size_t page) {
+      auto &p = pages_[page];
+      if (p.rows) return true;
+      const size_t count = page_size(page);
+      std::unique_ptr<Row[]> rows(new (std::nothrow) Row[count]{});
+      if (!rows) return false;
+      for (size_t i = 0; i < count; ++i) {
+        const auto mask = present_[page * kGroups + i];
+        for (uint8_t shard = 0; shard < kDataShards; ++shard)
+          if (mask & (1u << shard)) rows[i][shard] = p.common;
+      }
+      p.rows = std::move(rows);
+      return true;
+    }
+
+   public:
+    bool init(size_t count) {
+      const size_t pages = (count + kGroups - 1) / kGroups;
+      std::unique_ptr<Page[]> directory(new (std::nothrow) Page[pages]);
+      std::unique_ptr<uint8_t[]> masks(new (std::nothrow) uint8_t[count]{});
+      if (!directory || !masks) return false;
+      pages_ = std::move(directory);
+      present_ = std::move(masks);
+      count_ = count;
+      return true;
+    }
+
+    size_t size() const { return count_; }
+
+    uint64_t allocated_bytes() const {
+      const size_t pages = (count_ + kGroups - 1) / kGroups;
+      uint64_t bytes = pages * sizeof(Page) + count_ * sizeof(uint8_t);
+      for (size_t i = 0; i < pages; ++i)
+        if (pages_[i].rows) bytes += page_size(i) * sizeof(Row);
+      return bytes;
+    }
+
+    void clear(size_t slot) {
+      auto &page = pages_[slot / kGroups];
+      if (page.rows)
+        page.rows[slot % kGroups].fill(0);
+      else
+        present_[slot] = 0;
+    }
+
+    // Packed fragment totals can change on any member release, so always
+    // provision these pages at seal. No partial row is visible on failure.
+    bool seal(size_t slot, const Row &row, bool packed = false) {
+      auto &page = pages_[slot / kGroups];
+      if (!page.rows && !packed) {
+        uint32_t common = page.common;
+        uint8_t present = 0;
+        bool mixed = false;
+        for (uint8_t shard = 0; shard < kDataShards; ++shard) {
+          if (!row[shard]) continue;
+          if (!common) common = row[shard];
+          if (row[shard] != common) {
+            mixed = true;
+            break;
+          }
+          present |= static_cast<uint8_t>(1u << shard);
+        }
+        if (!mixed) {
+          page.common = common;
+          present_[slot] = present;
+          return true;
+        }
+      }
+      if (!expand(slot / kGroups)) return false;
+      page.rows[slot % kGroups] = row;
+      return true;
+    }
+
+    uint32_t get(size_t slot, uint8_t shard) const {
+      const auto &page = pages_[slot / kGroups];
+      if (page.rows) return page.rows[slot % kGroups][shard];
+      return present_[slot] & (1u << shard) ? page.common : 0;
+    }
+
+    bool reserve(size_t slot, uint32_t value) {
+      auto &page = pages_[slot / kGroups];
+      if (page.rows || page.common == value) return true;
+      if (!page.common) {
+        page.common = value;
+        return true;
+      }
+      return expand(slot / kGroups);
+    }
+
+    bool fits(size_t slot, uint32_t value) const {
+      const auto &page = pages_[slot / kGroups];
+      return page.rows || page.common == value;
+    }
+
+    void set(size_t slot, uint8_t shard, uint32_t value) {
+      assert(value && fits(slot, value));
+      auto &page = pages_[slot / kGroups];
+      if (page.rows)
+        page.rows[slot % kGroups][shard] = value;
+      else
+        present_[slot] |= static_cast<uint8_t>(1u << shard);
+    }
+
+    uint32_t &packed(size_t slot, uint8_t shard) {
+      auto &page = pages_[slot / kGroups];
+      assert(page.rows);
+      return page.rows[slot % kGroups][shard];
+    }
+  };
+
   struct Stripe {
     uint64_t stripe_id = kInvalidStripeId;
     // Placement and group-only status are immutable after publication.
@@ -537,7 +680,7 @@ class SmallObjectStripeManager {
     std::vector<uint8_t> group_is_split;
     // Payload accounting is group-local so release can subtract the
     // exact object size without an address-keyed table or a global lock.
-    std::vector<std::array<uint32_t, kDataShards>> group_payload_sizes;
+    GroupPayloadSizes group_payload_sizes;
     std::vector<uint8_t> group_payload_unknown;
     std::unordered_map<uint32_t, PackedGroup> packed_groups;
     std::atomic<bool> has_packed_groups{false};
@@ -553,7 +696,7 @@ class SmallObjectStripeManager {
     uint64_t parity_bytes = 0;
     uint64_t trapped_hole_bytes = 0;
     uint64_t padding_bytes = 0;
-    std::array<uint64_t, 5> group_counts_by_live{};
+    std::array<uint64_t, kSmallObjectStripeDataShards + 1> group_counts_by_live{};
     uint64_t split_groups = 0;
     uint64_t in_progress_groups = 0;
     uint64_t reusable_groups = 0;
@@ -606,12 +749,15 @@ class SmallObjectStripeManager {
     // Number of durable packed groups with at least one reusable member.
     // Every transition is protected by stripe.mutex.
     uint32_t packed_reuse_group_count = 0;
-    // Exact candidate slots, partitioned by behavior key.  Each bit is
-    // set only for a durable sealed non-split group with no pending
-    // update and at least one retired data segment.  Access is serialized
-    // by this stripe's mutex; manager-level summary bits point directly
-    // to stripes whose bitmap for a requested key is non-empty.
+    // Phased RMW uses six behavior maps. In ordinary 2PC, bitmap 0
+    // includes every hole, bitmap 1 whole slots ready for general
+    // reuse. Both exclude pending reservations under this stripe's mutex.
     std::array<Bitmap, kReuseBehaviorGroupCount> reuse_bits;
+    // Bounded second chance for recent releases. Entries are untrusted
+    // slot numbers, never references or reservations. Pressure, exact
+    // address and ordinary sparse probes always retain the full index.
+    std::vector<uint32_t> recent_holes;
+    size_t recent_next = 0;
     std::array<uint64_t, kShardCount> shard_base{};
     // Published replacement regions are physical-only redirects.  The
     // original shard_base values above are never rewritten.
@@ -718,6 +864,20 @@ class SmallObjectStripeManager {
     uint32_t behavior_group = 0;
   };
 
+  struct WholeProbeStats {
+    uint64_t attempts = 0, empty = 0, stripes = 0, contended = 0, hits = 0;
+    uint64_t hints = 0, hint_hits = 0;
+    void add(const WholeProbeStats &s) {
+      attempts += s.attempts;
+      empty += s.empty;
+      stripes += s.stripes;
+      contended += s.contended;
+      hits += s.hits;
+      hints += s.hints;
+      hint_hits += s.hint_hits;
+    }
+  };
+
   enum class EcUpdateLayout : uint8_t {
     WholeSlot = 0,
     PackedMember = 1,
@@ -796,6 +956,11 @@ class SmallObjectStripeManager {
   std::array<std::array<AtomicBitmap, kReuseBehaviorGroupCount>,
              ::starfish::allocator::RegionBinCount>
       reuse_stripe_summaries_;
+  // Whole vacancies cannot be hidden behind packed members sharing
+  // the same stride. Each bin indexes all physical behavior keys.
+  std::array<AtomicBitmap, ::starfish::allocator::RegionBinCount>
+      whole_stripe_summaries_;
+  bool index_ec_updates_ = false;
   // create_stripe() and the rebuild scan use this barrier to ensure that a
   // pre-failure endpoint selection cannot be published after the scan limit
   // is captured.
@@ -813,6 +978,7 @@ class SmallObjectStripeManager {
     // libfibre idle pthreads have a small stack shared with static TLS.
     size_t next_stripe = 0;
     size_t legacy_next_stripe = 0;
+    size_t whole_resume = 0;  // one-based, independent of packed probes
 
     LocalReuseCursor() : owner(nullptr) {}
   };
@@ -1131,11 +1297,11 @@ class SmallObjectStripeManager {
     return true;
   }
 
-  // Group metadata costs 2 bits + 1 byte per slot, so it is materialised
-  // lazily and only for stripes that actually serve group allocations.
+  // Materialise group metadata only on stripes serving group allocations.
   bool ensure_group_metadata_locked(Stripe &stripe) const {
     if (!stripe.group_state_words.empty()) return true;
     if (stripe.slots_per_shard == 0) return false;
+    if (!stripe.group_payload_sizes.init(stripe.slots_per_shard)) return false;
     size_t bits =
         static_cast<size_t>(stripe.slots_per_shard) * kGroupBitsPerSlot;
     stripe.group_state_words.assign((bits + kBitsPerWord - 1) / kBitsPerWord,
@@ -1149,8 +1315,6 @@ class SmallObjectStripeManager {
     stripe.group_dead_count = 0;
     stripe.group_live_objects.assign(stripe.slots_per_shard, 0);
     stripe.group_is_split.assign(stripe.slots_per_shard, 0);
-    stripe.group_payload_sizes.assign(stripe.slots_per_shard,
-                                      std::array<uint32_t, kDataShards>{});
     stripe.group_payload_unknown.assign(stripe.slots_per_shard, 0);
     if (::starfish::ec_benchmark_phase::enabled()) {
       for (uint8_t behavior = 0; behavior < kReuseBehaviorGroupCount;
@@ -1160,6 +1324,18 @@ class SmallObjectStripeManager {
     } else if (stripe.slots_per_shard > kBitsPerWord) {
       stripe.wide_durable.resize(
           (stripe.slots_per_shard + kBitsPerWord - 1) / kBitsPerWord);
+    }
+    if (index_ec_updates_) {
+      stripe.reuse_bits[0].init_empty(stripe.slots_per_shard);
+      if (stripe.slot_size <= ::starfish::rdma::ec_update::kMaxBytes) {
+        stripe.reuse_bits[1].init_empty(stripe.slots_per_shard);
+        // Delay at most the configured dead fraction of this stripe's
+        // groups. A whole group becoming empty is immediately reusable.
+        const auto bp = std::min<size_t>(
+            10000, ::starfish::get_config().ft_reclaim_dead_ratio_bp);
+        const auto capacity = stripe.slots_per_shard * bp / 10000;
+        stripe.recent_holes.assign(capacity, UINT32_MAX);
+      }
     }
     // Published before the first group slot address can exist: the release
     // path uses it to skip the group lookup for stripes that never served a
@@ -1203,7 +1379,7 @@ class SmallObjectStripeManager {
     uint64_t bytes = 0;
     for (uint8_t i = 0; i < kDataShards; i++) {
       if ((mask & static_cast<uint8_t>(1u << i)) != 0) {
-        bytes += stripe.group_payload_sizes[slot][i];
+        bytes += stripe.group_payload_sizes.get(slot, i);
       }
     }
     return bytes;
@@ -1316,7 +1492,7 @@ class SmallObjectStripeManager {
                                                   uint8_t shard) {
     assert(slot < stripe.group_payload_sizes.size());
     assert(shard < kDataShards);
-    const uint32_t payload = stripe.group_payload_sizes[slot][shard];
+    const uint32_t payload = stripe.group_payload_sizes.get(slot, shard);
     assert(stripe.live_data_slot_bytes >= stripe.slot_size);
     assert(stripe.live_payload_bytes >= payload);
     stripe.live_data_slot_bytes -= stripe.slot_size;
@@ -1407,7 +1583,7 @@ class SmallObjectStripeManager {
     (void)next_group_generation_locked(stripe, slot);
     stripe.group_live_objects[slot] = 0;
     stripe.group_is_split[slot] = 0;
-    stripe.group_payload_sizes[slot].fill(0);
+    stripe.group_payload_sizes.clear(slot);
     stripe.group_payload_unknown[slot] = 0;
     account_group_allocate_locked(stripe, from_dead);
     stripe.live_count += kDataShards;
@@ -1601,6 +1777,135 @@ class SmallObjectStripeManager {
     assert(bin < ::starfish::allocator::RegionBinCount);
     assert(reuse_behavior_indexable(behavior_group));
     return reuse_stripe_summaries_[bin][behavior_group];
+  }
+
+  // Both helpers require stripe.mutex. The local map is shared across
+  // behaviors, but only actual holes of this key reach the layout check.
+  static uint32_t indexed_update_slot_locked(
+      Stripe &stripe, uint32_t stride, uint32_t behavior,
+      uint32_t threshold_bp = 0, uint32_t members_per_shard = 0) {
+    const auto &holes = stripe.reuse_bits[0].words;
+    const auto *narrow = stripe.durable_mask(behavior);
+    for (size_t i = 0; i < holes.size(); ++i) {
+      if (!holes[i]) continue;
+      uint64_t matches = holes[i] &
+          (narrow ? narrow->load(std::memory_order_relaxed)
+                  : stripe.wide_durable[i][behavior]);
+      while (matches) {
+        const auto slot = static_cast<uint32_t>(i * kBitsPerWord +
+                                                std::countr_zero(matches));
+        matches &= matches - 1;
+        if (stripe.packed_groups.empty() && stripe.slot_size != stride)
+          return stripe.slots_per_shard;
+        const auto it = stripe.packed_groups.find(slot);
+        const bool packed = it != stripe.packed_groups.end();
+        const auto width = packed ? it->second.member_stride : stripe.slot_size;
+        if (width != stride) continue;
+        const auto members = packed ? it->second.members_per_shard : 1u;
+        if (members_per_shard && members_per_shard != members) continue;
+        if (threshold_bp) {
+          const auto live = packed ? it->second.live_members :
+              stripe.group_live_objects[slot];
+          const auto capacity = kDataShards * members;
+          if (!::starfish::rdma::ec_update::reclaim_dead_ratio_met(
+                  capacity - live, capacity, threshold_bp)) continue;
+        }
+        return slot;
+      }
+    }
+    return stripe.slots_per_shard;
+  }
+
+  // Publish whole slots for general use in release order. A recently
+  // invalidated slot with an address hint may be the source of a small
+  // delta. Stealing it immediately can turn successive updates into a
+  // chain of unrelated full-width replacements. This is a preference:
+  // never hide the hole from its owner, pressure or sparse probes.
+  void publish_whole_locked(Stripe &stripe, uint32_t slot, bool eligible,
+                            bool hinted) {
+    auto &whole = stripe.reuse_bits[1];
+    auto &physical = whole_stripe_summaries_[stripe.bin];
+    const auto id = stripe.stripe_id;
+    if (!eligible) {
+      if (!whole.test(slot)) return;
+      whole.reset(slot);
+      if (!whole.any_set()) {
+        physical.reset(id);
+        physical.update_stripes.fetch_sub(1, std::memory_order_release);
+      }
+      return;
+    }
+    if (hinted && stripe.group_live_objects[slot] + 1u == kDataShards &&
+        !stripe.recent_holes.empty()) {
+      auto &old = stripe.recent_holes[stripe.recent_next];
+      if (++stripe.recent_next == stripe.recent_holes.size())
+        stripe.recent_next = 0;
+      const uint32_t expired = old;
+      old = slot;
+      // The previous occupant can have been filled, retired or even
+      // replaced by a packed layout. A recycled eligible slot may only
+      // lose some preference time. It cannot be reserved by this hint.
+      if (expired >= stripe.slots_per_shard || expired == slot ||
+          !stripe.reuse_bits[0].test(expired) ||
+          stripe.packed_groups.contains(expired)) return;
+      slot = expired;
+    }
+    whole.set(slot);
+    if (!physical.test(id)) {
+      physical.set(id);
+      physical.update_stripes.fetch_add(1, std::memory_order_release);
+    }
+  }
+
+  // Withdraw before changing the behavior or erasing packed metadata.
+  // Only the first/last matching hole changes a shared summary word.
+  void update_ec_hole_locked(Stripe &stripe, uint32_t slot,
+                             bool retiring = false, bool hinted = false) {
+    if (!index_ec_updates_) return;
+    auto &holes = stripe.reuse_bits[0];
+    const bool was = holes.test(slot);
+    const uint32_t behavior = stripe.group_behavior_group[slot];
+    if (!reuse_behavior_indexable(behavior)) return;
+    const bool available = !retiring && stripe.group_durable[slot] &&
+        !stripe.group_is_split[slot] && stripe.group_live_mask[slot] &&
+        group_state_locked(stripe, slot) == kSlotGroupSealed &&
+        !group_update_pending_locked(stripe, slot);
+    if (!was && !available) return;
+    const auto it = stripe.packed_groups.find(slot);
+    const bool packed = it != stripe.packed_groups.end();
+    const bool eligible = available &&
+        (packed ? it->second.live_members < it->second.member_bytes.size()
+                : stripe.group_live_mask[slot] != ::starfish::ec_geometry::kDataMask);
+    if (was == eligible) {
+      // The first vacancy may wait for an exact update. A second
+      // release must expose the group immediately, even in a cold
+      // stripe whose recent queue will never wrap. Bound delayed
+      // capacity to one data slot per queued group.
+      if (was && !packed && stripe.group_live_objects[slot] + 1u < kDataShards &&
+          !stripe.reuse_bits[1].test(slot))
+        publish_whole_locked(stripe, slot, true, false);
+      return;
+    }
+    const uint32_t stride = packed ? it->second.member_stride : stripe.slot_size;
+    if (stride > ::starfish::rdma::ec_update::kMaxBytes) return;
+    const auto bin = packed ? bin_from_size(stride) : stripe.bin;
+    if (::starfish::allocator::get_bin_size(bin) != stride) return;
+    if (!packed) publish_whole_locked(stripe, slot, eligible, hinted);
+    auto &summary = reuse_summary(static_cast<uint16_t>(bin), behavior);
+    if (eligible) {
+      holes.set(slot);
+      if (!summary.test(stripe.stripe_id)) {
+        summary.set(stripe.stripe_id);
+        summary.update_stripes.fetch_add(1, std::memory_order_release);
+      }
+    } else {
+      holes.reset(slot);
+      if (indexed_update_slot_locked(stripe, stride, behavior) ==
+          stripe.slots_per_shard) {
+        summary.reset(stripe.stripe_id);
+        summary.update_stripes.fetch_sub(1, std::memory_order_release);
+      }
+    }
   }
 
   static void refresh_reuse_hint_locked(Stripe &stripe) {
@@ -1966,13 +2271,20 @@ class SmallObjectStripeManager {
     for (size_t i = 0; i < stripe_capacity_; i++) {
       stripe_index_[i].store(nullptr, std::memory_order_relaxed);
     }
-    if (::starfish::ec_benchmark_phase::enabled()) {
-      for (size_t bin = 0; bin < ::starfish::allocator::RegionBinCount; bin++) {
-        for (uint8_t behavior = 0; behavior < kReuseBehaviorGroupCount;
-             behavior++) {
-          reuse_stripe_summaries_[bin][behavior].init(stripe_capacity_);
-        }
-      }
+    const bool phased = ::starfish::ec_benchmark_phase::enabled();
+    const auto &config = ::starfish::get_config();
+    index_ec_updates_ = !phased && config.ft_incremental_update &&
+                        !config.ft_incremental_one_sided;
+    for (size_t bin = 0; bin < reuse_stripe_summaries_.size(); ++bin) {
+      // A packed fragment may be wider than the protocol limit. Its key
+      // is the member stride, not the physical fragment width.
+      const bool enabled = phased ||
+          (index_ec_updates_ && ::starfish::allocator::get_bin_size(bin) <=
+                                    ::starfish::rdma::ec_update::kMaxBytes);
+      for (auto &summary : reuse_stripe_summaries_[bin])
+        summary.init(enabled ? stripe_capacity_ : 0);
+      whole_stripe_summaries_[bin].init(
+          enabled && index_ec_updates_ ? stripe_capacity_ : 0);
     }
     stripe_storage_.clear();
     stripe_storage_.reserve(stripe_capacity_);
@@ -2065,6 +2377,9 @@ class SmallObjectStripeManager {
 
     // AtomicBitmap contains its unique_ptr/size fields in the manager.
     // Count only the allocated words as backing storage.
+    for (const auto &summary : whole_stripe_summaries_)
+      snapshot.mapping_bytes += static_cast<uint64_t>(summary.word_count) *
+                                sizeof(std::atomic<uint64_t>);
     for (const auto &by_behavior : reuse_stripe_summaries_) {
       for (const auto &summary : by_behavior) {
         snapshot.mapping_bytes += static_cast<uint64_t>(summary.word_count) *
@@ -2104,6 +2419,8 @@ class SmallObjectStripeManager {
         snapshot.group_bytes += add_bitmap_backing(bitmap);
       snapshot.group_bytes +=
           stripe.wide_durable.capacity() * sizeof(Stripe::DurableWord);
+      snapshot.group_bytes +=
+          stripe.recent_holes.capacity() * sizeof(uint32_t);
 
       snapshot.group_bytes +=
           static_cast<uint64_t>(stripe.group_state_words.capacity()) *
@@ -2147,8 +2464,7 @@ class SmallObjectStripeManager {
       // Payload-size/unknown tables are useful for space measurement but
       // are not part of the five metadata categories.
       snapshot.measurement_aux_bytes +=
-          static_cast<uint64_t>(stripe.group_payload_sizes.capacity()) *
-          sizeof(std::array<uint32_t, kDataShards>);
+          stripe.group_payload_sizes.allocated_bytes();
       snapshot.measurement_aux_bytes +=
           static_cast<uint64_t>(stripe.group_payload_unknown.capacity()) *
           sizeof(uint8_t);
@@ -3341,6 +3657,9 @@ class SmallObjectStripeManager {
         }
         continue;
       }
+      if (!stripe->group_payload_sizes.reserve(
+              slot_id, static_cast<uint32_t>(size)))
+        return false;
       const uint64_t generation =
           next_group_generation_locked(*stripe, slot_id);
       if (generation == 0) {
@@ -3516,6 +3835,9 @@ class SmallObjectStripeManager {
           candidates.reset(slot_id);
           continue;
         }
+        if (!stripe->group_payload_sizes.reserve(
+                slot_id, static_cast<uint32_t>(size)))
+          break;
         const uint64_t generation =
             next_group_generation_locked(*stripe, slot_id);
         if (generation == 0) {
@@ -3643,10 +3965,14 @@ class SmallObjectStripeManager {
           continue;
         }
         if (slot >= stripe->group_generation.size()) continue;
+        if (!stripe->group_payload_sizes.reserve(
+                slot, static_cast<uint32_t>(size)))
+          return false;
         const uint64_t generation = next_group_generation_locked(*stripe, slot);
         if (generation == 0) continue;
         stripe->group_pending_mask[slot] =
             static_cast<uint8_t>(1u << data_shard);
+        update_ec_hole_locked(*stripe, slot);
         reuse_out->group = handle;
         reuse_out->generation = generation;
         reuse_out->data_shard = data_shard;
@@ -3659,6 +3985,369 @@ class SmallObjectStripeManager {
       }
     }
     return false;
+  }
+
+ private:
+  // Shared by the indexed probe and the original physical cursor. A bitmap
+  // does not confer ownership. Revalidate the complete group under the same
+  // stripe lock before bumping the generation and installing a pending bit.
+  bool reserve_ec_update_slot_locked(Stripe *stripe, uint32_t slot,
+                                     uint32_t member_stride, size_t size,
+                                     uint32_t behavior_group,
+                                     EcUpdateReservation *reuse_out,
+                                     bool *busy_out,
+                                     uint8_t preferred_shard = kDataShards) {
+    if (group_state_locked(*stripe, slot) != kSlotGroupSealed ||
+        slot >= stripe->group_durable.size() ||
+        stripe->group_durable[slot] == 0 ||
+        slot >= stripe->group_is_split.size() ||
+        stripe->group_is_split[slot] != 0 ||
+        slot >= stripe->group_pending_mask.size() ||
+        slot >= stripe->group_generation.size() ||
+        slot >= stripe->group_behavior_group.size() ||
+        stripe->group_behavior_group[slot] != behavior_group) {
+      return false;
+    }
+    if (group_update_pending_locked(*stripe, slot)) {
+      if (busy_out != nullptr) *busy_out = true;
+      return false;
+    }
+
+    // A packed group needs at least two strides. Check busy above even
+    // on a stride mismatch, then reject full or incompatible candidates
+    // before initializing the reservation and its segment records.
+    if (stripe->slot_size == member_stride &&
+        (slot >= stripe->group_live_mask.size() ||
+         stripe->group_live_mask[slot] == ::starfish::ec_geometry::kDataMask))
+      return false;
+    const auto packed_it = stripe->packed_groups.find(slot);
+    if (packed_it != stripe->packed_groups.end()) {
+      if (preferred_shard != kDataShards) return false;
+      const auto &packed = packed_it->second;
+      if (packed.behavior_group != behavior_group ||
+          packed.member_stride != member_stride ||
+          packed.members_per_shard == 0 ||
+          packed.member_bytes.empty() ||
+          packed.member_bytes.size() !=
+              packed.retired_member_bytes.size() ||
+          packed.live_members >= packed.member_bytes.size()) {
+        return false;
+      }
+    } else if (stripe->slot_size != member_stride) {
+      return false;
+    }
+
+    EcUpdateReservation candidate{};
+    if (packed_it != stripe->packed_groups.end()) {
+      auto &packed = packed_it->second;
+      const size_t members = packed.member_bytes.size();
+      const size_t start = packed.member_scan_ordinal % members;
+      size_t ordinal = members;
+      for (size_t n = 0; n < members; ++n) {
+        const size_t probe = (start + n) % members;
+        if (packed.member_bytes[probe] == 0) {
+          ordinal = probe;
+          packed.member_scan_ordinal =
+              static_cast<uint32_t>((probe + 1) % members);
+          break;
+        }
+      }
+      if (ordinal == members) return false;
+      const uint8_t shard = static_cast<uint8_t>(
+          ordinal / packed.members_per_shard);
+      const uint32_t member = static_cast<uint32_t>(
+          ordinal % packed.members_per_shard);
+      const uint64_t byte_offset =
+          static_cast<uint64_t>(member) * packed.member_stride;
+      if (shard >= kDataShards ||
+          byte_offset + packed.member_stride > stripe->slot_size) {
+        return false;
+      }
+      candidate.layout = EcUpdateLayout::PackedMember;
+      candidate.data_shard = shard;
+      candidate.byte_offset = static_cast<uint32_t>(byte_offset);
+      candidate.write_bytes = packed.member_stride;
+      candidate.old_size = packed.retired_member_bytes[ordinal];
+      candidate.member_ordinal = static_cast<uint32_t>(ordinal);
+      candidate.dead_slots = static_cast<uint32_t>(
+          packed.member_bytes.size() - packed.live_members);
+      candidate.capacity_slots =
+          static_cast<uint32_t>(packed.member_bytes.size());
+    } else {
+      const uint8_t live =
+          static_cast<uint8_t>(stripe->group_live_mask[slot] & ::starfish::ec_geometry::kDataMask);
+      const uint8_t holes = static_cast<uint8_t>(~live & ::starfish::ec_geometry::kDataMask);
+      if (holes == 0) return false;
+      const uint8_t shard = preferred_shard < kDataShards ? preferred_shard :
+          static_cast<uint8_t>(__builtin_ctz(static_cast<unsigned>(holes)));
+      if (!(holes & (1u << shard))) return false;
+      candidate.layout = EcUpdateLayout::WholeSlot;
+      candidate.data_shard = shard;
+      candidate.byte_offset = 0;
+      candidate.write_bytes = stripe->slot_size;
+      candidate.old_size =
+          slot < stripe->group_payload_sizes.size()
+              ? stripe->group_payload_sizes.get(slot, shard)
+              : 0;
+      candidate.dead_slots =
+          static_cast<uint32_t>(kDataShards -
+                                __builtin_popcount(static_cast<unsigned>(live)));
+      candidate.capacity_slots = kDataShards;
+    }
+
+    SlotGroupHandle handle;
+    if (!fill_group_handle(*stripe, stripe->bin, slot, &handle)) return false;
+    if (!stripe->group_payload_sizes.reserve(slot, static_cast<uint32_t>(size)))
+      return false;
+    const uint64_t generation =
+        next_group_generation_locked(*stripe, slot);
+    if (generation == 0) return false;
+    candidate.group = handle;
+    candidate.generation = generation;
+    candidate.size = static_cast<uint32_t>(size);
+    candidate.behavior_group = behavior_group;
+    stripe->group_pending_mask[slot] =
+        static_cast<uint8_t>(1u << candidate.data_shard);
+    if (!candidate.packed_member()) {
+      update_reuse_index_locked(*stripe, slot);
+    }
+    update_ec_hole_locked(*stripe, slot);
+    *reuse_out = candidate;
+    return true;
+  }
+
+  // Prefer a previous physical position only while it is an ordinary
+  // eligible vacancy. It may have been recycled any number of times.
+  // A miss changes nothing, and a hit still starts a new generation and
+  // reads the actual previous bytes at the data participant.
+  bool try_preferred_whole(size_t size, uint32_t threshold_bp, uint64_t addr,
+                           EcUpdateReservation *out) {
+    DecodedBinding binding;
+    if (!binding_for_addr(addr, &binding) || binding.shard_idx >= kDataShards)
+      return false;
+    const size_t bin = bin_from_size(size);
+    if (binding.bin != bin) return false;
+    auto *stripe = stripe_by_id(binding.stripe_id);
+    const auto stride = ::starfish::allocator::get_bin_size(bin);
+    if (!stripe || stripe->slot_size != stride) return false;
+    const auto base = stripe->shard_base[binding.shard_idx];
+    if (base > addr || (addr - base) % stride) return false;
+    const auto index = (addr - base) / stride;
+    if (index >= stripe->slots_per_shard) return false;
+    const auto slot = static_cast<uint32_t>(index);
+    std::unique_lock lock(stripe->mutex, std::try_to_lock);
+    if (!lock || stripe->reuse_bits[0].words.empty() ||
+        !stripe->reuse_bits[0].test(slot) ||
+        (stripe->group_live_mask[slot] & (1u << binding.shard_idx)) ||
+        !::starfish::rdma::ec_update::reclaim_dead_ratio_met(
+            kDataShards - stripe->group_live_objects[slot],
+            kDataShards, threshold_bp) ||
+        !endpoints_distinct(*stripe) ||
+        !group_endpoints_alive_for_reuse(*stripe) ||
+        !stripe_eligible_for_new_group(*stripe))
+      return false;
+    return reserve_ec_update_slot_locked(
+        stripe, slot, static_cast<uint32_t>(stride), size,
+        stripe->group_behavior_group[slot], out, nullptr, binding.shard_idx);
+  }
+
+  // Select a physical slot under the lock. Prefer the logical class in
+  // this stripe, then admit any compatible whole hole. Old layout, key
+  // and generation remain authoritative in the reservation.
+  static uint32_t select_whole_locked(Stripe &stripe, uint32_t logical,
+                                      uint32_t threshold_bp) {
+    const auto &words = stripe.reuse_bits[1].words;
+    const auto *narrow = stripe.durable_mask(logical);
+    uint32_t fallback = stripe.slots_per_shard;
+    for (size_t i = 0; i < words.size(); ++i) {
+      auto matches = words[i];
+      if (!matches) continue;
+      if (threshold_bp > 10000u / kDataShards) {
+        for (uint64_t bits = matches; bits; bits &= bits - 1) {
+          const auto slot = i * kBitsPerWord + std::countr_zero(bits);
+          if (!::starfish::rdma::ec_update::reclaim_dead_ratio_met(
+                  kDataShards - stripe.group_live_objects[slot],
+                  kDataShards, threshold_bp))
+            matches &= ~(bits & -bits);
+        }
+        if (!matches) continue;
+      }
+      const auto base = static_cast<uint32_t>(i * kBitsPerWord);
+      const auto preferred = matches &
+          (narrow ? narrow->load(std::memory_order_relaxed)
+                  : stripe.wide_durable[i][logical]);
+      if (preferred) return base + std::countr_zero(preferred);
+      if (fallback == stripe.slots_per_shard)
+        fallback = base + std::countr_zero(matches);
+    }
+    return fallback;
+  }
+
+  bool probe_ec_update(size_t size, uint32_t behavior, EcUpdateReservation *out,
+                       uint32_t threshold_bp = 0, uint32_t members_per_shard = 0,
+                       WholeProbeStats *stats = nullptr,
+                       bool include_recent = false) {
+    if (!index_ec_updates_ || !reuse_behavior_indexable(behavior) ||
+        out == nullptr || !size || size > ::starfish::rdma::ec_update::kMaxBytes)
+      return false;
+    const auto bin = bin_from_size(size);
+    const bool whole = members_per_shard == 1 && !include_recent;
+    const auto &summary = whole ? whole_stripe_summaries_[bin]
+                                : reuse_summary(static_cast<uint16_t>(bin), behavior);
+    if (stats) ++stats->attempts;
+    if (!summary.update_stripes.load(std::memory_order_acquire)) {
+      if (stats) ++stats->empty;
+      return false;
+    }
+    const auto stride = static_cast<uint32_t>(
+        ::starfish::allocator::get_bin_size(bin));
+    const auto count =
+        static_cast<size_t>(stripe_count_.load(std::memory_order_acquire));
+    if (!count || stride < size || stride > shard_table_.shard_size())
+      return false;
+    auto &cursor = local_reuse_cursor_;
+    if (cursor.owner != this) {
+      cursor.owner = this;
+      cursor.next_stripe = cursor.legacy_next_stripe = 0;
+    }
+    // Phased and ordinary 2PC are mutually exclusive. Use the idle phased
+    // cursor and stagger its first probe across OS workers without a shared
+    // increment, affinity assumption, or owner-specific TLS array.
+    auto &resume = whole ? cursor.whole_resume : cursor.next_stripe;
+    if (!resume) {
+      const auto seed = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&cursor));
+      resume = 1 + ((seed * 0x9e3779b97f4a7c15ULL) >> 32);
+    }
+    size_t start = (resume - 1) % count;
+    size_t remaining = count;
+    // On actual capacity refusal look through the raw summary once.
+    // Its stride may also advertise incompatible packed fragments.
+    const size_t probe_limit = include_recent ? count : 8;
+    for (size_t probe = 0; probe < probe_limit && remaining; ++probe) {
+      size_t index;
+      if (!summary.find_set(start, &index) || index >= count) break;
+      const auto distance = index >= start ? index - start : count - start + index;
+      if (distance >= remaining) break;
+      remaining -= distance + 1;
+      start = index + 1 == count ? 0 : index + 1;
+      resume = start + 1;
+      if (stats) ++stats->stripes;
+      auto *stripe = stripe_by_id(index);
+      if (!stripe || stripe->slot_size < stride ||
+          (whole && stripe->slot_size != stride)) continue;
+      std::unique_lock lock(stripe->mutex, std::try_to_lock);
+      if (!lock) {
+        if (stats) ++stats->contended;
+        continue;
+      }
+      if (stripe->group_state_words.empty() ||
+          !endpoints_distinct(*stripe) || !group_endpoints_alive_for_reuse(*stripe) ||
+          !stripe_eligible_for_new_group(*stripe)) continue;
+      const auto slot = whole ? select_whole_locked(*stripe, behavior, threshold_bp)
+          : indexed_update_slot_locked(*stripe, stride, behavior, threshold_bp,
+                                       members_per_shard);
+      if (slot >= stripe->slots_per_shard) continue;
+      const auto key = whole ? stripe->group_behavior_group[slot] : behavior;
+      if (!reserve_ec_update_slot_locked(stripe, slot, stride, size, key,
+                                         out, nullptr)) continue;
+      // Keep neighboring slots hot until empty or contended.
+      if (whole && summary.test(index)) resume = index + 1;
+      if (stats) ++stats->hits;
+      return true;
+    }
+    return false;
+  }
+
+ public:
+  // Neither a promise nor an ownership claim. Endpoint liveness, layout and
+  // generation are checked under the stripe lock by the actual probe.
+  bool has_ec_update_candidate(size_t size, uint32_t behavior_group) const {
+    if (!index_ec_updates_ || !reuse_behavior_indexable(behavior_group) ||
+        !size || size > ::starfish::rdma::ec_update::kMaxBytes)
+      return false;
+    const auto &summary = reuse_summary(
+        static_cast<uint16_t>(bin_from_size(size)), behavior_group);
+    return summary.update_stripes.load(std::memory_order_acquire) != 0;
+  }
+
+  // A protection decision is about the logical object. A dead EC slot
+  // is physical capacity. Prefer the original class within the matching
+  // stripe. Do not change any live member's profile or its layout.
+  // The reservation retains the original physical key for generation and
+  // ownership checks. The caller retains the logical key for retries.
+  bool try_reuse_ec_capacity(size_t size, uint32_t logical,
+                             uint32_t members_per_shard, uint32_t threshold_bp,
+                             EcUpdateReservation *out,
+                             WholeProbeStats *stats = nullptr,
+                             uint64_t preferred_addr = kInvalidRemoteAddr) {
+    if (!out) return false;
+    if (index_ec_updates_ && reuse_behavior_indexable(logical) &&
+        members_per_shard && threshold_bp <= 10000 &&
+        size && size <= ::starfish::rdma::ec_update::kMaxBytes) {
+      if (members_per_shard == 1) {
+        if (preferred_addr < shard_table_.remote_capacity_bytes()) {
+          if (stats) ++stats->hints;
+          if (try_preferred_whole(size, threshold_bp, preferred_addr, out)) {
+            if (stats) ++stats->hint_hits;
+            return true;
+          }
+        }
+        if (probe_ec_update(size, logical, out, threshold_bp, 1, stats))
+          return true;
+        *out = {};
+        return false;
+      }
+      for (uint32_t distance = 0; distance < kReuseBehaviorGroupCount;
+           ++distance) {
+        const uint32_t key = (logical + distance) % kReuseBehaviorGroupCount;
+        if (probe_ec_update(size, key, out, threshold_bp, members_per_shard))
+          return true;
+      }
+    }
+    *out = {};
+    return false;
+  }
+
+  // A failed fresh allocation may consume even the newest whole slot
+  // under any compatible physical key. Full liveness, pending state,
+  // width and generation checks still run under the stripe mutex.
+  bool try_whole_under_pressure(size_t size, uint32_t logical,
+                                EcUpdateReservation *out) {
+    if (!out || !reuse_behavior_indexable(logical)) return false;
+    for (uint32_t distance = 0; distance < kReuseBehaviorGroupCount; ++distance) {
+      const auto physical = (logical + distance) % kReuseBehaviorGroupCount;
+      if (probe_ec_update(size, physical, out, 0, 1, nullptr, true)) return true;
+    }
+    *out = {};
+    return false;
+  }
+
+  bool has_ec_holes(size_t size) const {
+    if (!index_ec_updates_ || !size ||
+        size > ::starfish::rdma::ec_update::kMaxBytes) return false;
+    const auto bin = static_cast<uint16_t>(bin_from_size(size));
+    for (const auto &summary : reuse_stripe_summaries_[bin])
+      if (summary.update_stripes.load(std::memory_order_acquire)) return true;
+    return false;
+  }
+
+  // Optional probe for a dense fresh batch. Misses and lock contention
+  // leave no pending state and never run the legacy physical scan.
+  bool try_begin_ec_update_reuse_indexed(size_t size, uint32_t behavior_group,
+                                         EcUpdateReservation *out) {
+    if (probe_ec_update(size, behavior_group, out)) return true;
+    if (out) *out = {};
+    return false;
+  }
+
+  // Callers observing busy require the original physical scan order, even
+  // when the matching stripe has no available hole. Leave that scan intact.
+  bool begin_ec_update_reuse_fast(size_t size, uint32_t behavior_group,
+                                  EcUpdateReservation *reuse_out,
+                                  bool *busy_out = nullptr) {
+    if (!busy_out && probe_ec_update(size, behavior_group, reuse_out))
+      return true;
+    return begin_ec_update_reuse(size, behavior_group, reuse_out, busy_out);
   }
 
   // Reserve one durable hole for the 2PC updater. Unlike SlotReuse (used by
@@ -3757,118 +4446,10 @@ class SmallObjectStripeManager {
         } else {
           slot = static_cast<uint32_t>((slot_start + step) % slot_count);
         }
-        if (group_state_locked(*stripe, slot) != kSlotGroupSealed ||
-            slot >= stripe->group_durable.size() ||
-            stripe->group_durable[slot] == 0 ||
-            slot >= stripe->group_is_split.size() ||
-            stripe->group_is_split[slot] != 0 ||
-            slot >= stripe->group_pending_mask.size() ||
-            slot >= stripe->group_generation.size() ||
-            slot >= stripe->group_behavior_group.size() ||
-            stripe->group_behavior_group[slot] != behavior_group) {
+        if (!reserve_ec_update_slot_locked(stripe, slot, member_stride, size,
+                                           behavior_group, reuse_out, busy_out))
           continue;
-        }
-        if (group_update_pending_locked(*stripe, slot)) {
-          if (busy_out != nullptr) *busy_out = true;
-          continue;
-        }
-
-        // A packed group needs at least two strides. Check busy above even
-        // on a stride mismatch, then reject full or incompatible candidates
-        // before initializing the reservation and its segment records.
-        if (stripe->slot_size == member_stride &&
-            (slot >= stripe->group_live_mask.size() ||
-             stripe->group_live_mask[slot] == ::starfish::ec_geometry::kDataMask))
-          continue;
-        const auto packed_it = stripe->packed_groups.find(slot);
-        if (packed_it != stripe->packed_groups.end()) {
-          const auto &packed = packed_it->second;
-          if (packed.behavior_group != behavior_group ||
-              packed.member_stride != member_stride ||
-              packed.members_per_shard == 0 ||
-              packed.member_bytes.empty() ||
-              packed.member_bytes.size() !=
-                  packed.retired_member_bytes.size() ||
-              packed.live_members >= packed.member_bytes.size()) {
-            continue;
-          }
-        } else if (stripe->slot_size != member_stride) {
-          continue;
-        }
-
-        EcUpdateReservation candidate{};
-        if (packed_it != stripe->packed_groups.end()) {
-          auto &packed = packed_it->second;
-          const size_t members = packed.member_bytes.size();
-          const size_t start = packed.member_scan_ordinal % members;
-          size_t ordinal = members;
-          for (size_t n = 0; n < members; ++n) {
-            const size_t probe = (start + n) % members;
-            if (packed.member_bytes[probe] == 0) {
-              ordinal = probe;
-              packed.member_scan_ordinal =
-                  static_cast<uint32_t>((probe + 1) % members);
-              break;
-            }
-          }
-          if (ordinal == members) continue;
-          const uint8_t shard = static_cast<uint8_t>(
-              ordinal / packed.members_per_shard);
-          const uint32_t member = static_cast<uint32_t>(
-              ordinal % packed.members_per_shard);
-          const uint64_t byte_offset =
-              static_cast<uint64_t>(member) * packed.member_stride;
-          if (shard >= kDataShards ||
-              byte_offset + packed.member_stride > stripe->slot_size) {
-            continue;
-          }
-          candidate.layout = EcUpdateLayout::PackedMember;
-          candidate.data_shard = shard;
-          candidate.byte_offset = static_cast<uint32_t>(byte_offset);
-          candidate.write_bytes = packed.member_stride;
-          candidate.old_size = packed.retired_member_bytes[ordinal];
-          candidate.member_ordinal = static_cast<uint32_t>(ordinal);
-          candidate.dead_slots = static_cast<uint32_t>(
-              packed.member_bytes.size() - packed.live_members);
-          candidate.capacity_slots =
-              static_cast<uint32_t>(packed.member_bytes.size());
-        } else {
-          const uint8_t live =
-              static_cast<uint8_t>(stripe->group_live_mask[slot] & ::starfish::ec_geometry::kDataMask);
-          const uint8_t holes = static_cast<uint8_t>(~live & ::starfish::ec_geometry::kDataMask);
-          if (holes == 0) continue;
-          const uint8_t shard =
-              static_cast<uint8_t>(__builtin_ctz(static_cast<unsigned>(holes)));
-          candidate.layout = EcUpdateLayout::WholeSlot;
-          candidate.data_shard = shard;
-          candidate.byte_offset = 0;
-          candidate.write_bytes = stripe->slot_size;
-          candidate.old_size =
-              slot < stripe->group_payload_sizes.size()
-                  ? stripe->group_payload_sizes[slot][shard]
-                  : 0;
-          candidate.dead_slots =
-              static_cast<uint32_t>(kDataShards -
-                                    __builtin_popcount(static_cast<unsigned>(live)));
-          candidate.capacity_slots = kDataShards;
-        }
-
-        SlotGroupHandle handle;
-        if (!fill_group_handle(*stripe, stripe->bin, slot, &handle)) continue;
-        const uint64_t generation =
-            next_group_generation_locked(*stripe, slot);
-        if (generation == 0) continue;
-        candidate.group = handle;
-        candidate.generation = generation;
-        candidate.size = static_cast<uint32_t>(size);
-        candidate.behavior_group = behavior_group;
-        stripe->group_pending_mask[slot] =
-            static_cast<uint8_t>(1u << candidate.data_shard);
-        if (!candidate.packed_member()) {
-          update_reuse_index_locked(*stripe, slot);
-        }
         stripe->reuse_scan_slot = slot + 1 == slot_count ? 0 : slot + 1;
-        *reuse_out = candidate;
         cursor.legacy_next_stripe = (index + 1) % count;
         return true;
       }
@@ -3953,6 +4534,8 @@ class SmallObjectStripeManager {
 
     const uint8_t bit = static_cast<uint8_t>(1u << reuse.data_shard);
     const uint8_t old_live = group_live_slots_locked(*stripe, id.slot_id);
+    auto &payload =
+        stripe->group_payload_sizes.packed(id.slot_id, reuse.data_shard);
     const bool shard_was_empty = packed.live_per_shard[reuse.data_shard] == 0;
     if (shard_was_empty) {
       if ((stripe->group_live_mask[id.slot_id] & bit) != 0 ||
@@ -3965,16 +4548,15 @@ class SmallObjectStripeManager {
           static_cast<uint8_t>(stripe->group_live_mask[id.slot_id] | bit);
       stripe->group_live_objects[id.slot_id] =
           static_cast<uint8_t>(old_live + 1);
-      stripe->group_payload_sizes[id.slot_id][reuse.data_shard] = reuse.size;
+      payload = reuse.size;
       ++stripe->live_count;
     } else {
       if ((stripe->group_live_mask[id.slot_id] & bit) == 0 ||
-          stripe->group_payload_sizes[id.slot_id][reuse.data_shard] >
-              std::numeric_limits<uint32_t>::max() - reuse.size ||
+          payload > std::numeric_limits<uint32_t>::max() - reuse.size ||
           stripe->padding_bytes < reuse.size) {
         return false;
       }
-      stripe->group_payload_sizes[id.slot_id][reuse.data_shard] += reuse.size;
+      payload += reuse.size;
       stripe->live_payload_bytes += reuse.size;
       stripe->padding_bytes -= reuse.size;
     }
@@ -3986,6 +4568,7 @@ class SmallObjectStripeManager {
     stripe->group_payload_unknown[id.slot_id] =
         static_cast<uint8_t>(stripe->group_payload_unknown[id.slot_id] & ~bit);
     stripe->group_pending_mask[id.slot_id] = 0;
+    update_ec_hole_locked(*stripe, id.slot_id);
     if (packed.live_members == packed.member_bytes.size() &&
         packed.reuse_candidate_published) {
       assert(stripe->packed_reuse_group_count > 0);
@@ -4055,6 +4638,7 @@ class SmallObjectStripeManager {
         return false;
       }
       stripe->group_pending_mask[id.slot_id] = 0;
+      update_ec_hole_locked(*stripe, id.slot_id);
       if (packed.live_members == 0 &&
           stripe->group_live_mask[id.slot_id] == 0) {
         became_dead = mark_dead_group_locked(*stripe, id);
@@ -4087,7 +4671,8 @@ class SmallObjectStripeManager {
         id.slot_id >= stripe->group_behavior_group.size() ||
         stripe->group_behavior_group[id.slot_id] != reuse.behavior_group ||
         reuse.group.slot_size != stripe->slot_size ||
-        reuse.group.bin != stripe->bin || reuse.size > stripe->slot_size) {
+        reuse.group.bin != stripe->bin || reuse.size > stripe->slot_size ||
+        !stripe->group_payload_sizes.fits(id.slot_id, reuse.size)) {
       return false;
     }
     SlotGroupHandle current;
@@ -4106,10 +4691,11 @@ class SmallObjectStripeManager {
     stripe->group_live_mask[id.slot_id] =
         static_cast<uint8_t>(stripe->group_live_mask[id.slot_id] | bit);
     stripe->group_live_objects[id.slot_id] = static_cast<uint8_t>(old_live + 1);
-    stripe->group_payload_sizes[id.slot_id][reuse.data_shard] = reuse.size;
+    stripe->group_payload_sizes.set(id.slot_id, reuse.data_shard, reuse.size);
     stripe->group_payload_unknown[id.slot_id] =
         static_cast<uint8_t>(stripe->group_payload_unknown[id.slot_id] & ~bit);
     stripe->group_pending_mask[id.slot_id] = 0;
+    update_ec_hole_locked(*stripe, id.slot_id);
     stripe->live_count++;
     if (!::starfish::ec_benchmark_phase::enabled())
       refresh_reuse_hint_locked(*stripe);
@@ -4141,6 +4727,13 @@ class SmallObjectStripeManager {
           reuses[i]->data_shard >= kDataShards) {
         return false;
       }
+      // Validate uniqueness before modifying any stripe. A duplicate can
+      // pass both pending checks and otherwise apply the same live bit twice.
+      for (size_t j = 0; j < i; ++j) {
+        if (same_stripe(*reuses[i], *reuses[j]) &&
+            reuses[i]->group.id.slot_id == reuses[j]->group.id.slot_id)
+          return false;
+      }
       if (::starfish::ec_benchmark_phase::enabled() &&
           !reuse_behavior_indexable(reuses[i]->behavior_group)) {
         return false;
@@ -4166,6 +4759,7 @@ class SmallObjectStripeManager {
           id.slot_id >= stripe.group_behavior_group.size() ||
           id.slot_id >= stripe.group_payload_sizes.size() ||
           id.slot_id >= stripe.group_payload_unknown.size() ||
+          !stripe.group_payload_sizes.fits(id.slot_id, reuse.size) ||
           stripe.group_pending_mask[id.slot_id] !=
               static_cast<uint8_t>(1u << reuse.data_shard) ||
           stripe.group_generation[id.slot_id] != reuse.generation ||
@@ -4217,10 +4811,11 @@ class SmallObjectStripeManager {
         stripe->group_live_mask[slot] =
             static_cast<uint8_t>(stripe->group_live_mask[slot] | bit);
         stripe->group_live_objects[slot] = static_cast<uint8_t>(old_live + 1);
-        stripe->group_payload_sizes[slot][reuse.data_shard] = reuse.size;
+        stripe->group_payload_sizes.set(slot, reuse.data_shard, reuse.size);
         stripe->group_payload_unknown[slot] =
             static_cast<uint8_t>(stripe->group_payload_unknown[slot] & ~bit);
         stripe->group_pending_mask[slot] = 0;
+        update_ec_hole_locked(*stripe, slot);
         stripe->live_count++;
         if (!::starfish::ec_benchmark_phase::enabled()) {
           if (stripe->group_live_mask[slot] != ::starfish::ec_geometry::kDataMask) {
@@ -4292,6 +4887,7 @@ class SmallObjectStripeManager {
         return false;
       }
       stripe->group_pending_mask[id.slot_id] = 0;
+      update_ec_hole_locked(*stripe, id.slot_id);
       if (stripe->group_live_mask[id.slot_id] == 0) {
         const bool retain_empty = ::starfish::ec_benchmark_phase::enabled() &&
                                   id.slot_id < stripe->group_is_split.size() &&
@@ -4358,6 +4954,7 @@ class SmallObjectStripeManager {
         !group_update_pending_locked(*stripe, id.slot_id) &&
         id.slot_id < stripe->group_durable.size()) {
       stripe->set_durable_locked(id.slot_id, true);
+      update_ec_hole_locked(*stripe, id.slot_id);
       auto packed_it = stripe->packed_groups.find(id.slot_id);
       if (packed_it != stripe->packed_groups.end()) {
         auto &packed = packed_it->second;
@@ -4424,6 +5021,7 @@ class SmallObjectStripeManager {
       return false;
     }
     std::lock_guard<std::mutex> lock(stripe->mutex);
+    if (stripe->packed_groups.contains(id.slot_id)) return false;
     return seal_slot_group_locked(stripe, id, live_mask, sizes, behavior_group);
   }
 
@@ -4447,6 +5045,12 @@ class SmallObjectStripeManager {
         }
       }
     }
+    const bool packed = stripe->packed_groups.contains(id.slot_id);
+    std::array<uint32_t, kDataShards> row{};
+    for (uint8_t i = 0; i < kDataShards; ++i) {
+      if (live_mask & (1u << i)) row[i] = sizes ? sizes[i] : stripe->slot_size;
+    }
+    if (!stripe->group_payload_sizes.seal(id.slot_id, row, packed)) return false;
     uint32_t live = static_cast<uint32_t>(
         __builtin_popcount(static_cast<unsigned>(live_mask)));
     assert(stripe->live_count >= kDataShards - live);
@@ -4456,22 +5060,10 @@ class SmallObjectStripeManager {
     stripe->group_durable[id.slot_id] = 0;
     stripe->group_behavior_group[id.slot_id] = behavior_group;
     stripe->group_live_objects[id.slot_id] = static_cast<uint8_t>(live);
-    stripe->group_payload_sizes[id.slot_id].fill(0);
-    stripe->group_payload_unknown[id.slot_id] = 0;
-    for (uint8_t i = 0; i < kDataShards; i++) {
-      if ((live_mask & static_cast<uint8_t>(1u << i)) == 0) continue;
-      if (sizes == nullptr) {
-        stripe->group_payload_sizes[id.slot_id][i] = stripe->slot_size;
-        stripe->group_payload_unknown[id.slot_id] |=
-            static_cast<uint8_t>(1u << i);
-      } else {
-        stripe->group_payload_sizes[id.slot_id][i] = sizes[i];
-      }
-    }
+    stripe->group_payload_unknown[id.slot_id] = sizes ? 0 : live_mask;
     set_group_state_locked(*stripe, id.slot_id, kSlotGroupSealed);
     account_group_seal_locked(*stripe, id.slot_id, false);
-    if (!stripe->packed_groups.contains(id.slot_id))
-      update_reuse_index_locked(*stripe, id.slot_id);
+    if (!packed) update_reuse_index_locked(*stripe, id.slot_id);
     return true;
   }
 
@@ -4485,24 +5077,23 @@ class SmallObjectStripeManager {
     }
     std::lock_guard<std::mutex> lock(stripe->mutex);
     if (group_state_locked(*stripe, id.slot_id) != kSlotGroupInProgress ||
-        id.slot_id >= stripe->group_is_split.size()) {
+        id.slot_id >= stripe->group_is_split.size() ||
+        stripe->packed_groups.contains(id.slot_id)) {
       return false;
     }
     const uint64_t max_payload =
         static_cast<uint64_t>(kDataShards) * stripe->slot_size;
     if (payload_size != 0 && payload_size > max_payload) return false;
+    // A split object has one public length, even if it exceeds slot_size.
+    std::array<uint32_t, kDataShards> row{};
+    row[0] = payload_size ? payload_size : static_cast<uint32_t>(max_payload);
+    if (!stripe->group_payload_sizes.seal(id.slot_id, row)) return false;
     stripe->group_live_mask[id.slot_id] = ::starfish::ec_geometry::kDataMask;
     stripe->group_pending_mask[id.slot_id] = 0;
     stripe->group_durable[id.slot_id] = 0;
     stripe->group_behavior_group[id.slot_id] = 0;
     stripe->group_live_objects[id.slot_id] = kDataShards;
     stripe->group_is_split[id.slot_id] = 1;
-    stripe->group_payload_sizes[id.slot_id].fill(0);
-    // A split group has one public object anchored at data[0].  With no
-    // payload argument retain a conservative full-group estimate, but mark
-    // it unknown so callers never mistake the padding ratio for exact data.
-    stripe->group_payload_sizes[id.slot_id][0] =
-        payload_size != 0 ? payload_size : static_cast<uint32_t>(max_payload);
     stripe->group_payload_unknown[id.slot_id] =
         payload_size == 0 ? static_cast<uint8_t>(1u) : 0;
     set_group_state_locked(*stripe, id.slot_id, kSlotGroupSealed);
@@ -4547,6 +5138,7 @@ class SmallObjectStripeManager {
     // Retained empty groups carry an indexed RMW candidate. Remove that
     // publication before changing state to dead (shutdown path and the
     // legacy non-phased last-release path both use this helper).
+    update_ec_hole_locked(stripe, id.slot_id, true);
     clear_reuse_index_locked(stripe, id.slot_id);
     uint32_t live = kDataShards;
     if (state == kSlotGroupSealed) {
@@ -4572,7 +5164,7 @@ class SmallObjectStripeManager {
     stripe.set_durable_locked(id.slot_id, false);
     stripe.group_behavior_group[id.slot_id] = 0;
     stripe.group_live_objects[id.slot_id] = 0;
-    stripe.group_payload_sizes[id.slot_id].fill(0);
+    stripe.group_payload_sizes.clear(id.slot_id);
     stripe.group_payload_unknown[id.slot_id] = 0;
     if (id.slot_id < stripe.group_is_split.size()) {
       stripe.group_is_split[id.slot_id] = 0;
@@ -4659,7 +5251,8 @@ class SmallObjectStripeManager {
   // becomes reusable through the group allocator.  `remaining_out`, when
   // given, receives the group's live object count after the release.
   GroupReleaseResult release_group_object(uint64_t addr,
-                                          uint32_t *remaining_out = nullptr) {
+                                          uint32_t *remaining_out = nullptr,
+                                          bool hinted = false) {
     if (remaining_out != nullptr) *remaining_out = 0;
     DecodedBinding binding;
     if (!binding_for_addr(addr, &binding)) {
@@ -4817,6 +5410,7 @@ class SmallObjectStripeManager {
             assert(stripe->group_counts_by_live[prior_live] > 0);
             stripe->group_counts_by_live[prior_live]--;
             stripe->group_counts_by_live[remaining]++;
+            update_ec_hole_locked(*stripe, slot, /*retiring=*/false, hinted);
             if (!::starfish::ec_benchmark_phase::enabled()) {
               stripe->reuse_candidate.store(true, std::memory_order_release);
             } else {
@@ -4871,7 +5465,7 @@ class SmallObjectStripeManager {
       --stripe.group_counts_by_live[previous];
       ++stripe.group_counts_by_live[previous - 1];
     } else {
-      stripe.group_payload_sizes[slot][shard] -= payload;
+      stripe.group_payload_sizes.packed(slot, shard) -= payload;
       stripe.live_payload_bytes -= payload;
       stripe.padding_bytes += payload;
     }
@@ -4881,6 +5475,7 @@ class SmallObjectStripeManager {
       packed.reuse_candidate_published = true;
       ++stripe.packed_reuse_group_count;
     }
+    update_ec_hole_locked(stripe, slot);
     refresh_reuse_hint_locked(stripe);
     if (remaining_out != nullptr) *remaining_out = packed.live_members;
     return kGroupReleaseObjectReleased;
@@ -5016,6 +5611,33 @@ class SmallObjectStripeManager {
   // allocation/release continues concurrently, each stripe is copied while
   // holding only that stripe's existing mutex; the returned total is a
   // rolling per-stripe snapshot (not a globally linearizable instant).
+  // Cold diagnostic only. Walk sealed groups at the metadata boundary,
+  // never during a reservation or the periodic one-second space samples.
+  struct ClassUsage {
+    uint64_t groups = 0, packed = 0, live_bytes = 0, capacity_bytes = 0;
+  };
+  auto class_usage() const {
+    std::array<ClassUsage, kReuseBehaviorGroupCount + 1> totals{};
+    const auto count = stripe_count_.load(std::memory_order_acquire);
+    for (size_t i = 0; i < count && i < stripe_capacity_; ++i) {
+      const Stripe *s = stripe_by_id(i);
+      if (!s) continue;
+      std::lock_guard lock(s->mutex);
+      if (s->group_state_words.empty()) continue;
+      for (uint32_t slot = 0; slot < s->slots_per_shard; ++slot) {
+        if (group_state_locked(*s, slot) != kSlotGroupSealed ||
+            s->group_is_split[slot]) continue;
+        const auto group = s->group_behavior_group[slot];
+        auto &r = totals[std::min<size_t>(group, kReuseBehaviorGroupCount)];
+        ++r.groups;
+        r.packed += s->packed_groups.count(slot);
+        r.live_bytes += group_payload_bytes_locked(*s, slot);
+        r.capacity_bytes += kDataShards * uint64_t{s->slot_size};
+      }
+    }
+    return totals;
+  }
+
   SpaceUsage space_usage() const {
     SpaceUsage result;
     size_t endpoint_count =

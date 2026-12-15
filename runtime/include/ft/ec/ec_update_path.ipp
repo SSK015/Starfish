@@ -16,7 +16,10 @@ bool ConcurrentArrayCache::stage_ec_incremental_object(EvictBufferSet &buffers,
                                                        size_t size,
                                                        FarObjectEntry *entry,
                                                        uint32_t behavior,
-                                                       bool fresh_rejected) {
+                                                       bool fresh_rejected,
+                                                       uint32_t members_per_shard,
+                                                       bool fine_delta,
+                                                       uint64_t preferred_addr) {
   if (!::starfish::get_config().ft_incremental_update ||
       !ec_update_workers_ || !buffers.direct_builder ||
       ec_batch_uses_split(size))
@@ -35,7 +38,15 @@ bool ConcurrentArrayCache::stage_ec_incremental_object(EvictBufferSet &buffers,
   {
     profile::evict_breakdown::Scope timer(
         buffers.breakdown, profile::evict_breakdown::Stage::GroupAllocate);
-    if (!manager.begin_ec_update_reuse(size, behavior, &reservation))
+    const bool reserved = members_per_shard
+        ? manager.try_reuse_ec_capacity(
+              size, behavior, members_per_shard,
+              ::starfish::get_config().ft_reclaim_dead_ratio_bp, &reservation,
+              &worker.whole_probes, preferred_addr)
+        : manager.begin_ec_update_reuse_fast(size, behavior, &reservation);
+    if (!reserved &&
+        !(fresh_rejected && fine_delta &&
+          manager.try_whole_under_pressure(size, behavior, &reservation)))
       return false;
   }
   const auto &config = ::starfish::get_config();
@@ -61,6 +72,8 @@ bool ConcurrentArrayCache::stage_ec_incremental_object(EvictBufferSet &buffers,
   auto &transaction = worker.transactions[position];
   transaction.reservation = reservation;
   transaction.source = source;
+  transaction.fine_delta = fine_delta;
+  transaction.logical_behavior = behavior;
   transaction.prepared = false;
   transaction.prepared_mask = 0;
   if (++worker.generations[position] == 0)
@@ -100,164 +113,188 @@ void ConcurrentArrayCache::flush_ec_incremental_objects(EvictBufferSet &buffers,
         p == 0 ? r.data_shard
                : ::starfish::ec_geometry::kData + p - 1];
   };
-  auto run_phase = [&](Op op, auto selected) {
-    bool active[kSlots][kParticipantCount]{};  // Preserve timeout fencing order.
-    auto &phase = worker.phase;
-    phase.reset();
-    auto dead = [&](size_t ep) { return ec_recovery_endpoint_is_dead(ep); };
-    for (size_t i = 0; i < worker.count; ++i) {
-      auto &t = worker.transactions[i];
-      for (size_t p = 0; p < kParticipantCount; ++p) {
-        if (!selected(t, p)) continue;
-        active[i][p] = true;
-        auto &x = transport->get(owner, i, p);
-        transport->begin(x);
-        auto &m = x.request;
-        m.magic = kMagic;
-        m.version = kVersion;
-        m.op = op;
-        m.status = Status::Ok;
-        m.generation = t.generation;
-        m.owner = owner;
-        m.slot = i;
-        m.participant = p;
-        m.response = 0;
-        m.reserved = 0;
-        m.offset = config
-                       .map_remote_addr(segment(i, p).addr +
-                                        t.reservation.byte_offset)
-                       .second;
-        m.bytes = static_cast<uint16_t>(t.reservation.write_bytes);
-        if (op == Op::DataPrepare) {
-          std::memcpy(m.payload, t.source, t.reservation.size);
-          std::memset(m.payload + t.reservation.size, 0,
-                      static_cast<size_t>(m.bytes) - t.reservation.size);
-        }
-        transport->arm(x);
-        phase.add(segment(i, p).endpoint_idx, x);
-      }
-    }
-    ++worker.phases;
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    for (;;) {
-      phase.submit(dead, [&](size_t ep, ClientTransport::Exchange **pending,
-                             size_t count) {
-        profile::evict_breakdown::Scope timer(
-            buffers.breakdown, profile::evict_breakdown::Stage::PostSend);
-        const size_t accepted = transport->post(
-            pending, count,
-            client->get_endpoint_data_qp_local(ep, qp_idx)->queue_pair);
-        for (size_t j = 0; j < accepted; ++j)
-          worker.request_bytes += wire_bytes(pending[j]->request);
-        return accepted;
-      });
-      {
-        profile::evict_breakdown::Scope timer(
-            buffers.breakdown, profile::evict_breakdown::Stage::CqProcess);
-        (void)check_cq_idx_with_client_idx(qp_idx, client_idx);
-      }
-      if (phase.complete(dead)) break;
-      if (std::chrono::steady_clock::now() >= deadline) {
-        // A SEND CQE only proves transport delivery, not participant
-        // execution. Fence an unresponsive endpoint before excluding
-        // it, and drain flushed SENDs before recycling local storage.
-        bool fenced = false;
-        for (size_t i = 0; i < worker.count; ++i)
-          for (size_t p = 0; p < kParticipantCount; ++p) {
-            if (!active[i][p]) continue;
-            auto &x = transport->get(owner, i, p);
-            const size_t ep = segment(i, p).endpoint_idx;
-            if (ec_recovery_endpoint_is_dead(ep) ||
-                (x.send_done.load(std::memory_order_acquire) &&
-                 x.response_state.load(std::memory_order_acquire) == 3))
-              continue;
-            control->fence_ec_update_endpoint(ep);
-            ibv_wc failure{};
-            failure.status = IBV_WC_RETRY_EXC_ERR;
-            failure.qp_num = client->get_endpoint_data_qp_local(ep, qp_idx)
-                                 ->queue_pair->qp_num;
-            note_ec_recovery_error_wc(failure);
-            fenced = true;
-          }
-        if (!fenced) {
-          // A CQ poller can publish the last ACK between complete() and
-          // the deadline scan. A posted SEND still needs its own CQE.
-          if (phase.complete(dead)) break;
-          ERROR("ec_update: fenced QP failed to drain");
-        }
-        deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-      }
-    }
-  };
-  auto ok = [&](size_t i, size_t p) {
+  // Attribute a whole batch at its admission to the transport. These
+  // SENDs and replies are absent from the RDMA read/write byte counters.
+  const bool in_work = profile::work_phase_active.load(std::memory_order_acquire);
+  const auto bytes_before = worker.request_bytes;
+  uint64_t reply_bytes = 0;
+  using Window = ec_update_runtime::UpdatePipeline::Window;
+  auto dead = [&](size_t ep) { return ec_recovery_endpoint_is_dead(ep); };
+  auto arm = [&](Window &w, size_t i, size_t p) {
+    const auto op = w.op;
+    auto &t = worker.transactions[i];
     auto &x = transport->get(owner, i, p);
-    return !ec_recovery_endpoint_is_dead(segment(i, p).endpoint_idx) &&
-           x.response_state.load(std::memory_order_acquire) == 3 &&
-           x.reply.status == Status::Ok;
+    // Parity payloads already acquired exclusive construction rights
+    // before encoding. Do not reacquire them for the same request.
+    if (op != Op::ParityPrepare) transport->begin(x);
+    auto &m = x.request;
+    m.magic = kMagic;
+    m.version = kVersion;
+    m.op = op;
+    m.status = Status::Ok;
+    m.generation = t.generation;
+    m.owner = owner;
+    m.slot = i;
+    m.participant = p;
+    m.response = 0;
+    m.reserved = 0;
+    m.offset = config
+                   .map_remote_addr(segment(i, p).addr +
+                                    t.reservation.byte_offset)
+                   .second;
+    m.bytes = static_cast<uint16_t>(t.reservation.write_bytes);
+    const auto ep = segment(i, p).endpoint_idx;
+    if (op == Op::DataPrepare) {
+      if (worker.pipeline.can_narrow(ep)) m.version = delta::kVersion;
+      std::memcpy(m.payload, t.source, t.reservation.size);
+      std::memset(m.payload + t.reservation.size, 0,
+                  static_cast<size_t>(m.bytes) - t.reservation.size);
+    } else if (op == Op::ParityPrepare && worker.pipeline.can_narrow(ep)) {
+      (void)delta::compact(m);
+    }
+    transport->arm(x);
+    w.batch.add(ep, x);
+  };
+  auto post = [&](size_t ep, ClientTransport::Exchange **pending, size_t count) {
+    profile::evict_breakdown::Scope timer(
+        buffers.breakdown, profile::evict_breakdown::Stage::PostSend);
+    const size_t accepted = transport->post(
+        pending, count,
+        client->get_endpoint_data_qp_local(ep, qp_idx)->queue_pair,
+        worker.pipeline.can_pack(ep), worker.pipeline.offer_delta(ep),
+        &worker.request_bytes);
+    // Only successful WQEs count. A fenced or retried suffix has not
+    // saved any transmitted bytes until the transport accepts it.
+    if (in_work && accepted && pending[0]->request.op == Op::ParityPrepare) {
+      for (size_t j = 0; j < accepted; ++j) {
+        const auto &m = pending[j]->request;
+        if (!delta::narrow(m)) continue;
+        ++worker.work_short_parity;
+        worker.work_parity_saved += kHeaderBytes + m.bytes - wire_bytes(m);
+      }
+    }
+    return accepted;
+  };
+  auto poll = [&] {
+    profile::evict_breakdown::Scope timer(
+        buffers.breakdown, profile::evict_breakdown::Stage::CqProcess);
+    (void)check_cq_idx_with_client_idx(qp_idx, client_idx);
+  };
+  auto fence = [&](const Window &w) {
+    // A SEND CQE only proves transport delivery, not participant
+    // execution. Fence an unresponsive endpoint before excluding
+    // it, and drain flushed SENDs before recycling local storage.
+    bool fenced = false;
+    for (size_t i = w.first; i < w.limit; ++i)
+      for (size_t p = 0; p < kParticipantCount; ++p) {
+        if (!worker.transactions[i].participates(w.op, p)) continue;
+        auto &x = transport->get(owner, i, p);
+        const size_t ep = segment(i, p).endpoint_idx;
+        if (ec_recovery_endpoint_is_dead(ep) ||
+            (x.send_done.load(std::memory_order_acquire) &&
+             x.response_state.load(std::memory_order_acquire) == 3))
+          continue;
+        control->fence_ec_update_endpoint(ep);
+        ibv_wc failure{};
+        failure.status = IBV_WC_RETRY_EXC_ERR;
+        failure.qp_num = client->get_endpoint_data_qp_local(ep, qp_idx)
+                             ->queue_pair->qp_num;
+        note_ec_recovery_error_wc(failure);
+        fenced = true;
+      }
+    return fenced;
+  };
+  auto ok = [&](size_t i, size_t p, Op op) {
+    auto &x = transport->get(owner, i, p);
+    const auto ep = segment(i, p).endpoint_idx;
+    auto record = [&](const Message &reply) {
+      worker.pipeline.note_reply(ep, reply);
+      reply_bytes += x.received_bytes;
+    };
+    if (op == Op::Commit)
+      return ec_update_runtime::confirm_commit(x, ep, dead, record);
+    const bool failed = dead(ep);
+    const bool received = x.response_state.load(std::memory_order_acquire) == 3;
+    if (received) record(x.reply);
+    if (failed) return op == Op::Abort;
+    if (!received) return false;
+    // Always derive parity from the exact full delta, including the
+    // zero prefix/suffix. The prepared address range never shrinks.
+    if (delta::narrow(x.reply)) {
+      if (in_work) {
+        ++worker.work_short_data;
+        worker.work_unchanged_data += delta::span(x.reply).length == 0;
+        worker.work_data_saved += kHeaderBytes + x.reply.bytes - x.received_bytes;
+      }
+      if (op != Op::DataPrepare || !delta::expand(x.reply))
+        ERROR("ec_update: invalid data prepare delta");
+    }
+    return x.reply.status == Status::Ok;
   };
 
-  run_phase(Op::DataPrepare, [](const auto &, size_t p) { return p == 0; });
-  for (size_t i = 0; i < worker.count; ++i) {
-    auto &t = worker.transactions[i];
-    if (!ok(i, 0)) continue;
-    t.prepared_mask = 1;
-    auto &p0 = transport->get(owner, i, 1);
-    transport->begin(p0);
-    uint8_t *p1_payload = nullptr;
-    if constexpr (::starfish::ec_geometry::kParity > 1) {
-      auto &p1 = transport->get(owner, i, 2);
-      transport->begin(p1);
-      p1_payload = p1.request.payload;
-    }
+  // Charge fine parity computation once per bounded batch. Never hold an
+  // encoding permit while waiting for a CQ or an entry lock.
+  size_t fine_count = 0;
+  auto encode = [&](size_t i) {
+    const auto &r = worker.transactions[i].reservation;
+    auto *p0 = transport->get(owner, i, 1).request.payload;
+    uint8_t *p1 = nullptr;
+    if constexpr (::starfish::ec_geometry::kParity > 1)
+      p1 = transport->get(owner, i, 2).request.payload;
     profile::evict_breakdown::Scope timer(
         buffers.breakdown, profile::evict_breakdown::Stage::Encode);
     if (!small_object_stripe_encode_parity_delta(
-            t.reservation.data_shard,
-            transport->get(owner, i, 0).reply.payload,
-            t.reservation.write_bytes, p0.request.payload, p1_payload))
+            r.data_shard, transport->get(owner, i, 0).reply.payload,
+            r.write_bytes, p0, p1))
       ERROR("ec_update: ISA-L delta encode rejected");
-  }
-  run_phase(Op::ParityPrepare, [](const auto &t, size_t p) {
-    return t.prepared_mask == 1 && p != 0;
-  });
-  for (size_t i = 0; i < worker.count; ++i) {
-    auto &t = worker.transactions[i];
-    if (!(t.prepared_mask & 1)) continue;
-    for (size_t p = 1; p < kParticipantCount; ++p)
-      if (ok(i, p)) t.prepared_mask |= 1u << p;
-    t.prepared = t.prepared_mask ==
-                   ((1u << kParticipantCount) - 1u);
-  }
-  run_phase(Op::Abort, [](const auto &t, size_t p) {
-    return !t.prepared && (t.prepared_mask & (1u << p));
-  });
-  for (size_t i = 0; i < worker.count; ++i) {
-    const auto &t = worker.transactions[i];
-    if (t.prepared) continue;
-    for (size_t p = 0; p < kParticipantCount; ++p)
-      if ((t.prepared_mask & (1u << p)) &&
-          !ec_recovery_endpoint_is_dead(segment(i, p).endpoint_idx) &&
-          !ok(i, p))
-        ERROR("ec_update: prepared participant refused ABORT");
-  }
-  // The coordinator's decision is now COMMIT; never abort these transactions,
-  // even when an endpoint fails between the following participant ACKs.
-  run_phase(Op::Commit, [](const auto &t, size_t) { return t.prepared; });
+  };
+  auto encode_window = [&](size_t first, size_t limit) {
+    std::array<uint8_t, kSlots> fine_positions;
+    size_t n = 0;
+    for (size_t i = first; i < limit; ++i) {
+      auto &t = worker.transactions[i];
+      if (!(t.prepared_mask & 1)) continue;
+      for (size_t p = 1; p < kParticipantCount; ++p)
+        transport->begin(transport->get(owner, i, p));
+      if (t.fine_delta)
+        fine_positions[n++] = static_cast<uint8_t>(i);
+      else
+        encode(i);
+    }
+    if (n) {
+      design2::FineEcBudget::EncodeCharge charge(&fine_ec_budget_);
+      for (size_t j = 0; j < n; ++j) encode(fine_positions[j]);
+    }
+    fine_count += n;
+  };
+
+  ec_update_runtime::OverlapDiagnostics sample;
+  worker.pipeline.drain(worker.transactions, worker.count, sample, dead, arm,
+                        post, poll, fence, ok, encode_window,
+                        [] { return std::chrono::steady_clock::now(); });
+  for (auto n : sample.starts) worker.phases += n;
+  // No borrowed source is released, published or restaged until both
+  // ranges have drained. Keep the original manager and write-ref order.
   for (size_t i = 0; i < worker.count; ++i) {
     auto &t = worker.transactions[i];
     if (t.prepared) {
+      for (size_t p = 0; p < kParticipantCount; ++p)
+        if (!ok(i, p, Op::Commit))
+          ERROR("ec_update: participant refused irrevocable COMMIT");
+      // An endpoint may have failed while collecting the terminal ACKs.
       unsigned survivors = 0;
       for (const auto &s : t.reservation.group.segments)
         survivors += !ec_recovery_endpoint_is_dead(s.endpoint_idx);
       if (survivors < ::starfish::ec_geometry::kData)
         ERROR("ec_update: fewer than k data shards remain coherent");
-      for (size_t p = 0; p < kParticipantCount; ++p)
-        if (!ec_recovery_endpoint_is_dead(segment(i, p).endpoint_idx) &&
-            !ok(i, p))
-          ERROR("ec_update: participant refused irrevocable COMMIT");
       if (!manager.commit_ec_update_reuse(t.reservation))
         ERROR("ec_update: stale commit reservation");
       ++worker.committed;
+      if (in_work) {
+        ++worker.work_commits;
+        if (t.logical_behavior != t.reservation.behavior_group)
+          ++worker.work_reassigned;
+      }
       worker.payload_bytes += t.reservation.size;
       auto *block =
           static_cast<::starfish::allocator::BlockHead *>(t.source) - 1;
@@ -277,9 +314,17 @@ void ConcurrentArrayCache::flush_ec_incremental_objects(EvictBufferSet &buffers,
       // reservation is retired; the immutable fresh-group path finishes
       // this eviction and publishes its replacement exactly once.
       stage_ec_direct_object(buffers, t.source, t.reservation.size, &entry,
-                             t.reservation.behavior_group);
+                             t.logical_behavior, false, false,
+                             t.fine_delta ? &fine_ec_budget_ : nullptr);
     }
     t = {};
+  }
+  if (in_work) {
+    worker.overlap += sample;
+    ++worker.work_batches;
+    worker.work_request_bytes += worker.request_bytes - bytes_before;
+    worker.work_response_bytes += reply_bytes;
+    worker.work_fine_deltas += fine_count;
   }
   worker.count = 0;
 }

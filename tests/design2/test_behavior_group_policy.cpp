@@ -227,6 +227,48 @@ std::uintptr_t sampled_profile_key(std::uintptr_t candidate) {
   }
 }
 
+bool test_open_lifecycle_evidence() {
+  policy::ProtectionProfiles p;
+  constexpr std::uintptr_t region = 0x610000;
+  constexpr std::size_t bytes = 512;
+  // Reads, clean evictions and weighted demand are not lifecycle events.
+  for (size_t i = 0; i < 100; ++i) {
+    p.note_read_request(0, 0, bytes, region);
+    p.note_demand(0, 0, bytes, false, 64, region);
+    p.note_eviction(0, 0, bytes, false, region);
+  }
+  for (size_t i = 0; i < 39; ++i) p.note_fetch(0, 0, bytes, region);
+  CHECK(!p.predicates(0, bytes, region).frequent_lifecycle);
+  p.note_eviction(0, 0, bytes, true, region);
+  const auto early = p.predicates(0, bytes, region, true, true);
+  CHECK(early.frequent_lifecycle && !early.transient);
+  CHECK(policy::choose_ec_protection(early, true, true).ec_granularity ==
+        policy::EcGranularity::Fine);
+  CHECK(policy::choose_ec_protection(early, false, true).ec_granularity ==
+        policy::EcGranularity::CoarsePacked);
+  CHECK(!p.predicates(1, bytes, region).frequent_lifecycle);
+
+  // The normal refresh consumes those 40 events once. They cannot
+  // maintain 4/s over two windows and do not carry into a new class.
+  p.advance_window_for_testing();
+  CHECK(p.predicates(0, bytes).frequent_lifecycle);
+  p.advance_window_for_testing();
+  CHECK(!p.predicates(0, bytes).frequent_lifecycle);
+  for (size_t i = 0; i < p.kHistoryWindows; ++i)
+    p.advance_window_for_testing();
+  for (size_t i = 1; i < p.kHistoryWindows * 40; ++i)
+    p.note_fetch(1, 0, bytes, region);
+  CHECK(!p.predicates(1, bytes).frequent_lifecycle);
+  p.note_fetch(1, 0, bytes, region);
+  CHECK(p.predicates(1, bytes).frequent_lifecycle);
+  p.advance_window_for_testing();
+  CHECK(p.predicates(1, bytes).frequent_lifecycle);
+  for (size_t i = 0; i < p.kHistoryWindows; ++i)
+    p.advance_window_for_testing();
+  CHECK(!p.predicates(1, bytes).frequent_lifecycle);
+  return true;
+}
+
 bool test_region_policy_refinement() {
   policy::ProtectionProfiles profiles;
   constexpr std::uintptr_t transient_region = 0x700000;
@@ -244,6 +286,11 @@ bool test_region_policy_refinement() {
   const auto frequent =
       profiles.predicates(3, 4096, frequent_region, false, true);
   CHECK(transient.transient && !transient.frequent_lifecycle);
+  // A regional conflict keeps precedence even after the aggregate
+  // accumulates enough open-window events for early fine admission.
+  for (size_t i = 0; i < 100; ++i)
+    profiles.note_fetch(3, 0, 4096, frequent_region);
+  CHECK(!profiles.predicates(3, 4096, transient_region).frequent_lifecycle);
   CHECK(frequent.frequent_lifecycle && !frequent.transient);
 
   const auto aggregate = profiles.predicates(3, 4096);
@@ -518,7 +565,8 @@ bool test_shared_fine_ec_cpu_budget() {
 int main() {
   if (!test_all_predicate_combinations() || !test_dense_behavior_classes() ||
       !test_invalid_decision_enums() || !test_eviction_protection_routes() ||
-      !test_live_protection_profiles() || !test_region_policy_refinement() ||
+      !test_live_protection_profiles() || !test_open_lifecycle_evidence() ||
+      !test_region_policy_refinement() ||
       !test_profile_cache_identity() || !test_region_directory_saturation() ||
       !test_eviction_profile_snapshot() ||
       !test_region_size_bucket_and_split_conflict() ||

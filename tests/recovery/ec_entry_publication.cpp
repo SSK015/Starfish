@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cassert>
 #include <cstdint>
+#include <memory>
 #include <thread>
 
 using namespace starfish::cache;
@@ -140,6 +141,107 @@ void test_free_during_publication(EntryState initial) {
   assert(!entry.try_publish_free(entry.load_state()));
 }
 
+void test_retired_ec_hint() {
+  constexpr uint64_t none = FarObjectEntry::RemoteAddrInvalid48;
+  constexpr uint64_t address = 0x123400002000ULL;
+  auto *local = reinterpret_cast<void *>(0x8000);
+  auto lock_as = [](FarObjectEntry &entry, EntryState state) {
+    auto old = entry.load_state();
+    assert(!old.invalid);
+    old.state = state;
+    entry.set_state(old);
+    auto held = old;
+    held.invalid = true;
+    assert(entry.cas_state_strong(old, held));
+    return held;
+  };
+  auto unlock = [](FarObjectEntry &entry, EntryStateBits held) {
+    auto next = held;
+    next.invalid = false;
+    next.state = LOCAL;
+    assert(entry.cas_state_strong(held, next));
+  };
+  auto take = [&](FarObjectEntry &entry) {
+    auto held = lock_as(entry, MARKED);
+    const auto result = entry.take_retired_ec_hint_locked(held);
+    assert(entry.remote_invalid() && !entry.has_remote());
+    assert(!entry.has_remote_backup_reservation());
+    unlock(entry, held);
+    return result;
+  };
+
+  FarObjectEntry source, moved;
+  source.reset<true>(local, address, 512);
+  source.set_simple_heat_hot(true);
+  auto held = lock_as(source, FETCHING);
+  // The old allocation remains owned by the original release path.
+  const auto old = source.remote_addr();
+  source.set_remote_invalid();
+  source.remember_retired_ec_hint_locked(held, old);
+  assert(source.remote_addr() == none && source.simple_heat_hot());
+  assert(!source.has_recompute_recipe() && !source.is_recomputable());
+  assert(!source.recompute_binding().inputs && !source.recompute_binding().arg);
+  unlock(source, held);
+  moved.reset<true>(local, source.remote_addr(), 512);
+  moved.take_six_metadata_from(source);
+  moved.take_recompute_recipe_from(source);
+  assert(take(source) == none && take(moved) == address);
+  assert(take(moved) == none && moved.simple_heat_hot());
+
+  // Backup invalidation must retire the actual address and release its
+  // reservation independently. Offset zero is a valid non-owning hint.
+  moved.set_remote_addr(0);
+  moved.set_remote_backup_reservation(true);
+  held = lock_as(moved, LOCAL);
+  moved.remember_retired_ec_hint_locked(held, address);
+  assert(moved.remote_addr() == 0 && moved.has_remote_backup_reservation());
+  moved.set_remote_invalid();
+  moved.set_remote_backup_reservation(false);
+  unlock(moved, held);
+  assert(take(moved) == none);
+  held = lock_as(moved, LOCAL);
+  moved.remember_retired_ec_hint_locked(held, 0);
+  unlock(moved, held);
+  assert(take(moved) == 0 && take(moved) == none);
+
+  // A move pin excludes the ordinary binding storage even under invalid.
+  moved.pin();
+  held = lock_as(moved, LOCAL);
+  moved.remember_retired_ec_hint_locked(held, address);
+  unlock(moved, held);
+  moved.unpin();
+  assert(take(moved) == none);
+  held = lock_as(moved, LOCAL);
+  moved.remember_retired_ec_hint_locked(held, address);
+  unlock(moved, held);
+  moved.reset<true>(local, none, 512);
+  assert(take(moved) == none);
+
+  held = lock_as(moved, LOCAL);
+  moved.remember_retired_ec_hint_locked(held, address);
+  unlock(moved, held);
+  const auto inputs = starfish::recompute::Inputs::immutable_compute_owned(
+      std::make_shared<int>(7));
+  const auto replay = +[](void *, size_t, const void *, uint64_t) {
+    return true;
+  };
+  assert(moved.try_bind_recompute_recipe(inputs, replay, UINT64_MAX));
+  held = lock_as(moved, MARKED);
+  // Input mutation clears Recomputable before the recipe itself detaches.
+  moved.mark_recompute_recipe_protection_locked();
+  moved.remember_retired_ec_hint_locked(held, address);
+  assert(moved.take_retired_ec_hint_locked(held) == none);
+  assert(moved.recompute_binding().inputs != nullptr);
+  assert(moved.recompute_binding().arg == UINT64_MAX);
+  auto *detached = moved.detach_recompute_recipe_locked();
+  assert(detached != nullptr);
+  unlock(moved, held);
+  detached->release();
+  assert(take(moved) == none);
+  source.set_free();
+  moved.set_free();
+}
+
 void test_free_during_writeback() {
   FarObjectEntry entry;
   EntryStateBits state{};
@@ -234,6 +336,7 @@ int main() {
   test_free_during_publication(MARKED);
   test_free_during_publication(REMOTE);
   test_free_during_writeback();
+  test_retired_ec_hint();
   test_publication(false);
   test_publication(true);
   EntryStateBits state{};

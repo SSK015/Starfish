@@ -427,6 +427,15 @@ retry:
           ASSERT(entry->cas_state_strong(lock_state, unlocked));
           return BUSY;
         }
+        // Copy only the scalar preference while the move lock is held.
+        // Losing the CAS can drop the hint, never a backing or reservation.
+        // Do not alias staging_original_remote_addr: that owns a release.
+        const uint64_t preferred_addr =
+            direct_source && ft_config.ft_incremental_update &&
+                    !ft_config.ft_incremental_one_sided &&
+                    remote_addr == FarObjectEntry::RemoteAddrInvalid48
+                ? entry->take_retired_ec_hint_locked(lock_state)
+                : FarObjectEntry::RemoteAddrInvalid48;
         if (!entry->cas_state_strong(lock_state, evict_state)) [[unlikely]] {
           if (recipe_flat_write) {
             ::starfish::allocator::end_recompute_flat_write(block);
@@ -458,7 +467,7 @@ retry:
                                   entry, behavior_group, split_direct_source,
                                   recipe_protection, protection,
                                   attempt_replication, replica_only_source,
-                                  direct_source);
+                                  direct_source, preferred_addr);
         // Diagnostics only: candidate true, but staging/grouping failed.
         if (ec_batch_candidate && !ec_batch_grouped) {
           ec_diag_stage_failed_.fetch_add(1, std::memory_order_relaxed);

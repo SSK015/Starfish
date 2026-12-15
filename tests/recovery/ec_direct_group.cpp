@@ -6,11 +6,14 @@
 // only the two parity shards and the zero page belong to the persistent bank.
 
 #include <array>
+#include <atomic>
+#include <barrier>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -19,6 +22,7 @@
 #include "ft/ec/ec_direct_group_builder.hpp"
 #include "ft/ec/small_object_stripe_codec.hpp"
 #include "transport/rdma/config.hpp"
+#include "transport/rdma/ec/ec_update_client.hpp"
 
 namespace starfish {
 static rdma::Configure g_ec_direct_group_config;
@@ -236,6 +240,11 @@ void add_four_4072(EcDirectGroupBuilder &builder,
         builder.add_object(objects[i].data(), objects[i].size(), &address, key);
     const bool expected_ok = status == EcBatchStatus::kOk;
     checks.check(expected_ok, prefix);
+    const auto bin = starfish::allocator::bin_from_wsize(
+        starfish::allocator::wsize_from_size(objects[i].size()));
+    checks.check(builder.has_open_group(key, bin) == (i + 1 < objects.size()) &&
+                     !builder.has_open_group(6, bin),
+                 "direct probe only sees the partial group before sealing");
     checks.check(address != starfish::allocator::remote::InvalidRemoteAddr,
                  "direct group returns a valid remote data address");
   }
@@ -410,8 +419,108 @@ void test_slot_reuse(SmallObjectStripeManager &manager, Checks &checks) {
                "reuse builder has no pending groups");
 }
 
+void test_interleaved_reply_delivery(Checks &checks) {
+  using namespace starfish::rdma::ec_update;
+  using Pending = ClientTransport::PendingReply;
+  ClientTransport::Exchange x;
+  Message old{}, current{};
+  old.response = current.response = 1;
+  old.bytes = current.bytes = 71;
+  old.offset = current.offset = 211;
+  old.op = current.op = Op::DataPrepare;
+  std::memset(old.payload, 0x55, old.bytes);
+  std::memset(current.payload, 0xaa, current.bytes);
+
+  const auto arm = [&](const Message &reply) {
+    ClientTransport::begin(x);
+    x.request = reply;
+    x.request.response = 0;
+    ClientTransport::arm(x);
+  };
+  // The delayed CQ poller has observed a legitimate frame for the prior
+  // arm. Its endpoint is then fenced and its SEND completion drained. The
+  // next owner reuses the exact slot before that poller attempts its CAS.
+  constexpr size_t rounds = 64;
+  std::barrier step(3);
+  bool stale_rejected = true, delivered = true, reply_ok = true;
+  std::thread delayed([&] {
+    for (size_t n = 0; n < rounds; ++n) {
+      step.arrive_and_wait();
+      const Pending captured(x, old, wire_bytes(old));
+      step.arrive_and_wait();  // captured; the owner must not wait for us
+      step.arrive_and_wait();  // rearmed
+      stale_rejected &= !captured.publish();
+      // A newly arrived stale generation cannot monopolize the new slot.
+      stale_rejected &= !Pending(x, old, wire_bytes(old)).publish();
+      step.arrive_and_wait();
+      step.arrive_and_wait();
+    }
+  });
+  std::thread healthy([&] {
+    for (size_t n = 0; n < rounds; ++n) {
+      step.arrive_and_wait();
+      step.arrive_and_wait();
+      step.arrive_and_wait();
+      const Pending expected(x, current, wire_bytes(current));
+      // Alternate a deterministic stale-first order with a real race.
+      if (n % 2) delivered &= expected.publish();
+      step.arrive_and_wait();
+      if (!(n % 2)) delivered &= expected.publish();
+      step.arrive_and_wait();
+    }
+  });
+  for (size_t n = 0; n < rounds; ++n) {
+    old.generation = 2 * n + 1;
+    current.generation = old.generation + 1;
+    arm(old);
+    step.arrive_and_wait();
+    step.arrive_and_wait();
+    ClientTransport::retire_send(&x, true);
+    arm(current);
+    step.arrive_and_wait();
+    step.arrive_and_wait();
+    step.arrive_and_wait();
+    reply_ok &= x.response_state.load(std::memory_order_acquire) == 3 &&
+                x.reply.generation == current.generation &&
+                !std::memcmp(x.reply.payload, current.payload, current.bytes) &&
+                !x.send_done.load() && !x.send_failed.load();
+    ClientTransport::retire_send(&x, false);
+  }
+  delayed.join();
+  healthy.join();
+  checks.check(stale_rejected && delivered && reply_ok,
+               "old poller cannot claim or overwrite a rearmed reply");
+
+  // Within a generation COMMIT reuses the PREPARE exchange. Only the exact
+  // accepted identity may publish, including a participant refusal.
+  arm(current);
+  const Pending prior_phase(x, current, wire_bytes(current));
+  ClientTransport::retire_send(&x, false);
+  Message commit = current;
+  commit.op = Op::Commit;
+  commit.status = Status::Conflict;
+  arm(commit);
+  Message offset = commit, length = commit;
+  ++offset.offset;
+  --length.bytes;
+  checks.check(!prior_phase.publish() &&
+                   !Pending(x, current, wire_bytes(current)).publish() &&
+                   !Pending(x, offset, wire_bytes(offset)).publish() &&
+                   !Pending(x, length, wire_bytes(length)).publish() &&
+                   x.response_state.load() == 1,
+               "late phase, offset and size mismatches leave the slot waiting");
+  const Pending one(x, commit, wire_bytes(commit));
+  const Pending duplicate(x, commit, wire_bytes(commit));
+  checks.check(one.publish() && !duplicate.publish() &&
+                   x.response_state.load() == 3 &&
+                   x.reply.status == Status::Conflict && !x.send_done.load(),
+               "one refusal is delivered and SEND ownership stays separate");
+  ClientTransport::retire_send(&x, false);
+}
+
 int run() {
   Checks checks;
+  test_interleaved_reply_delivery(checks);
   checks.check(configure_fixture(), "direct-group fixture configured");
   const auto &config = starfish::g_ec_direct_group_config;
   SmallObjectStripeManager manager;

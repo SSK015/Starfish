@@ -7,11 +7,13 @@
 #include <infiniband/verbs.h>
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <thread>
 #include <vector>
 
 namespace starfish::rdma::ec_update {
@@ -88,14 +90,8 @@ class ServerTransport {
     armed_ = true;
   }
 
-  void post_response(size_t qp_index, size_t slot, QpState &state,
-                     const Message &response) {
+  void post_response(size_t qp_index, size_t slot, QpState &state, size_t bytes) {
     Message &wire = state.responses[slot];
-    std::memset(&wire, 0, kHeaderBytes);
-    std::memcpy(&wire, &response, kHeaderBytes);
-    if (carries_payload(wire))
-      std::memcpy(wire.payload, response.payload, wire.bytes);
-    const size_t bytes = wire_bytes(wire);
     ASSERT(bytes >= kHeaderBytes && bytes <= sizeof(Message));
 
     ibv_sge sge{reinterpret_cast<uint64_t>(&wire), static_cast<uint32_t>(bytes),
@@ -129,9 +125,11 @@ class ServerTransport {
     // header can still be turned into a fixed-header INVALID response
     // without reading beyond the CQE-provided bytes.
     const Message &request = state->receives[slot];
-    Message response{};
-    participant_.handle(request, wc.byte_len, response);
-    post_response(qp_index, slot, *state, response);
+    // The paired receive is reposted only after its SEND CQE, so the
+    // participant can safely construct the reply in registered memory.
+    const auto bytes = participant_.handle_packet(
+        request, wc.byte_len, state->responses[slot]);
+    post_response(qp_index, slot, *state, bytes);
   }
 
   void handle_send(const ibv_wc &wc) {
@@ -208,7 +206,7 @@ class ServerTransport {
     post_all_receives();
   }
 
-  // Active-poll data receive/send CQs and the existing control stop CQ.
+  // Poll the control stop CQ and both data CQs on every iteration.
   // The caller must keep this adapter alive until after the data QPs have
   // been destroyed; that ordering flushes any still-posted receives before
   // the registered banks are deregistered.
@@ -216,6 +214,11 @@ class ServerTransport {
     ASSERT(control_cq != nullptr);
     if (!armed_) arm();
 
+    // Stay in busy polling across short gaps between transaction phases.
+    // Once quiescent, retain the saturated count until either CQ wakes up.
+    constexpr size_t kIdlePolls = 2048;
+    constexpr auto kIdleSleep = std::chrono::microseconds{10};
+    size_t empty_polls = 0;
     std::array<ibv_wc, kReceiveDepth> completions{};
     while (true) {
       ibv_wc control_wc{};
@@ -236,6 +239,14 @@ class ServerTransport {
                static_cast<int>(completions.size()));
       for (int i = 0; i < receive_count; ++i)
         handle_receive(completions[static_cast<size_t>(i)]);
+
+      if (send_count != 0 || receive_count != 0) {
+        empty_polls = 0;
+      } else if (empty_polls < kIdlePolls) {
+        ++empty_polls;
+      } else {
+        std::this_thread::sleep_for(kIdleSleep);
+      }
     }
   }
 

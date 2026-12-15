@@ -384,6 +384,192 @@ void test_phase_batches() {
   constexpr size_t last = kSlots + 3;  // Sparse endpoint IDs beyond one word.
   starfish::cache::ec_update_runtime::PhaseBatches phase(last + 1);
   auto items = std::make_unique<Exchange[]>(kSlots + 1);
+  assert(!phase.can_pack(last));
+  // Upgrade only after a real v1 success from this peer. Another
+  // endpoint may implement old packets only, or scalar v1 only.
+  {
+    Message success{};
+    success.response = 1;
+    success.reserved = delta::kCapable;
+    success.status = Status::Conflict;
+    phase.note_reply(0, success);
+    assert(phase.offer_delta(0) && !phase.can_narrow(0));
+    success.status = Status::Ok;
+    phase.note_reply(0, success);
+    success.reserved = 0;
+    phase.note_reply(1, success);
+    phase.note_reply(2, success);
+    success.reserved = packet::kCapable;
+    phase.note_reply(1, success);
+    phase.reset();
+    assert(!phase.offer_delta(0) && phase.can_narrow(0) && phase.can_pack(0));
+    assert(!phase.offer_delta(1) && !phase.can_narrow(1) && phase.can_pack(1));
+    assert(!phase.offer_delta(2) && !phase.can_narrow(2) && !phase.can_pack(2));
+    assert(phase.offer_delta(3) && !phase.can_pack(3));
+  }
+  phase.note_capable(last);
+  phase.reset();
+  assert(phase.can_pack(last) && !phase.can_pack(last - 1));
+  for (size_t i = 0; i < 3; ++i) {
+    items[i].send_done.store(false);
+    items[i].next_in_send.store(i == 2 ? nullptr : &items[i + 1]);
+  }
+  ClientTransport::retire_send(items.get(), true);
+  for (size_t i = 0; i < 3; ++i) {
+    assert(items[i].send_done.load() && items[i].send_failed.load());
+    items[i].next_in_send.store(nullptr);
+    items[i].send_failed.store(false);
+  }
+  // Nine data prepares fit in two packets. Refuse the second WQE,
+  // retire exactly the accepted prefix, then resubmit the remaining pair.
+  {
+    std::array<Exchange *, 9> list;
+    for (size_t i = 0; i < list.size(); ++i) {
+      auto &item = items[i];
+      item.request.slot = i;
+      item.request.bytes = 512;
+      item.request.generation = i + 1;
+      item.request.payload[0] = i + 1;
+      item.send_done.store(false);
+      list[i] = &item;
+    }
+    auto accept = [&](ibv_send_wr *wr, bool retry) {
+      auto *head = reinterpret_cast<Exchange *>(wr->wr_id);
+      packet::View frames;
+      Message scratch{};
+      assert(wr->sg_list->lkey == 10 && wr->send_flags == IBV_SEND_SIGNALED);
+      assert(frames.parse(head->request, wr->sg_list->length, false, scratch));
+      assert(frames.count() == (retry ? 2 : 7));
+      for (size_t i = 0; i < frames.count(); ++i) {
+        frames.read(head->request, i, scratch);
+        assert(scratch.slot == (retry ? 7 : 0) + i);
+        assert(scratch.payload[0] == scratch.slot + 1);
+      }
+      ClientTransport::retire_send(head, false);
+    };
+    uint64_t posted_bytes = 0;
+    auto n = ClientTransport::post_packets(
+        list.data(), list.size(), true, 10, [&](auto *head, auto **bad) {
+          assert(head->next && !head->next->next);
+          *bad = head->next;
+          accept(head, false);
+          return ENOMEM;
+        }, false, &posted_bytes);
+    assert(n == 7 && posted_bytes == 7 * (kHeaderBytes + 512));
+    for (size_t i = 0; i < list.size(); ++i)
+      assert(items[i].posted == (i < n) && items[i].send_done == (i < n));
+    n = ClientTransport::post_packets(
+        list.data() + n, list.size() - n, true, 10, [&](auto *head, auto **) {
+          assert(!head->next);
+          accept(head, true);
+          return 0;
+        }, false, &posted_bytes);
+    assert(n == 2 && items[8].posted && items[8].send_done);
+    assert(posted_bytes == 9 * (kHeaderBytes + 512));
+    for (auto *item : list) item->next_in_send.store(nullptr);
+  }
+  {
+    auto x = std::make_unique<Exchange>();
+    auto *ptr = x.get();
+    x->request.generation = 19;
+    x->request.bytes = 1024;
+    x->request.offset = 99;
+    uint64_t sent = 0;
+    ClientTransport::arm(*x);
+    auto submit = [&](auto *wr, auto **) {
+      assert(!wr->next && wr->sg_list->length == kHeaderBytes + 1024 &&
+             x->request.reserved == delta::kOffer && x->request.version == kVersion);
+      ClientTransport::retire_send(ptr, false);
+      return 0;
+    };
+    assert(ClientTransport::post_packets(&ptr, 1, false, 12, submit,
+                                          true, &sent) == 1);
+    assert(sent == kHeaderBytes + 1024);
+    ClientTransport::begin(*x);
+    x->request.generation++;
+    x->request.version = delta::kVersion;
+    x->request.reserved = 0;
+    ClientTransport::arm(*x);
+    Message ack = x->request;
+    ack.response = 1;
+    ack.version = kVersion;
+    ack.payload[675] = 0x2c;
+    assert(delta::compact(ack));
+    const auto bytes = wire_bytes(ack);
+    assert(valid(ack, bytes) && bytes == kHeaderBytes + delta::kPrefixBytes + 1);
+    ClientTransport::PendingReply reply(*x, ack, bytes);
+    assert(reply.publish() && x->received_bytes == bytes);
+    assert(delta::expand(x->reply) && x->reply.bytes == 1024 &&
+           x->reply.payload[675] == 0x2c && !x->reply.payload[676]);
+    ClientTransport::retire_send(ptr, false);
+  }
+  // Mixed delta widths and whole replies share the packet header.
+  // A short post must charge only whole WQEs, even on retry.
+  if constexpr (kParticipantCount >= 2) {
+    std::array<Exchange *, 12> requests{};
+    std::array<size_t, 12> lengths{};
+    size_t expected = 0;
+    for (size_t i = 0; i < requests.size(); ++i) {
+      auto &x = items[i];
+      ClientTransport::begin(x);
+      auto &m = x.request;
+      m = {};
+      m.generation = 100 + i;
+      m.op = Op::ParityPrepare;
+      m.participant = 1;
+      m.slot = i;
+      m.bytes = 1024;
+      if (i % 2) {
+        m.payload[73] = static_cast<uint8_t>(i);
+        assert(delta::compact(m));
+      } else {
+        m.payload[0] = m.payload[m.bytes - 1] = 3;
+        assert(!delta::compact(m));
+      }
+      lengths[i] = wire_bytes(m);
+      expected += lengths[i];
+      ClientTransport::arm(x);
+      requests[i] = &x;
+    }
+    size_t accepted = 0;
+    uint64_t sent = 0;
+    auto receive = [&](ibv_send_wr *wr) {
+      packet::View packet;
+      auto *head = reinterpret_cast<Exchange *>(wr->wr_id);
+      Message scratch;
+      assert(packet.parse(head->request, wr->sg_list->length, false, scratch));
+      for (size_t i = 0; i < packet.count(); ++i) {
+        assert(packet.read(head->request, i, scratch) == lengths[accepted]);
+        assert(scratch.slot == accepted && scratch.bytes == 1024);
+        assert(delta::narrow(scratch) == bool(accepted % 2));
+        ++accepted;
+      }
+      ClientTransport::retire_send(head, false);
+    };
+    auto n = ClientTransport::post_packets(
+        requests.data(), requests.size(), true, 10,
+        [&](auto *head, auto **bad) {
+          assert(head->next);
+          *bad = head->next;
+          receive(head);
+          return EAGAIN;
+        }, false, &sent);
+    size_t prefix = 0;
+    for (size_t j = 0; j < n; ++j) prefix += lengths[j];
+    assert(n == accepted && n != 0 && n < requests.size() && sent == prefix);
+    auto tail = ClientTransport::post_packets(
+        requests.data() + n, requests.size() - n, true, 10,
+        [&](auto *head, auto **) {
+          for (; head; head = head->next) receive(head);
+          return 0;
+        }, false, &sent);
+    assert(accepted == requests.size() && n + tail == accepted && sent == expected);
+    for (auto *x : requests) {
+      assert(x->send_done.load());
+      x->next_in_send.store(nullptr);
+      ClientTransport::begin(*x);
+    }
+  }
   auto arm = [](Exchange &x) {
     x.posted = false;
     x.send_done.store(false);
@@ -499,8 +685,284 @@ void test_phase_batches() {
   assert(phase.complete(live));
 }
 
+void test_update_pipeline(Checks &checks) {
+  using namespace starfish::rdma::ec_update;
+  using namespace starfish::cache::ec_update_runtime;
+  using Window = UpdatePipeline::Window;
+  using Exchange = ClientTransport::Exchange;
+  using Clock = std::chrono::steady_clock;
+  constexpr size_t half = kSlots / 2;
+  constexpr uint8_t all = (1u << kParticipantCount) - 1;
+  UpdatePipeline pipeline(kParticipantCount);
+  enum class Case {
+    Normal, Skew, SharedFence, ExternalFence, LateReply, MixedFailure, MixedDrain
+  };
+  auto run = [&](size_t count, Case mode) {
+    auto bank = std::make_unique<Exchange[]>(kSlots * kParticipantCount);
+    auto tx = std::make_unique<std::array<Transaction, kSlots>>();
+    std::array<std::array<uint8_t, 4>, kSlots> posted{};
+    std::array<size_t, kSlots> encoded{};
+    auto at = [&](size_t i, size_t p) -> Exchange & {
+      return bank[i * kParticipantCount + p];
+    };
+    bool valid = true, failed = false, short_posted = false, overtook = false;
+    size_t ticks = 0, fences = 0;
+    Clock::time_point time{};
+    OverlapDiagnostics stats;
+    auto arm = [&](Window &w, size_t i, size_t p) {
+      auto &x = at(i, p);
+      valid &= i >= w.first && i < w.limit && i < count &&
+               x.send_done.load() && x.response_state.load() != 2;
+      if (i == half && w.op == Op::DataPrepare)
+        valid &= posted[0][0] == 1 && ticks == 0;
+      x.request.slot = i;
+      x.request.participant = p;
+      x.request.op = w.op;
+      x.request.generation = 101 + i;
+      x.posted = false;
+      x.send_done.store(false);
+      x.response_state.store(1);
+      w.batch.add(p, x);
+    };
+    auto post = [&](size_t ep, Exchange **list, size_t n) {
+      // Accept only a prefix. The first window must retry the suffix
+      // without resending the prefix or blocking the second window.
+      if ((mode == Case::Skew || mode == Case::SharedFence) && !short_posted) {
+        valid &= n == half;
+        n = 1;
+        short_posted = true;
+      }
+      for (size_t j = 0; j < n; ++j) {
+        auto &x = *list[j];
+        const auto i = x.request.slot;
+        valid &= !x.posted && ep == x.request.participant &&
+                 x.request.generation == 101u + i;
+        auto &mask = posted[i][static_cast<size_t>(x.request.op) - 1];
+        valid &= !(mask & (1u << ep));
+        mask |= 1u << ep;
+        x.posted = true;
+        if (i >= half && x.request.op == Op::Commit && ticks < 5)
+          overtook = true;
+      }
+      return n;
+    };
+    auto poll = [&] {
+      if (++ticks > 24) std::abort();  // Never let a broken drain hang CTest.
+      if (mode == Case::SharedFence || mode == Case::ExternalFence ||
+          mode == Case::LateReply)
+        time += std::chrono::seconds(ticks == 1 ? 30 : 1);
+      if (mode == Case::ExternalFence) failed = true;
+      if (mode == Case::MixedFailure && ticks == 3)
+        time += std::chrono::seconds(30);
+      if (mode == Case::MixedDrain && ticks >= 2)
+        time += std::chrono::seconds(ticks == 2 ? 29 : 1);
+      for (size_t i = 0; i < count; ++i)
+        for (size_t p = 0; p < kParticipantCount; ++p) {
+          auto &x = at(i, p);
+          if (!x.posted) continue;
+          if (mode == Case::SharedFence || mode == Case::ExternalFence) {
+            if (ticks >= (mode == Case::SharedFence ? 3u : 2u))
+              x.send_done.store(true);
+            continue;  // Only a flushed CQE arrives, never a response.
+          }
+          if (mode == Case::MixedDrain && x.request.op == Op::ParityPrepare) {
+            if (p == 1 && ticks < 4) continue;  // External fence at 29s.
+            x.send_done.store(true);
+            if (p == 1 || p == 2) continue;  // Live p2 must be fenced at 30s.
+          }
+          x.send_done.store(true);
+          if (mode == Case::MixedFailure) {
+            if (i == half && ticks == 1) continue;  // First half gets ahead.
+            if (i == 0 && p == 1 && x.request.op == Op::Commit)
+              x.reply.status = Status::Conflict;
+            if (i == half && p == 1 && x.request.op == Op::ParityPrepare)
+              continue;  // Same endpoint, later fence in the second half.
+          }
+          const bool late = i == 0 && x.request.op == Op::DataPrepare &&
+                            ((mode == Case::Skew && ticks < 5) ||
+                             (mode == Case::LateReply && ticks == 1));
+          x.response_state.store(late ? 2 : 3);
+        }
+    };
+    auto fence = [&](const Window &w) {
+      ++fences;
+      if (mode == Case::MixedFailure || mode == Case::MixedDrain) {
+        valid &= w.op == Op::ParityPrepare && ticks == 3 && !failed;
+        if (mode == Case::MixedFailure)
+          valid &= w.first == half && at(0, 1).response_state.load() == 3 &&
+                   at(0, 1).reply.status == Status::Conflict;
+        failed = true;
+        return true;
+      }
+      valid &= w.op == Op::DataPrepare && ticks == 1;
+      if (mode == Case::LateReply) {
+        at(0, 0).response_state.store(3);  // ACK during the deadline scan.
+        return false;
+      }
+      valid &= mode == Case::SharedFence;
+      if (failed) return false;
+      failed = true;
+      return true;
+    };
+    auto dead = [&](size_t ep) {
+      if (mode == Case::MixedFailure) return failed && ep == 1;
+      if (mode == Case::MixedDrain)
+        return (ep == 1 && ticks >= 2) || (ep == 2 && failed);
+      return failed && ep == 0;
+    };
+    auto ack = [&](size_t i, size_t p, Op op) {
+      auto &x = at(i, p);
+      valid &= x.request.op == op && x.send_done.load();
+      if (dead(p)) return op == Op::Abort;
+      valid &= x.response_state.load() == 3;
+      if (mode == Case::Skew) {
+        if (op == Op::DataPrepare && i == 0) return false;
+        if (op == Op::ParityPrepare && i == 1 && p == 1) return false;
+      }
+      return true;
+    };
+    auto encode = [&](size_t first, size_t limit) {
+      if (mode == Case::SharedFence) valid &= ticks >= 3;
+      if (mode == Case::ExternalFence) valid &= ticks == 2;
+      for (size_t i = first; i < limit; ++i)
+        if ((*tx)[i].prepared_mask) ++encoded[i];
+    };
+    pipeline.drain(*tx, count, stats, dead, arm, post, poll, fence, ack,
+                   encode, [&] { return time; });
+    valid &= stats.single == (count && count <= half) &&
+             stats.dual == (count > half) && stats.polls == ticks;
+    for (size_t i = 0; i < kSlots; ++i) {
+      const bool data_ok = i < count && mode != Case::SharedFence &&
+                           mode != Case::ExternalFence &&
+                           !(mode == Case::Skew && i == 0);
+      const bool conflict = (mode == Case::Skew && i == 1 &&
+                             kParticipantCount > 1) ||
+                            (mode == Case::MixedFailure && i == half) ||
+                            (mode == Case::MixedDrain && i == 0);
+      const int aborted = mode == Case::MixedDrain ? all - 6 : all - 2;
+      const bool committed = data_ok && !conflict;
+      const bool sent = i < count &&
+                        (mode != Case::SharedFence || i == 0 || i == half);
+      valid &= posted[i][0] == sent && encoded[i] == data_ok &&
+               posted[i][1] == (data_ok ? all - 1 : 0) &&
+               posted[i][2] == (committed ? all : 0) &&
+               posted[i][3] == (conflict ? aborted : 0) &&
+               (*tx)[i].prepared == committed;
+      for (size_t p = 0; p < kParticipantCount; ++p)
+        valid &= at(i, p).send_done.load();
+    }
+    if (mode == Case::Skew)
+      valid &= overtook && stats.short_posts == 1 && stats.mixed_polls > 0 &&
+               stats.stalls[0] >= 4 && stats.starts[3] == (kParticipantCount > 1);
+    if (mode == Case::SharedFence)
+      valid &= fences == 1 && stats.fences == 1 && stats.dead_drains == 2;
+    if (mode == Case::ExternalFence)
+      valid &= fences == 0 && stats.fences == 0 && stats.dead_drains == 2;
+    if (mode == Case::MixedFailure) {
+      size_t replies = 0;
+      valid &= fences == 1 && dead(1) && !confirm_commit(
+          at(0, 1), 1, dead, [&](const Message &) { ++replies; });
+      valid &= replies == 1 && stats.mixed_polls > 0;
+    }
+    if (mode == Case::MixedDrain)
+      valid &= fences == 1 && stats.fences == 1 && stats.dead_drains == 1;
+    if (mode == Case::LateReply)
+      valid &= fences == 1 && stats.fences == 0 && (*tx)[0].prepared;
+    return valid;
+  };
+
+  bool tails = true;
+  for (size_t count : {size_t{0}, size_t{1}, half - 1, half, half + 1,
+                       kSlots - 1, kSlots, size_t{1}})
+    tails &= run(count, Case::Normal);
+  checks.check(tails, "overlap preserves physical slots and drains every tail");
+  checks.check(run(kSlots, Case::Skew),
+               "second half commits during delayed first half, exact abort mask");
+  checks.check(run(half + 1, Case::SharedFence),
+               "shared fence drains both posted prefixes without double fencing");
+  checks.check(run(half + 1, Case::ExternalFence),
+               "external fence lets both halves drain CQEs one poll later");
+  checks.check(run(1, Case::LateReply),
+               "ACK racing timeout scan still permits a complete transaction");
+  if constexpr (kParticipantCount > 1)
+    checks.check(run(half + 1, Case::MixedFailure),
+                 "later parity fence cannot hide first half COMMIT rejection");
+  if constexpr (kParticipantCount > 2)
+    checks.check(run(1, Case::MixedDrain),
+                 "dead SEND grace never extends a live parity ACK deadline");
+
+  Window limit(1);
+  auto sec = [](int n) { return Clock::time_point{} + std::chrono::seconds(n); };
+  limit.start_deadline(sec(0));
+  const bool bounded = !limit.may_drain(sec(0)) &&
+                       limit.observe_dead_send(sec(29)) &&
+                       !limit.observe_dead_send(sec(30)) &&
+                       limit.deadline == sec(30) && limit.may_drain(sec(58)) &&
+                       !limit.may_drain(sec(59));
+  limit.start_deadline(sec(0));
+  checks.check(bounded && limit.observe_dead_send(sec(45)) &&
+                   limit.may_drain(sec(59)) && !limit.may_drain(sec(60)),
+               "one grace only, capped at 60 seconds from phase start");
+
+  auto x = std::make_unique<Exchange>();
+  size_t replies = 0;
+  auto record = [&](const Message &) { ++replies; };
+  auto live = [](size_t) { return false; };
+  auto dead = [](size_t) { return true; };
+  using Transport = starfish::rdma::ec_update::ClientTransport;
+  x->request.op = Op::Commit;
+  x->request.generation = 32;
+  x->request.bytes = 512;
+  Transport::arm(*x);
+  x->send_done.store(true);
+  auto nack = x->request;
+  nack.response = 1;
+  nack.status = Status::Conflict;
+  const Transport::PendingReply delayed(*x, nack, wire_bytes(nack));
+  checks.check(!confirm_commit(*x, 0, live, record) &&
+                   confirm_commit(*x, 0, dead, record) &&
+                   x->response_state.load() == 0 && replies == 0 &&
+                   !delayed.publish(),
+               "only a fenced participant may lack a COMMIT reply");
+  Transport::begin(*x);
+  Transport::arm(*x);
+  x->send_done.store(true);
+  auto publish_rejection = [&](size_t) {
+    return Transport::PendingReply(*x, nack, wire_bytes(nack)).publish();
+  };
+  const bool late = !confirm_commit(*x, 0, publish_rejection, record);
+  Transport::begin(*x);
+  Transport::arm(*x);
+  x->send_done.store(true);
+  x->ticket.store(Exchange::kWriting);
+  x->response_state.store(2);
+  auto finish_copy = [&](size_t) {
+    x->reply.status = Status::Conflict;
+    x->response_state.store(3);
+    x->ticket.store(Exchange::kClosed);
+    return true;
+  };
+  const bool copying = !confirm_commit(*x, 0, finish_copy, record);
+  x->reply.status = Status::Ok;
+  checks.check(late && copying && confirm_commit(*x, 0, live, record) &&
+                   replies == 3,
+               "COMMIT honors the CQ writer racing the final failure check");
+}
+
 void test_batch_capacity_retry(Checks &checks, BufferPools &pools) {
   starfish::cache::ec_update_runtime::Worker worker;
+  {
+    starfish::cache::ec_update_runtime::Worker sparse;
+    bool retried = false;
+    auto accept = [](bool) { return true; };
+    auto refuse = [](bool allow) { return !allow; };
+    auto retry = [&](bool pressure) { return retried = pressure; };
+    checks.check(sparse.stage_batched(accept, retry, false) && !retried &&
+                     sparse.batched_fresh == 0 && sparse.pressure_probes == 0 &&
+                     sparse.stage_batched(refuse, retry, false) && retried &&
+                     sparse.batched_fresh == 0 && sparse.pressure_probes == 1,
+                 "sparse misses reach pressure fallback without inflating dense counts");
+  }
   // A real builder without a manager cannot allocate. Its refusal must
   // leave the source and output address available to the alternate path.
   EcSizeClassBuilder unavailable(nullptr, &pools, 0);
@@ -712,10 +1174,19 @@ void run_granularity_interleave_case(Checks &checks,
   }
   checks.equal(builder.open_group_count(), size_t{2},
                "same behavior/bin retain separate granularity groups");
+  checks.check(builder.has_open_group(behavior, bin, EcGranularity::SizeClassPacked) &&
+                   builder.has_open_group(behavior, bin, EcGranularity::CoarsePacked) &&
+                   !builder.has_open_group(behavior, bin, EcGranularity::Fine) &&
+                   !builder.has_open_group((behavior + 1) % 6, bin,
+                                           EcGranularity::SizeClassPacked),
+               "a hole cannot divert members from a compatible open group");
   checks.equal(builder.staged_count(behavior, bin), objects.size(),
                "staged count includes both layouts");
   checks.check(builder.flush() == EcBatchStatus::kOk,
                "both interleaved groups flush");
+  checks.check(!builder.has_open_group(behavior, bin, EcGranularity::SizeClassPacked) &&
+                   !builder.has_open_group(behavior, bin, EcGranularity::CoarsePacked),
+               "sealed groups stop suppressing reuse probes");
   checks.equal(builder.pending_count(), size_t{2},
                "interleaving yields two physical records");
   checks.equal(builder.sealed_count_for_key(behavior, static_cast<uint32_t>(bin)),
@@ -927,6 +1398,7 @@ int run() {
   Checks checks;
   test_batch_cost(checks);
   test_phase_batches();
+  test_update_pipeline(checks);
   checks.check(configure_fixture(), "size-class EC fixture configured");
   const auto &config = starfish::g_ec_size_class_config;
   SmallObjectStripeManager manager;

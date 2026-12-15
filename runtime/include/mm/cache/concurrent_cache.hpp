@@ -3434,6 +3434,22 @@ class ConcurrentArrayCache {
     ASSERT(previous >= bytes);
   }
 
+  // Only inspect the immutable mapping and atomic shard binding here.
+  // The stripe layout and hole, if any, must be checked after publication.
+  bool remember_released_ec_address(FarObjectEntry &entry, EntryStateBits held,
+                                    uint64_t addr, size_t bytes) {
+    if (!ec_batch_mode_ || held.ref_cnt || held.ec_write_pending ||
+        addr == FarObjectEntry::RemoteAddrInvalid48)
+      return false;
+    const auto &config = ::starfish::get_config();
+    if (!config.ft_incremental_update || config.ft_incremental_one_sided ||
+        ec_batch_uses_split(bytes) ||
+        remote_allocator.is_temporary_replica_alias(addr) ||
+        !remote_allocator.small_object_stripe_manager().owns(addr))
+      return false;
+    return entry.remember_retired_ec_hint_locked(held, addr);
+  }
+
   bool invalidate_retained_backup_for_write(FarObjectEntry &entry,
                                             size_t bytes) {
     if (!selective_backup_enabled() || !entry.has_remote_backup_reservation()) {
@@ -3472,6 +3488,8 @@ class ConcurrentArrayCache {
     ASSERT(old_remote != FarObjectEntry::RemoteAddrInvalid48);
     entry.set_remote_invalid();
     update_remote_backup_reservation(entry, false, bytes);
+    const bool hinted =
+        remember_released_ec_address(entry, lock_state, old_remote, bytes);
 
     auto final_state = lock_state;
     final_state.invalid = 0;
@@ -3483,7 +3501,7 @@ class ConcurrentArrayCache {
     ASSERT(entry.cas_state_strong(expected, final_state));
 
     release_remote_backup_budget(bytes);
-    remote_allocator.deallocate(old_remote);
+    remote_allocator.deallocate(old_remote, hinted);
     profile::count_remote_backup_invalidated(bytes);
     return true;
   }
@@ -4850,8 +4868,22 @@ class ConcurrentArrayCache {
     snapshot.add(::starfish::simple_region_heat::metadata_usage());
     snapshot.group_bytes += protection_profiles_.metadata_bytes();
     if (::starfish::get_config().temporary_replication_enabled()) {
-      snapshot.mapping_bytes += remote_allocator.temporary_replicas().metadata_bytes();
-      snapshot.mapping_bytes += remote_allocator.replica_slots().metadata_bytes();
+      const auto directory = remote_allocator.temporary_replicas().metadata_bytes();
+      const auto slots = remote_allocator.replica_slots().metadata_bytes();
+      snapshot.mapping_bytes += directory + slots;
+      std::cout << "replica_metadata directory_bytes=" << directory
+                << " slot_bytes=" << slots << std::endl;
+    }
+    if (::starfish::get_config().ft_incremental_update) {
+      const auto breakdown = remote_allocator.small_object_stripe_manager()
+                                 .class_usage();
+      for (size_t i = 0; i < breakdown.size(); ++i) {
+        const auto &s = breakdown[i];
+        if (s.groups)
+          std::cout << "ec_class_space class=" << i << " groups=" << s.groups
+                    << " packed=" << s.packed << " live_bytes=" << s.live_bytes
+                    << " capacity_bytes=" << s.capacity_bytes << std::endl;
+      }
     }
     return snapshot;
   }
@@ -4885,6 +4917,8 @@ class ConcurrentArrayCache {
                 throw std::runtime_error(
                     "Starfish observer endpoint count mismatch");
               for (size_t i = 0; i < result.size(); ++i) result[i] += ec[i];
+              if (::starfish::get_config().temporary_replication_enabled())
+                remote_allocator.replica_slots().add_endpoint_usage(result);
               return result;
             });
     ::starfish::profile::benchmark_memory_observer_context =
@@ -5366,6 +5400,11 @@ class ConcurrentArrayCache {
     if (ec_update_workers_) {
       uint64_t commits = 0, aborts = 0, bytes = 0, wire = 0;
       uint64_t batched_fresh = 0, pressure_probes = 0;
+      uint64_t work_tx = 0, work_rx = 0, work_commits = 0;
+      uint64_t work_batches = 0, work_fine = 0, reassigned = 0;
+      SmallObjectStripeManager::WholeProbeStats whole;
+      uint64_t short_data = 0, unchanged_data = 0, short_parity = 0;
+      uint64_t data_saved = 0, parity_saved = 0;
       for (size_t owner = 0; owner < ec_persistent_owner_count_; ++owner) {
         const auto &worker = ec_update_workers_[owner];
         ASSERT(worker.count == 0);
@@ -5375,12 +5414,43 @@ class ConcurrentArrayCache {
         wire += worker.request_bytes;
         batched_fresh += worker.batched_fresh;
         pressure_probes += worker.pressure_probes;
+        work_tx += worker.work_request_bytes;
+        work_rx += worker.work_response_bytes;
+        work_commits += worker.work_commits;
+        work_batches += worker.work_batches;
+        work_fine += worker.work_fine_deltas;
+        reassigned += worker.work_reassigned;
+        whole.add(worker.whole_probes);
+        short_data += worker.work_short_data;
+        unchanged_data += worker.work_unchanged_data;
+        short_parity += worker.work_short_parity;
+        data_saved += worker.work_data_saved;
+        parity_saved += worker.work_parity_saved;
       }
       std::cout << "INFO: ec_update committed=" << commits
                 << " aborted=" << aborts << " payload_bytes=" << bytes
                 << " request_wire_bytes=" << wire
                 << " batched_fresh=" << batched_fresh
                 << " pressure_probes=" << pressure_probes << std::endl;
+      ec_update_runtime::OverlapDiagnostics overlap;
+      for (size_t owner = 0; owner < ec_persistent_owner_count_; ++owner)
+        overlap += ec_update_workers_[owner].overlap;
+      std::cout << overlap << std::endl;
+      std::cout << "ec_whole_probes scope=process attempts=" << whole.attempts
+                << " empty=" << whole.empty << " stripes=" << whole.stripes
+                << " contended=" << whole.contended << " hits=" << whole.hits
+                << " hints=" << whole.hints << " hint_hits=" << whole.hint_hits
+                << std::endl;
+      std::cout << "ec_delta_work basis=batch_start short_data=" << short_data
+                << " unchanged_data=" << unchanged_data
+                << " short_parity=" << short_parity
+                << " data_saved=" << data_saved
+                << " parity_saved=" << parity_saved << std::endl;
+      std::cout << "ec_update_work basis=batch_start committed=" << work_commits
+                << " batches=" << work_batches << " fine_deltas=" << work_fine
+                << " reassigned=" << reassigned
+                << " request_bytes=" << work_tx << " response_bytes=" << work_rx
+                << std::endl;
     }
     if (ec_rmw_workers_) {
       uint64_t attempted = 0, committed = 0, aborted = 0;
@@ -6119,7 +6189,11 @@ class ConcurrentArrayCache {
   size_t init_ec_batch_staging(void *local_buf, size_t local_buf_size);
   bool stage_ec_incremental_object(EvictBufferSet &, void *, size_t,
                                    FarObjectEntry *, uint32_t,
-                                   bool fresh_rejected = false);
+                                   bool fresh_rejected = false,
+                                   uint32_t members_per_shard = 0,
+                                   bool fine_delta = false,
+                                   uint64_t preferred_addr =
+                                       FarObjectEntry::RemoteAddrInvalid48);
   void flush_ec_incremental_objects(EvictBufferSet &, size_t client_idx);
   bool handle_ec_incremental_complete(const ibv_wc &);
   bool stage_ec_rmw_object(EvictBufferSet &, void *, size_t, FarObjectEntry *,
@@ -6166,7 +6240,9 @@ class ConcurrentArrayCache {
                              std::optional<design2::behavior_group::ProtectionDecision>
                                  protection,
                              bool attempt_replication,
-                             bool replica_only_source, bool direct_source = false);
+                             bool replica_only_source, bool direct_source = false,
+                             uint64_t preferred_addr =
+                                 FarObjectEntry::RemoteAddrInvalid48);
   static bool ec_batch_uses_split(size_t size) {
     // A permissive cutoff (e.g. legacy 8192) must not send >4 KiB objects
     // into the fixed-size small-object staging buffers.

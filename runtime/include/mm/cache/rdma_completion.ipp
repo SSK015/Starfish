@@ -636,9 +636,13 @@ retry:
       // Never silently turn a clean non-Resident fetch into strict-exclusive.
       ASSERT(retain_backup);
     }
+    bool hinted = false;
     if (!retain_backup) {
       update_remote_backup_reservation(entry, false, obj.size);
       entry.set_remote_invalid();
+      if (!remote_endpoint_dead)
+        hinted = remember_released_ec_address(entry, lock_state, old_remote,
+                                              obj.size);
       if (::starfish::behavior_group_runtime::enabled()) {
         protection_profiles_.note_invalidation(
             current_behavior_group(entry), reinterpret_cast<uintptr_t>(&entry), entry.size_bytes(), profile_region_for_entry(entry));
@@ -690,7 +694,7 @@ retry:
       {
         scope_diag::Guard remote_free_guard(fibre_self(),
                                             scope_diag::REMOTE_FREE);
-        remote_allocator.deallocate(old_remote);
+        remote_allocator.deallocate(old_remote, hinted);
       }
       auto remote_free_cycles = get_cycles() - free_start;
       profile::count_excl_remote_free_on_fetch_cycles(remote_free_cycles);

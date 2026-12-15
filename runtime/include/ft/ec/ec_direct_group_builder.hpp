@@ -31,6 +31,11 @@ class EcDirectGroupBuilder {
     }
     return false;
   }
+  bool has_open_group(size_t key, size_t bin) const {
+    return key < kEcBatchBehaviorGroupCount &&
+           bin < ::starfish::allocator::RegionBinCount &&
+           open_[physical_key_for(key, size_classed_ ? bin : 0)].entry;
+  }
   bool size_classed() const { return size_classed_; }
   size_t pending_count() const { return pending_count_; }
   uint64_t front_token() const {

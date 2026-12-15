@@ -167,13 +167,13 @@ class RemoteAllocator {
   auto &replica_slots() { return replica_slots_; }
   auto &temporary_replicas() { return temporary_replicas_; }
 
-  void deallocate(uint64_t addr) {
+  void deallocate(uint64_t addr, bool hinted = false) {
     if (is_temporary_replica_alias(addr)) {
       temporary_replicas_.erase(addr);
       return;
     }
     if (ft_enabled_ && small_object_stripes.owns(addr)) {
-      deallocate_small_object(addr);
+      deallocate_small_object(addr, hinted);
       return;
     }
     remote_thread_heap.deallocate(addr);
@@ -213,8 +213,8 @@ class RemoteAllocator {
     return addr;
   }
 
-  [[gnu::noinline]] void deallocate_small_object(uint64_t addr) {
-    deallocate_stripe_addr(addr);
+  [[gnu::noinline]] void deallocate_small_object(uint64_t addr, bool hinted) {
+    deallocate_stripe_addr(addr, hinted);
   }
 
   // One stripe-owned address.  An address that lives in a slot group is
@@ -223,8 +223,10 @@ class RemoteAllocator {
   // other address keeps the original single-object mark_dead() semantics.
   // ft_method != ec_batch never materialises group state, so there the two
   // are equivalent and the behaviour is unchanged.
-  [[gnu::noinline]] void deallocate_stripe_addr(uint64_t addr) {
-    const auto result = small_object_stripes.release_group_object(addr);
+  [[gnu::noinline]] void deallocate_stripe_addr(uint64_t addr,
+                                                bool hinted = false) {
+    const auto result =
+        small_object_stripes.release_group_object(addr, nullptr, hinted);
     if (result == SmallObjectStripeManager::kGroupReleaseNotGrouped) {
       if (!small_object_stripes.mark_dead(addr)) [[unlikely]] {
         ERROR("invalid stripe small-object deallocate");
@@ -291,7 +293,7 @@ class RemoteAllocator {
   }
 
   // Do we need a size?
-  void deallocate(uint64_t location) {
+  void deallocate(uint64_t location, bool = false) {
     // Do nothing now
   }
 
