@@ -113,7 +113,8 @@ inline void ConcurrentArrayCache::wait_ec_write_source(FarObjectEntry &entry) {
 
 inline bool ConcurrentArrayCache::stage_ec_direct_object(
     EvictBufferSet &buffers, void *data, size_t size, FarObjectEntry *entry,
-    uint32_t behavior_group, bool allow_no_capacity, bool recovery_fallback) {
+    uint32_t behavior_group, bool allow_no_capacity, bool recovery_fallback,
+    design2::FineEcBudget *fine_budget) {
   profile::evict_breakdown::Scope scope(
       buffers.breakdown, profile::evict_breakdown::Stage::StageControl);
   auto &builder = *buffers.direct_builder;
@@ -158,7 +159,7 @@ inline bool ConcurrentArrayCache::stage_ec_direct_object(
     const auto status =
         consumed ? builder.flush()
                  : builder.add_object(data, size, &address, behavior_group,
-                                      recovery_fallback);
+                                      recovery_fallback, fine_budget);
     if (allow_no_capacity && !consumed &&
         address == ::starfish::allocator::remote::InvalidRemoteAddr &&
         status == ec_batch::EcBatchStatus::kManagerRejected)
@@ -332,6 +333,7 @@ inline void ConcurrentArrayCache::flush_ec_direct_groups(
     (void)post_ec_direct_pending(buffers, client_idx, qp);
   }
   buffers.ec_objects_since_post = 0;
+  buffers.direct_scan_region = nullptr;
   account_ec_worker_builder(buffers);
 }
 

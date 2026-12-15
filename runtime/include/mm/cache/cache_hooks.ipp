@@ -129,6 +129,11 @@ inline void ConcurrentArrayCache::six_commit_evict(FarObjectEntry& entry,
 }
 
 inline void ConcurrentArrayCache::six_free(FarObjectEntry& entry, size_t size) {
+  if (::starfish::behavior_group_runtime::enabled() &&
+      !entry.is_recomputable()) {
+    protection_profiles_.note_free(current_behavior_group(entry),
+                                    reinterpret_cast<uintptr_t>(&entry));
+  }
   if (::starfish::simple_dirty_observer::objects_enabled()) {
     ::starfish::simple_dirty_observer::monitor().free_object(
         entry.object_trace_slot());

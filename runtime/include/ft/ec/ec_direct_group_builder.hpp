@@ -6,6 +6,7 @@
 #include "ft/ec/ec_group_builder.hpp"
 #include "ft/ec/ec_direct_write_bank.hpp"
 #include "ft/ec/ec_direct_codec.hpp"
+#include "ft/policy/fine_ec_budget.hpp"
 
 namespace starfish::cache::ec_batch {
 
@@ -79,7 +80,8 @@ class EcDirectGroupBuilder {
   }
 
   EcBatchStatus add_object(const void *object, size_t size, uint64_t *address,
-                           size_t key, bool recovery_fallback = false) {
+                           size_t key, bool recovery_fallback = false,
+                           design2::FineEcBudget *fine_budget = nullptr) {
     if (recovery_fallback &&
         (!::starfish::get_config().ft_rmw_read_failure_fallback ||
          !::starfish::get_config().ft_incremental_one_sided))
@@ -124,6 +126,7 @@ class EcDirectGroupBuilder {
     auto &r = g.entry->record;
     if (size > r.slot_size || r.live_count >= 4)
       return EcBatchStatus::kObjectTooLarge;
+    if (fine_budget != nullptr) g.fine_budget = fine_budget;
     const size_t slot = r.live_count++;
     r.objects[slot] = object;
     r.object_sizes[slot] = static_cast<uint32_t>(size);
@@ -159,6 +162,7 @@ class EcDirectGroupBuilder {
     {
       profile::evict_breakdown::Scope scope(
           breakdown_, profile::evict_breakdown::Stage::Encode);
+      design2::FineEcBudget::EncodeCharge charge(g.fine_budget);
       encoded = encode_direct_shards(r.objects, r.object_sizes, r.parity,
                                      r.slot_size, r.zero_pad);
     }
@@ -184,6 +188,7 @@ class EcDirectGroupBuilder {
     uint64_t token = 0;
     Bank::Entry *entry = nullptr;
     GroupMetadata metadata{};
+    design2::FineEcBudget *fine_budget = nullptr;
   };
 
   struct Pending {

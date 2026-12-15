@@ -259,6 +259,12 @@ retry:
 
             record_backup_group_eviction(obj.size, false);
             record_logical_object_eviction(*entry, obj.size, false);
+            if (::starfish::behavior_group_runtime::enabled() &&
+                ec_batch_candidate) {
+              protection_profiles_.note_eviction(
+                  behavior_group, reinterpret_cast<uintptr_t>(entry),
+                  obj.size, false);
+            }
             release_remote_backup_budget(obj.size);
             block->obj_meta_data.store(far_obj_t::null(),
                                        std::memory_order_relaxed);
@@ -348,15 +354,24 @@ retry:
           entry->set_simple_heat_hot(
               ::starfish::simple_region_heat::is_hot(behavior_group));
         }
+        const auto protection = ec_batch_candidate
+            ? choose_eviction_ec(buffer_set, block, obj.size, behavior_group,
+                                 !recipe_protection)
+            : std::nullopt;
+        const bool uses_split = protection
+            ? protection->object_layout ==
+                  design2::behavior_group::ObjectLayout::Split
+            : ec_batch_uses_split(obj.size);
+        const bool use_direct = protection
+            ? protection->use_batched_region_scan : true;
         const bool direct_source =
             ec_batch_candidate && !recipe_protection &&
-            buffer_set.direct_builder &&
-            !ec_batch_uses_split(obj.size) && obj.size <= 4096 &&
+            buffer_set.direct_builder && use_direct &&
+            !uses_split && obj.size <= 4096 &&
             ::starfish::allocator::try_borrow_ec_write_source(
                 block, ft_config.ft_rmw_read_failure_fallback);
         const bool split_direct_eligible =
-            ec_batch_candidate && !recipe_protection &&
-            ec_batch_uses_split(obj.size) &&
+            ec_batch_candidate && !recipe_protection && uses_split &&
             ec_split_direct_write_mr_eligible(block->get_object_ptr(),
                                               obj.size);
         const bool split_direct_source =
@@ -370,7 +385,7 @@ retry:
         }
         if (ft_config.ft_rmw_read_failure_fallback && ec_batch_candidate &&
             !recipe_protection && buffer_set.direct_builder &&
-            !ec_batch_uses_split(obj.size) &&
+            !uses_split &&
             obj.size <= 4096 && !direct_source) {
           // An active recovery owner/READ still pins this local source.
           // Retain MARKED and retry later; never admit an unowned source
@@ -412,6 +427,11 @@ retry:
                                                     std::memory_order_relaxed);
         record_backup_group_eviction(obj.size, old_state.dirty);
         record_logical_object_eviction(*entry, obj.size, old_state.dirty);
+        if (::starfish::behavior_group_runtime::enabled() && ec_batch_candidate) {
+          protection_profiles_.note_eviction(
+              behavior_group, reinterpret_cast<uintptr_t>(entry), obj.size,
+              old_state.dirty);
+        }
         // The object is staged only after the EVICTING transition, so the
         // entry already owns its write reference before the group that
         // contains it can be posted.
@@ -421,7 +441,7 @@ retry:
             ec_batch_candidate &&
             stage_ec_batch_object(buffer_set, block->get_object_ptr(), obj.size,
                                   entry, behavior_group, split_direct_source,
-                                  recipe_protection);
+                                  recipe_protection, protection);
         // Diagnostics only: candidate true, but staging/grouping failed.
         if (ec_batch_candidate && !ec_batch_grouped) {
           ec_diag_stage_failed_.fetch_add(1, std::memory_order_relaxed);
@@ -511,12 +531,20 @@ retry:
       if (recipe_rehome && old_state.ref_cnt != 0) return BUSY;
       const bool repair_split_backup =
           inclusive_ft_config.is_ec_batch_mode() &&
-          ec_batch_uses_split(obj.size) &&
+          ec_remote_is_split(entry->remote_addr(), obj.size) &&
           reuse_ec_recovery_endpoint_is_dead(entry->remote_addr(), obj.size);
       if (old_state.dirty || repair_split_backup) {
+        const auto protection =
+            inclusive_ft_config.is_ec_batch_mode() && !recomputable
+                ? choose_eviction_ec(buffer_set, block, obj.size, behavior_group)
+                : std::nullopt;
+        const bool uses_split = protection
+            ? protection->object_layout ==
+                  design2::behavior_group::ObjectLayout::Split
+            : ec_batch_uses_split(obj.size);
         const bool split_direct_eligible =
             inclusive_ft_config.is_ec_batch_mode() && !recomputable &&
-            ec_batch_uses_split(obj.size) &&
+            uses_split &&
             ec_split_direct_write_mr_eligible(block->get_object_ptr(),
                                               obj.size);
         const bool split_direct_source =
@@ -577,6 +605,11 @@ retry:
         // already owns its write reference before the group is postable.
         const bool ec_batch_candidate =
             ft_config.is_ec_batch_mode() && !recomputable;
+        if (::starfish::behavior_group_runtime::enabled() && ec_batch_candidate) {
+          protection_profiles_.note_eviction(
+              behavior_group, reinterpret_cast<uintptr_t>(entry), obj.size,
+              old_state.dirty);
+        }
         // Diagnostics only: does this branch even evaluate the EC gate?
         if (ft_config.is_ec_batch_mode()) {
           ec_candidate_checked_.fetch_add(1, std::memory_order_relaxed);
@@ -588,7 +621,8 @@ retry:
         const bool ec_batch_grouped =
             ec_batch_candidate &&
             stage_ec_batch_object(buffer_set, block->get_object_ptr(), obj.size,
-                                  entry, behavior_group, split_direct_source);
+                                  entry, behavior_group, split_direct_source,
+                                  false, protection);
         if (ec_batch_candidate && !ec_batch_grouped) {
           ec_diag_stage_failed_.fetch_add(1, std::memory_order_relaxed);
           ERROR("ec_batch: candidate staging failed; refusing flat fallback");

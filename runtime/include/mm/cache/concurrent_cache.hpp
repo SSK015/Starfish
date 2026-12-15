@@ -24,6 +24,7 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <ostream>
 #include <string>
 #include <thread>
@@ -52,6 +53,9 @@
 #include "ft/recovery/ec_background_rebuild.hpp"
 #include "ft/ec/ec_split_buffers.hpp"
 #include "ft/ec/ec_size_class_builder.hpp"
+#include "ft/policy/behavior_group_policy.hpp"
+#include "ft/policy/behavior_group_signals.hpp"
+#include "ft/policy/fine_ec_budget.hpp"
 #include "ft/recovery/ec_backup_policy.hpp"
 #include "ft/ec/ec_split_layout.hpp"
 #include "lib/control.hpp"
@@ -3796,7 +3800,7 @@ class ConcurrentArrayCache {
 
   static void six_commit_evict(FarObjectEntry &entry, size_t size, bool dirty);
 
-  static void six_free(FarObjectEntry &entry, size_t size);
+  void six_free(FarObjectEntry &entry, size_t size);
 
   static constexpr size_t EvictBatchSize = 64;
   bool all_nonresident_backup_enabled() const {
@@ -3949,6 +3953,9 @@ class ConcurrentArrayCache {
     std::unique_ptr<EcSplitPendingBuilder> ec_split_builder;
     EcSplitGroupBatch ec_split_group_batch;
     std::unique_ptr<ec_batch::EcDirectGroupBuilder> direct_builder;
+    const ::starfish::allocator::RegionHead *direct_scan_region = nullptr;
+    const ::starfish::allocator::BlockHead *direct_scan_next = nullptr;
+    size_t direct_scan_remaining = 0;
     std::unique_ptr<EcEndpointWrites[]> ec_writes;
     ConcurrentArrayCache *ec_cache = nullptr;
     profile::evict_breakdown::Worker *breakdown = nullptr;
@@ -4084,7 +4091,8 @@ class ConcurrentArrayCache {
   bool stage_ec_direct_object(EvictBufferSet &, void *, size_t,
                               FarObjectEntry *, uint32_t,
                               bool allow_no_capacity = false,
-                              bool recovery_fallback = false);
+                              bool recovery_fallback = false,
+                              design2::FineEcBudget *fine_budget = nullptr);
   size_t post_ec_direct_pending(EvictBufferSet &, size_t, size_t);
   void flush_ec_direct_groups(EvictBufferSet &, size_t);
   void complete_ec_direct_write(uint64_t, uint8_t, bool);
@@ -4141,7 +4149,7 @@ class ConcurrentArrayCache {
         return;
       }
       if (config.is_ec_batch_mode() && !entry.is_recomputable() &&
-          ec_batch_uses_split(obj.size)) {
+          ec_remote_is_split(remote_addr, obj.size)) {
         // A large object's remote address anchors data fragment 0;
         // it is never a contiguous full-object RDMA source, even
         // while all endpoints are healthy. The fetch wait retries
@@ -6048,11 +6056,18 @@ class ConcurrentArrayCache {
   // encodes and submits its groups. Only that owner may flush its builder;
   // completion tokens retain posted leases after the invocation returns.
   bool ec_batch_staging_ready();
+  design2::behavior_group::ProtectionProfiles protection_profiles_;
+  design2::FineEcBudget fine_ec_budget_{::starfish::get_config().max_thread_cnt};
+  std::optional<design2::behavior_group::ProtectionDecision>
+  choose_eviction_ec(EvictBufferSet &, ::starfish::allocator::BlockHead *,
+                     size_t, uint32_t, bool region_walk = true);
   bool stage_ec_batch_object(EvictBufferSet &buffers, void *local_addr,
                              size_t size, FarObjectEntry *entry,
                              uint32_t behavior_group = 0,
                              bool direct_split_write = false,
-                             bool force_fresh_ec = false);
+                             bool force_fresh_ec = false,
+                             std::optional<design2::behavior_group::ProtectionDecision>
+                                 protection = std::nullopt);
   static bool ec_batch_uses_split(size_t size) {
     // A permissive cutoff (e.g. legacy 8192) must not send >4 KiB objects
     // into the fixed-size small-object staging buffers.
@@ -6060,11 +6075,26 @@ class ConcurrentArrayCache {
                   ec_batch::kEcBatchStagingMaxSlotSize);
     return ::starfish::get_config().ec_object_uses_split(size);
   }
+  // Size is a cheap negative filter. Behavior-guided protection can store
+  // equally sized versions using different layouts, so reads and backup
+  // reuse resolve the published stripe's layout, not today's policy.
+  bool ec_remote_is_split(uint64_t remote_addr, size_t size) const {
+    if (remote_addr == FarObjectEntry::RemoteAddrInvalid48 ||
+        size == 0 || !ec_batch_uses_split(size)) {
+      return false;
+    }
+    return !::starfish::get_config().behavior_group ||
+        remote_allocator.small_object_stripe_manager().slot_group_is_split(
+            remote_addr);
+  }
   bool stage_ec_split_object(EvictBufferSet &, void *local_addr, size_t size,
                              FarObjectEntry *entry, uint32_t behavior_group = 0,
-                             bool direct_split_write = false);
-  bool stage_ec_size_class_object(EvictBufferSet &, void *, size_t,
-                                  FarObjectEntry *, uint32_t);
+                             bool direct_split_write = false,
+                             bool fine_encoding = false);
+  bool stage_ec_size_class_object(
+      EvictBufferSet &, void *, size_t, FarObjectEntry *, uint32_t,
+      design2::behavior_group::EcGranularity =
+          design2::behavior_group::EcGranularity::SizeClassPacked);
   // Flush point of the group path: seals the partly filled group (holes zero
   // filled) and posts every sealed group.  Called from
   // EvictBufferSet::flush_all().
@@ -6108,7 +6138,7 @@ class ConcurrentArrayCache {
     // describes a whole ordinary object, not a split group's data-0 shard.
     return ec_backup_policy::backup_endpoint_is_dead(
         remote_allocator.small_object_stripe_manager(), remote_addr,
-        object_size != 0 && ec_batch_uses_split(object_size),
+        ec_remote_is_split(remote_addr, object_size),
         [&](uint64_t address) {
           return ec_recovery_endpoint_is_dead(
               config.map_remote_addr(address).first);

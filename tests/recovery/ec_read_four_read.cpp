@@ -184,12 +184,41 @@ void test_four_read_context_early_and_reordered() {
   assert(pool.release(token_id));
 }
 
+void test_packed_object_slice_recovery() {
+  constexpr uint8_t target = 1;
+  constexpr size_t offset = 91;
+  constexpr size_t bytes = 73;
+  const auto stripe = make_stripe();
+  for (uint8_t missing : {uint8_t{1u << target},
+                          uint8_t{(1u << target) | (1u << 2)}}) {
+    const auto plan = make_ec_read_plan(kAllSegments & ~missing, target);
+    assert(plan.usable && plan.own_shard_missing);
+    uint8_t indices[kStripeCodecDataShards]{};
+    const void *sources[kStripeCodecDataShards]{};
+    size_t count = 0;
+    for (uint8_t shard = 0; shard < kStripeCodecShardCount; ++shard) {
+      if ((plan.read_mask & (1u << shard)) == 0) continue;
+      indices[count] = shard;
+      sources[count++] = stripe[shard].data() + offset;
+    }
+    assert(count == kStripeCodecDataShards);
+    std::array<uint8_t, bytes + 1> output{};
+    output.back() = 0xa5;
+    assert(small_object_stripe_rebuild_one(target, indices, sources,
+                                            output.data(), bytes, 0));
+    assert(std::memcmp(output.data(), stripe[target].data() + offset, bytes) ==
+           0);
+    assert(output.back() == 0xa5);
+  }
+}
+
 }  // namespace
 
 int main() {
   test_plan_preserves_physical_alive_and_selects_four();
   test_all_failure_sets_and_any_four_survivors();
   test_four_read_context_early_and_reordered();
+  test_packed_object_slice_recovery();
   std::cout << "EC_READ_FOUR_READ_PASS\n";
   return 0;
 }

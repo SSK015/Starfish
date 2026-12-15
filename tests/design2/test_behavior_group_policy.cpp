@@ -1,4 +1,6 @@
 #include "ft/policy/behavior_group_policy.hpp"
+#include "ft/policy/behavior_group_signals.hpp"
+#include "ft/policy/fine_ec_budget.hpp"
 
 #include <array>
 #include <cstdint>
@@ -125,11 +127,240 @@ bool test_invalid_decision_enums() {
   return true;
 }
 
+bool test_eviction_protection_routes() {
+  using policy::EcGranularity;
+  using policy::ObjectLayout;
+  auto frequent = policy::ProtectionPredicates{.frequent_lifecycle = true};
+  CHECK(policy::choose_ec_protection(frequent, true, true).ec_granularity ==
+        EcGranularity::Fine);
+  CHECK(policy::choose_ec_protection(frequent, false, true).ec_granularity ==
+        EcGranularity::CoarsePacked);
+
+  auto cold = policy::ProtectionPredicates{.stable_cold = true,
+                                           .large_object = true};
+  CHECK(policy::choose_ec_protection(cold, true, true).object_layout ==
+        ObjectLayout::Whole);
+  cold.low_fanout_sensitivity = true;
+  CHECK(policy::choose_ec_protection(cold, true, true).object_layout ==
+        ObjectLayout::Split);
+  cold.low_fanout_sensitivity = false;
+  CHECK(policy::choose_ec_protection(cold, true, false).object_layout ==
+        ObjectLayout::Split);
+  CHECK(policy::choose_ec_protection({}, false, true).ec_granularity ==
+        EcGranularity::SizeClassPacked);
+
+  auto transient = policy::ProtectionPredicates{.transient = true,
+      .replication_budget_slack = true, .batched_region_scan_profitable = true};
+  const auto route = policy::choose_ec_protection(transient, true, true);
+  CHECK(route.method == policy::ProtectionMethod::ErasureCoding);
+  CHECK(route.use_batched_region_scan);
+  return true;
+}
+
+bool test_live_protection_profiles() {
+  using policy::EcGranularity;
+  using policy::ObjectLayout;
+  policy::ProtectionProfiles profiles;
+
+  // Dirty evictions and invalidations are actual group events. Eight dirty
+  // completions make the sampled group transient.
+  for (std::uintptr_t i = 0; i < 8; ++i) {
+    const auto key = std::uintptr_t{0x100000} + i * 64;
+    profiles.note_eviction(0, key, 4096, true);
+    profiles.note_invalidation(0, key);
+  }
+
+  // Successful remote fetch completions provide the lifecycle signal used by
+  // the real dispatcher.
+  for (std::uintptr_t i = 0; i < 50; ++i)
+    profiles.note_fetch(1, std::uintptr_t{0x200000} + i * 64, 4096);
+
+  // Demand reads are 1/64 sampled and weighted by the recorder; one logical
+  // remote request across 16 accesses gives a low estimated split fanout cost.
+  for (std::uintptr_t i = 0; i < 16; ++i)
+    profiles.note_demand(2, std::uintptr_t{0x300000} + i * 64, 64, false);
+  profiles.note_read_request(2, std::uintptr_t{0x300000}, 64);
+  profiles.advance_window_for_testing();
+
+  const auto transient = profiles.predicates(0, 4096);
+  CHECK(transient.transient);
+  const auto transient_route = policy::choose_ec_protection(transient, true, true);
+  CHECK(transient_route.method == policy::ProtectionMethod::ErasureCoding);
+
+  const auto frequent = profiles.predicates(1, 4096);
+  CHECK(frequent.frequent_lifecycle);
+  CHECK(policy::choose_ec_protection(frequent, true, true).ec_granularity ==
+        EcGranularity::Fine);
+
+  auto low_fanout = profiles.predicates(2, 8192);
+  CHECK(low_fanout.low_fanout_sensitivity);
+  low_fanout.large_object = true;
+  const auto split_route = policy::choose_ec_protection(low_fanout, true, true);
+  CHECK(split_route.object_layout == ObjectLayout::Split);
+
+  const auto metrics = profiles.metrics(2);
+  CHECK(metrics.demand_reads == 16);
+  CHECK(metrics.read_requests == 1);
+  CHECK(metrics.remote_demand_byte_ratio_ppm == 62'500);
+  CHECK(metrics.split_extra_requests_ppm == 187'500);
+  CHECK(!profiles.predicates(6, 4096).transient);
+  return true;
+}
+
+std::uintptr_t sampled_profile_key(std::uintptr_t candidate) {
+  for (;;) {
+    std::uint64_t value = static_cast<std::uint64_t>(candidate);
+    value ^= value >> 30;
+    value *= 0xbf58476d1ce4e5b9ULL;
+    value ^= value >> 27;
+    value *= 0x94d049bb133111ebULL;
+    value ^= value >> 31;
+    if ((value & 63u) == 0) return candidate;
+    candidate += 64;
+  }
+}
+
+bool test_region_policy_refinement() {
+  policy::ProtectionProfiles profiles;
+  constexpr std::uintptr_t transient_region = 0x700000;
+  constexpr std::uintptr_t frequent_region = 0x710000;
+
+  for (std::uintptr_t i = 0; i < 8; ++i)
+    profiles.note_eviction(3, 0x720000 + i * 64, 4096, true,
+                           transient_region);
+  for (std::uintptr_t i = 0; i < 50; ++i)
+    profiles.note_fetch(3, 0x730000 + i * 64, 4096, frequent_region);
+  profiles.advance_window_for_testing();
+
+  const auto transient =
+      profiles.predicates(3, 4096, transient_region, false, true);
+  const auto frequent =
+      profiles.predicates(3, 4096, frequent_region, false, true);
+  CHECK(transient.transient && !transient.frequent_lifecycle);
+  CHECK(frequent.frequent_lifecycle && !frequent.transient);
+
+  const auto aggregate = profiles.predicates(3, 4096);
+  CHECK(aggregate.transient && aggregate.frequent_lifecycle);
+  CHECK(policy::choose_protection(transient).ec_granularity ==
+        policy::EcGranularity::SizeClassPacked);
+  CHECK(policy::choose_protection(frequent).ec_granularity ==
+        policy::EcGranularity::Fine);
+  const auto frequent_without_fine =
+      profiles.predicates(3, 4096, frequent_region, false, false);
+  CHECK(frequent_without_fine.frequent_lifecycle);
+  CHECK(policy::choose_ec_protection(frequent_without_fine, false, true)
+            .ec_granularity == policy::EcGranularity::CoarsePacked);
+  return true;
+}
+
+bool test_region_size_bucket_and_split_conflict() {
+  policy::ProtectionProfiles profiles;
+  constexpr std::uintptr_t low_fanout_region = 0x800000;
+  constexpr std::uintptr_t high_fanout_region = 0x810000;
+  for (std::uintptr_t i = 0; i < 50; ++i)
+    profiles.note_demand(4, 0x820000 + i * 64, 4096, false, 1,
+                         low_fanout_region);
+  for (std::uintptr_t i = 0; i < 8; ++i) {
+    const auto key = 0x830000 + i * 64;
+    profiles.note_demand(4, key, 4096, false, 1, high_fanout_region);
+    profiles.note_read_request(4, key, 4096, high_fanout_region);
+  }
+  profiles.advance_window_for_testing();
+
+  const auto small_low = profiles.predicates(4, 4096, low_fanout_region);
+  const auto small_high = profiles.predicates(4, 4096, high_fanout_region);
+  CHECK(!small_low.large_object && !small_high.large_object);
+  CHECK(!small_low.low_fanout_sensitivity &&
+        !small_high.low_fanout_sensitivity);
+
+  const auto low = profiles.predicates(4, 4097, low_fanout_region);
+  const auto high = profiles.predicates(4, 4097, high_fanout_region);
+  CHECK(low.low_fanout_sensitivity);
+  CHECK(!high.low_fanout_sensitivity);
+  CHECK(low.large_object && high.large_object);
+  CHECK(policy::choose_protection(low).object_layout ==
+        policy::ObjectLayout::Split);
+  CHECK(policy::choose_protection(high).object_layout ==
+        policy::ObjectLayout::Whole);
+
+  const auto other_bucket = profiles.predicates(4, 64, low_fanout_region);
+  CHECK(other_bucket.low_fanout_sensitivity ==
+        profiles.predicates(4, 64).low_fanout_sensitivity);
+  return true;
+}
+
+bool test_profile_lifetime_follows_entry_move() {
+  policy::ProtectionProfiles profiles;
+  const auto old_key = sampled_profile_key(0x900000);
+  const auto new_key = old_key + 0x1000;
+  constexpr std::uintptr_t origin_region = 0x910000;
+  constexpr std::uintptr_t moved_region = 0x920000;
+
+  profiles.note_eviction(5, 0, 2048, true, origin_region);
+  profiles.note_free(5, old_key, 2048, origin_region);
+  profiles.advance_window_for_testing();
+  CHECK(profiles.metrics(5).completed_protected_lifetimes == 0);
+  profiles.note_eviction(5, 0, 2048, true, origin_region);
+  profiles.note_publication(5, old_key, 2048, origin_region);
+  profiles.note_publication(5, old_key, 2048, origin_region);
+  profiles.move_entry(old_key, new_key);
+  profiles.note_invalidation(1, new_key, 4096, moved_region);
+  profiles.advance_window_for_testing();
+
+  const auto origin = profiles.metrics(5);
+  const auto wrong_route = profiles.metrics(1);
+  CHECK(origin.completed_protected_lifetimes == 1);
+  CHECK(origin.invalidations == 1);
+  CHECK(wrong_route.invalidations == 0);
+
+  profiles.note_free(5, 0xa00000, 1024, origin_region);
+  profiles.advance_window_for_testing();
+  CHECK(profiles.metrics(5).frees == 2);
+  return true;
+}
+
+bool test_shared_fine_ec_cpu_budget() {
+  using namespace std::chrono_literals;
+  using starfish::cache::design2::FineEcBudget;
+
+  // With four app workers, 8 ms CPU exhausts a 20 ms window at 10%.
+  FineEcBudget budget(4);
+  const auto now = FineEcBudget::Clock::time_point{} + 1s;
+  CHECK(budget.allows_fine(now));
+  budget.charge(4ms, now);
+  CHECK(budget.allows_fine(now));
+  budget.charge(4ms, now);
+  CHECK(!budget.allows_fine(now));
+  CHECK(!budget.allows_fine(now + 4ms));
+  CHECK(budget.allows_fine(now + 5ms));
+
+  // An encoding already admitted reserves the shared in-flight slot so a
+  // concurrent dispatcher cannot admit another Fine batch on stale state.
+  {
+    FineEcBudget guard_budget(4);
+    FineEcBudget::EncodeCharge in_flight(&guard_budget);
+    CHECK(!guard_budget.allows_fine());
+  }
+
+  // A seal already in flight adds real CPU debt even after admission closes.
+  budget.charge(2ms, now);
+  CHECK(!budget.allows_fine(now + 9ms));
+  CHECK(budget.allows_fine(now + 10ms));
+  budget.charge(8ms, now + 1s);
+  CHECK(!budget.allows_fine(now + 1s));
+  CHECK(budget.allows_fine(now + 1s + 5ms));
+  return true;
+}
+
 }  // namespace
 
 int main() {
   if (!test_all_predicate_combinations() || !test_dense_behavior_classes() ||
-      !test_invalid_decision_enums()) {
+      !test_invalid_decision_enums() || !test_eviction_protection_routes() ||
+      !test_live_protection_profiles() || !test_region_policy_refinement() ||
+      !test_region_size_bucket_and_split_conflict() ||
+      !test_profile_lifetime_follows_entry_move() ||
+      !test_shared_fine_ec_cpu_budget()) {
     return 1;
   }
   std::cout << "BEHAVIOR_GROUP_POLICY_TEST_OK predicates=128\n";

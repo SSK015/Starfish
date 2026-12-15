@@ -8,9 +8,8 @@
 // encoded with the same ISA-L RS(4,2) codec and published as an ordinary
 // EcGroupSendRecord.  It deliberately has no split-object path: each data
 // shard names one complete object and all unused bytes in that shard are zero.
-// This first integration is intentionally limited to the existing small-object
-// cutoff (<= 4096 bytes, including exactly 4096); larger objects stay on the
-// established four-fragment split path.
+// Adaptive eviction can also store larger whole objects, or pack several
+// independently addressable objects into each data shard of a coarse group.
 //
 // A builder is worker-private.  There is no lock around the open-group lookup
 // or the pending ring; the owner must not call add/flush/peek/commit/release
@@ -19,16 +18,21 @@
 // ---------------------------------------------------------------------------
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 
 #include "ft/ec/ec_group_builder.hpp"
 #include "ft/ec/ec_split_buffers.hpp"
 #include "ft/ec/small_object_stripe_codec.hpp"
+#include "ft/policy/behavior_group_policy.hpp"
+#include "ft/policy/fine_ec_budget.hpp"
 #include "mm/allocator/region_based_allocator.hpp"
 
 namespace starfish::cache::ec_batch {
@@ -44,8 +48,7 @@ inline constexpr size_t kEcSizeClassBehaviorGroupCount = 6;
 inline constexpr size_t kEcSizeClassOpenGroupLimit = 64;
 inline constexpr size_t kEcSizeClassPendingQueueDefaultDepth = 128;
 inline constexpr size_t kEcSizeClassPendingQueueMaxDepth = 128;
-inline constexpr size_t kEcSizeClassMaxSlotSize =
-    kEcBatchStagingMaxSlotSize;  // existing small-object cutoff (4096 bytes)
+inline constexpr size_t kEcSizeClassMaxSlotSize = ec_split::kMaxSplitSlotSize;
 
 // Pool/manager failures use the existing ec_batch status vocabulary so the
 // generic sender can handle both builders without a second status adapter.
@@ -59,21 +62,33 @@ class EcSizeClassBuilderT {
   using SlotGroupHandle = typename ManagerT::SlotGroupHandle;
   using SlotGroupId = typename ManagerT::SlotGroupId;
   using SlotGroupSegment = typename ManagerT::SlotGroupSegment;
+  using Granularity = design2::behavior_group::EcGranularity;
 
  private:
+  static constexpr bool kSupportsPacking = requires(
+      Manager &manager, SlotGroupHandle *handle, const SlotGroupId &id,
+      uint64_t *addr) {
+    manager.allocate_packed_group(uint32_t{}, uint32_t{}, uint32_t{}, handle);
+    manager.reserve_packed_slot(id, uint32_t{}, uint32_t{}, addr);
+    manager.seal_packed_group(id);
+  };
   struct OpenGroup {
     bool open = false;
     SlotGroupHandle handle{};
     EcStagingGroupSlot staging{};
-    uint8_t staged_count = 0;
+    uint32_t staged_count = 0;
+    uint32_t member_stride = 0;
+    bool fine = false;
     uint8_t live_mask = 0;
+    std::shared_ptr<std::vector<PackedSource>> packed;
     const void *objects[kEcBatchDataSlots]{};
     uint32_t object_sizes[kEcBatchDataSlots]{};
   };
 
   static constexpr size_t kBinCount = ::starfish::allocator::RegionBinCount;
-  static constexpr size_t kLookupCount =
+  static constexpr size_t kBaseKeyCount =
       kEcSizeClassBehaviorGroupCount * kBinCount;
+  static constexpr size_t kLookupCount = 3 * kBaseKeyCount;
   static constexpr uint8_t kInvalidOpenIndex =
       std::numeric_limits<uint8_t>::max();
 
@@ -99,6 +114,7 @@ class EcSizeClassBuilderT {
     }
     void pop_front() {
       assert(count != 0);
+      records[head] = Record{};
       head = (head + 1) % records.size();
       --count;
     }
@@ -295,18 +311,30 @@ class EcSizeClassBuilderT {
   // record.  If the pending ring is full, the fourth object remains consumed
   // in its open group and the caller receives kPendingQueueFull; it can retry
   // flush() after committing the pending front.
+  void set_fine_ec_budget(design2::FineEcBudget *budget) {
+    fine_budget_ = budget;
+  }
+
   EcBatchStatus add_object(const void *object, size_t size,
-                           uint64_t *segment_addr_out,
-                           uint32_t behavior_group) {
+                            uint64_t *segment_addr_out,
+                            uint32_t behavior_group, Granularity granularity,
+                            size_t max_size = kEcSizeClassMaxSlotSize) {
     if (object == nullptr || size == 0 ||
         size > std::numeric_limits<uint32_t>::max() ||
         behavior_group >= kEcSizeClassBehaviorGroupCount) {
       return EcBatchStatus::kInvalidArgument;
     }
     uint32_t bin = 0;
-    if (!request_bin(size, &bin)) return EcBatchStatus::kObjectTooLarge;
+    if (size > max_size || !request_bin(size, &bin))
+      return EcBatchStatus::kObjectTooLarge;
     last_behavior_group_ = behavior_group;
-    const size_t index = lookup_index(behavior_group, bin);
+    const size_t member_stride = ::starfish::allocator::get_bin_size(bin);
+    const bool packed = kSupportsPacking &&
+                        granularity == Granularity::CoarsePacked &&
+                        member_stride <= kEcSizeClassMaxSlotSize / 2;
+    const bool fine = granularity == Granularity::Fine;
+    const size_t index = lookup_index(behavior_group, bin) +
+        (packed ? 2 * kBaseKeyCount : fine ? kBaseKeyCount : 0);
     OpenGroup *current = open_group_for(index);
 
     if (current == nullptr) {
@@ -315,9 +343,25 @@ class EcSizeClassBuilderT {
       }
       profile::evict_breakdown::Scope allocation_scope(
           breakdown_, profile::evict_breakdown::Stage::GroupAllocate);
+      size_t expected_slot_size = member_stride;
       SlotGroupHandle handle;
-      if (manager_ == nullptr ||
-          !manager_->allocate_slot_group(size, &handle)) {
+      bool allocated = false;
+      std::shared_ptr<std::vector<PackedSource>> sources;
+      if constexpr (kSupportsPacking) {
+        if (packed) {
+          expected_slot_size = std::bit_ceil(
+              std::max<size_t>(4096, 2 * member_stride));
+          sources = std::make_shared<std::vector<PackedSource>>();
+          sources->reserve(kEcBatchDataSlots * (expected_slot_size / member_stride));
+          allocated = manager_ != nullptr && manager_->allocate_packed_group(
+              expected_slot_size, member_stride, behavior_group, &handle);
+        }
+      }
+      if (!packed) {
+        allocated = manager_ != nullptr &&
+                    manager_->allocate_slot_group(size, &handle);
+      }
+      if (!allocated) {
         ++group_alloc_fail_;
         return EcBatchStatus::kManagerRejected;
       }
@@ -327,8 +371,6 @@ class EcSizeClassBuilderT {
       // manager that hands back a different stride: combining it with
       // this key would violate the no-mixed-size-group invariant, and a
       // sender record assumes the staging and remote strides match.
-      const size_t expected_slot_size =
-          ::starfish::allocator::get_bin_size(bin);
       if (handle.slot_size != expected_slot_size ||
           handle.slot_size > kEcSizeClassMaxSlotSize || handle.slot_size == 0) {
         (void)manager_->mark_dead_group(handle.id);
@@ -354,6 +396,39 @@ class EcSizeClassBuilderT {
       }
       current->handle = handle;
       current->staging = slot;
+      current->member_stride = member_stride;
+      current->fine = fine;
+      current->packed = std::move(sources);
+      if (packed) {
+        for (auto *data : slot.data) std::memset(data, 0, slot.slot_size);
+      }
+    }
+
+    if constexpr (kSupportsPacking) {
+      if (packed) {
+        const size_t per_shard = current->handle.slot_size / current->member_stride;
+        const size_t capacity = kEcBatchDataSlots * per_shard;
+        const size_t ordinal = current->staged_count;
+        if (ordinal >= capacity) return EcBatchStatus::kGroupFull;
+        uint64_t addr = ::starfish::allocator::remote::InvalidRemoteAddr;
+        if (!manager_->reserve_packed_slot(current->handle.id, ordinal, size,
+                                            &addr)) {
+          return EcBatchStatus::kInvalidArgument;
+        }
+        const auto shard = ordinal / per_shard;
+        const auto offset = (ordinal % per_shard) * current->member_stride;
+        auto *dst = static_cast<uint8_t *>(current->staging.data[shard]);
+        {
+          profile::evict_breakdown::Scope copy_scope(
+              breakdown_, profile::evict_breakdown::Stage::CopyPad);
+          std::memcpy(dst + offset, object, size);
+        }
+        current->packed->push_back({object, static_cast<uint32_t>(size)});
+        current->live_mask |= static_cast<uint8_t>(1u << shard);
+        if (segment_addr_out != nullptr) *segment_addr_out = addr;
+        if (++current->staged_count == capacity) return seal_locked(index, true);
+        return EcBatchStatus::kOk;
+      }
     }
 
     if (current->staged_count >= kEcBatchDataSlots) {
@@ -387,6 +462,12 @@ class EcSizeClassBuilderT {
       return seal_locked(index, true);
     }
     return EcBatchStatus::kOk;
+  }
+
+  EcBatchStatus add_object(const void *object, size_t size,
+                            uint64_t *segment_addr_out, uint32_t behavior_group) {
+    return add_object(object, size, segment_addr_out, behavior_group,
+                      Granularity::SizeClassPacked, kEcBatchStagingMaxSlotSize);
   }
 
   EcBatchStatus add_object(const void *object, size_t size,
@@ -477,7 +558,7 @@ class EcSizeClassBuilderT {
       record.live_count = static_cast<uint8_t>(
           __builtin_popcount(static_cast<unsigned>(current->live_mask)));
       record.slot_size = current->handle.slot_size;
-      record.behavior_group = static_cast<uint32_t>(index / kBinCount);
+      record.behavior_group = static_cast<uint32_t>((index % kBaseKeyCount) / kBinCount);
       record.staging = current->staging;
       record.split_object = false;
       record.size_class_staging = true;
@@ -485,6 +566,7 @@ class EcSizeClassBuilderT {
         record.objects[i] = current->objects[i];
         record.object_sizes[i] = current->object_sizes[i];
       }
+      record.packed_objects = current->packed;
       fn(record);
       abandon_locked(index);
       ++dropped;
@@ -502,7 +584,7 @@ class EcSizeClassBuilderT {
     profile::evict_breakdown::Scope seal_scope(
         breakdown_, profile::evict_breakdown::Stage::SealQueue);
 
-    {
+    if (!current->packed) {
       profile::evict_breakdown::Scope pad_scope(
           breakdown_, profile::evict_breakdown::Stage::CopyPad);
       for (size_t i = current->staged_count; i < kEcBatchDataSlots; ++i) {
@@ -522,6 +604,8 @@ class EcSizeClassBuilderT {
     {
       profile::evict_breakdown::Scope encode_scope(
           breakdown_, profile::evict_breakdown::Stage::Encode);
+      design2::FineEcBudget::EncodeCharge charge(
+          current->fine ? fine_budget_ : nullptr);
       encoded = small_object_stripe_encode_shards(data_shards, parity_shards,
                                                   current->handle.slot_size, 0);
     }
@@ -529,9 +613,17 @@ class EcSizeClassBuilderT {
       abandon_locked(index);
       return EcBatchStatus::kEncodeRejected;
     }
-    if (!manager_->seal_slot_group(current->handle.id, current->live_mask,
-                                   current->object_sizes,
-                                   static_cast<uint32_t>(index / kBinCount))) {
+    const auto key = index % kBaseKeyCount;
+    const auto behavior_group = static_cast<uint32_t>(key / kBinCount);
+    bool sealed = false;
+    if constexpr (kSupportsPacking) {
+      if (current->packed) sealed = manager_->seal_packed_group(current->handle.id);
+    }
+    if (!current->packed) {
+      sealed = manager_->seal_slot_group(current->handle.id, current->live_mask,
+                                         current->object_sizes, behavior_group);
+    }
+    if (!sealed) {
       abandon_locked(index);
       return EcBatchStatus::kSealRejected;
     }
@@ -553,7 +645,8 @@ class EcSizeClassBuilderT {
     record.staging = current->staging;
     record.sequence = next_sequence_++;
     record.automatic = automatic;
-    record.behavior_group = static_cast<uint32_t>(index / kBinCount);
+    record.behavior_group = behavior_group;
+    record.packed_objects = current->packed;
     record.split_object = false;
     record.size_class_staging = true;
     pending_.push_back(record);
@@ -562,7 +655,7 @@ class EcSizeClassBuilderT {
     ++sealed_by_behavior_group_[record.behavior_group];
     const uint32_t bin = static_cast<uint32_t>(index % kBinCount);
     ++sealed_by_bin_[bin];
-    ++sealed_by_key_[index];
+    ++sealed_by_key_[key];
     if (automatic) {
       ++automatic_seal_count_;
     } else {
@@ -588,6 +681,7 @@ class EcSizeClassBuilderT {
   Pool *pool_ = nullptr;
   size_t owner_ = 0;
   profile::evict_breakdown::Worker *breakdown_ = nullptr;
+  design2::FineEcBudget *fine_budget_ = nullptr;
   size_t pending_capacity_ = kEcSizeClassPendingQueueDefaultDepth;
   // Fixed bounded storage: no group-open allocation on the hot path.  The
   // lookup array is separate so only the selected bin/behavior slot is live;
@@ -601,7 +695,7 @@ class EcSizeClassBuilderT {
   std::array<uint64_t, kEcSizeClassBehaviorGroupCount>
       sealed_by_behavior_group_{};
   std::array<uint64_t, kBinCount> sealed_by_bin_{};
-  std::array<uint64_t, kLookupCount> sealed_by_key_{};
+  std::array<uint64_t, kBaseKeyCount> sealed_by_key_{};
   uint64_t automatic_seal_count_ = 0;
   uint64_t partial_seal_count_ = 0;
   uint64_t encoded_parity_bytes_ = 0;

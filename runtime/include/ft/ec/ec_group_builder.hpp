@@ -44,6 +44,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
+#include <memory>
 #include <cstring>
 #include <cassert>
 #include <mutex>
@@ -53,6 +55,11 @@
 #include "ft/ec/small_object_stripe_codec.hpp"
 
 namespace starfish::cache::ec_batch {
+
+struct PackedSource {
+  const void *object;
+  uint32_t size;
+};
 
 // The group shape, the staging shape and the codec shape must be the same
 // 4 data + 2 parity / six-segment geometry.
@@ -162,6 +169,9 @@ class EcGroupBuilderT {
     // Whole-object size-class groups use the grow-on-demand registered
     // pool, not the fixed <=4 KiB legacy staging pool.
     bool size_class_staging = false;
+    // Packed members keep their write references until the six-segment
+    // token completes. Only coarse records own an object list.
+    std::shared_ptr<const std::vector<PackedSource>> packed_objects;
     EcGroupSourceMode source_mode = EcGroupSourceMode::kStaging;
     // Direct split data sources/lengths.  objects[0] remains the logical
     // object identity used by completion; these are the four RDMA data

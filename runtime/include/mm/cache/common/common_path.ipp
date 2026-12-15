@@ -233,6 +233,10 @@ inline void ConcurrentArrayCache::mark_dirty(far_obj_t obj) {
   wait_ec_write_source(entry);
   record_non_fast_path_reference(entry, profile::ReferenceKind::Write);
   if (invalidate_retained_backup_for_write(entry, obj.size)) {
+    if (::starfish::behavior_group_runtime::enabled()) {
+      protection_profiles_.note_invalidation(
+          current_behavior_group(entry), reinterpret_cast<uintptr_t>(&entry));
+    }
     return;
   }
   EntryStateBits old_state = entry.load_state();
@@ -260,8 +264,12 @@ inline void ConcurrentArrayCache::release_cache(FarObjectEntry *entry,
                                                 bool dirty) {
   if (dirty) {
     wait_ec_write_source(*entry);
-    invalidate_retained_backup_for_write(
-        *entry, entry->load_state(std::memory_order_relaxed).size);
+    if (invalidate_retained_backup_for_write(
+            *entry, entry->load_state(std::memory_order_relaxed).size) &&
+        ::starfish::behavior_group_runtime::enabled()) {
+      protection_profiles_.note_invalidation(
+          current_behavior_group(*entry), reinterpret_cast<uintptr_t>(entry));
+    }
   }
   for (;;) {
     auto old_state = entry->load_state();

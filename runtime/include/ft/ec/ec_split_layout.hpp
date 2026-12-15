@@ -15,6 +15,7 @@
 
 #include "ft/ec/ec_batch_staging.hpp"
 #include "ft/ec/small_object_stripe_codec.hpp"
+#include "ft/policy/fine_ec_budget.hpp"
 #include "profiling/evict_breakdown.hpp"
 
 namespace starfish::cache::ec_split {
@@ -143,7 +144,8 @@ inline void *data_segment(const ec_batch::EcStagingGroupSlot &scratch,
 // must be a live registered lease; ownership/registration validation remains
 // the responsibility of the pool that issued it.
 inline bool encode(const void *object, size_t bytes,
-                   const ec_batch::EcStagingGroupSlot &scratch) {
+                   const ec_batch::EcStagingGroupSlot &scratch,
+                   design2::FineEcBudget *fine_budget = nullptr) {
   if (!detail::valid_scratch(scratch)) return false;
   if (bytes > kMaxObjectBytes) return false;
   const size_t logical = fragment_size(bytes);
@@ -166,6 +168,7 @@ inline bool encode(const void *object, size_t bytes,
   const void *data[kDataSlots] = {scratch.data[0], scratch.data[1],
                                   scratch.data[2], scratch.data[3]};
   void *parity[kParitySlots] = {scratch.parity[0], scratch.parity[1]};
+  design2::FineEcBudget::EncodeCharge charge(fine_budget);
   return small_object_stripe_encode_shards(data, parity, scratch.slot_size);
 }
 
@@ -176,7 +179,8 @@ inline bool encode(const void *object, size_t bytes,
 inline bool encode_direct(
     const void *data[kDataSlots], size_t bytes,
     const ec_batch::EcStagingGroupSlot &scratch,
-    profile::evict_breakdown::Worker *breakdown = nullptr) {
+    profile::evict_breakdown::Worker *breakdown = nullptr,
+    design2::FineEcBudget *fine_budget = nullptr) {
   if (!detail::valid_scratch(scratch) || bytes == 0 ||
       bytes > scratch.slot_size || bytes > kMaxFragmentBytes) {
     return false;
@@ -187,6 +191,7 @@ inline bool encode_direct(
   void *parity[kParitySlots] = {scratch.parity[0], scratch.parity[1]};
   profile::evict_breakdown::Scope encode_scope(
       breakdown, profile::evict_breakdown::Stage::Encode);
+  design2::FineEcBudget::EncodeCharge charge(fine_budget);
   return small_object_stripe_encode_shards(data, parity, bytes);
 }
 

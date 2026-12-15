@@ -305,6 +305,7 @@ class EcBatchTokenTable {
     entry.pending = 0;
     entry.acked = 0;
     entry.failed = 0;
+    entry.record.packed_objects.reset();
     const size_t owner = entry.owner;
     const size_t local_slot = slot % kEcBatchTokenSlotsPerOwner;
     release_slot(owner, local_slot);

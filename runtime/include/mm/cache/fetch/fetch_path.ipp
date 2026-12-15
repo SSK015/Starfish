@@ -88,6 +88,11 @@ retry:
       scope_diag::set_pending(diag_fibre, reinterpret_cast<uintptr_t>(&entry));
       {
         scope_diag::Guard diag_guard(diag_fibre, scope_diag::RDMA_POST);
+        if (::starfish::behavior_group_runtime::enabled()) {
+          protection_profiles_.note_read_request(
+              current_behavior_group(entry),
+              reinterpret_cast<uintptr_t>(&entry), obj.size);
+        }
         this->post_read_request_with_idx(obj, client_idx, sync_batch_eligible);
         scope_diag::posted(diag_fibre);
       }
@@ -181,6 +186,10 @@ retry:
       goto retry;
     }
     if (invalidate_retained_backup_for_write(entry, obj.size)) {
+      if (::starfish::behavior_group_runtime::enabled()) {
+        protection_profiles_.note_invalidation(
+            current_behavior_group(entry), reinterpret_cast<uintptr_t>(&entry));
+      }
       old_state = entry.load_state(std::memory_order::relaxed);
       // The helper released the move lock before returning. A Resident
       // transition or another owner may now hold it; revalidate the
@@ -287,6 +296,11 @@ retry:
       scope_diag::set_pending(diag_fibre, reinterpret_cast<uintptr_t>(&entry));
       {
         scope_diag::Guard diag_guard(diag_fibre, scope_diag::RDMA_POST);
+        if (::starfish::behavior_group_runtime::enabled()) {
+          protection_profiles_.note_read_request(
+              current_behavior_group(entry),
+              reinterpret_cast<uintptr_t>(&entry), obj.size);
+        }
         this->post_read_request_with_idx(obj, client_idx, sync_batch_eligible);
         scope_diag::posted(diag_fibre);
       }

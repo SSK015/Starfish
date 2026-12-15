@@ -1,6 +1,18 @@
 #pragma once
 
+#include <array>
+
+#include "mm/placement/behavior_group_runtime.hpp"
+
 namespace starfish::cache {
+
+inline bool sample_protection_profile_demand(profile::ReferenceKind kind) {
+  // One independent 1/64 stream per event kind. The inverse weight keeps the
+  // sampled demand denominator comparable with exact remote-read requests.
+  thread_local std::array<std::uint32_t, 2> counters{};
+  const auto index = kind == profile::ReferenceKind::Write ? 1u : 0u;
+  return (counters[index]++ & 63u) == 0;
+}
 
 inline bool ConcurrentArrayCache::full_population_frequency_stats_enabled() {
   return hybrid_profiling_enabled() &&
@@ -287,6 +299,13 @@ inline void ConcurrentArrayCache::record_reference_access(
 
 inline void ConcurrentArrayCache::record_local_fast_path_reference(
     const FarObjectEntry &entry, profile::ReferenceKind kind) const {
+  if (::starfish::behavior_group_runtime::enabled() &&
+      sample_protection_profile_demand(kind)) {
+    const auto state = entry.load_state(std::memory_order_relaxed);
+    const_cast<ConcurrentArrayCache *>(this)->protection_profiles_.note_demand(
+        current_behavior_group(entry), reinterpret_cast<uintptr_t>(&entry),
+        state.size, kind == profile::ReferenceKind::Write, 64);
+  }
   const_cast<ConcurrentArrayCache *>(this)->record_resident_profile_reference(
       entry, kind);
   if (!hybrid_profiling_enabled()) {
@@ -300,6 +319,13 @@ inline void ConcurrentArrayCache::record_local_fast_path_reference(
 
 inline void ConcurrentArrayCache::record_non_fast_path_reference(
     const FarObjectEntry &entry, profile::ReferenceKind kind) const {
+  if (::starfish::behavior_group_runtime::enabled() &&
+      sample_protection_profile_demand(kind)) {
+    const auto state = entry.load_state(std::memory_order_relaxed);
+    const_cast<ConcurrentArrayCache *>(this)->protection_profiles_.note_demand(
+        current_behavior_group(entry), reinterpret_cast<uintptr_t>(&entry),
+        state.size, kind == profile::ReferenceKind::Write, 64);
+  }
   const_cast<ConcurrentArrayCache *>(this)->record_resident_profile_reference(
       entry, kind);
   record_reference_access(entry, kind, 1);
@@ -307,6 +333,13 @@ inline void ConcurrentArrayCache::record_non_fast_path_reference(
 
 inline void ConcurrentArrayCache::record_local_fast_path_access(
     const FarObjectEntry &entry, profile::ReferenceKind kind) const {
+  if (::starfish::behavior_group_runtime::enabled() &&
+      sample_protection_profile_demand(kind)) {
+    const auto state = entry.load_state(std::memory_order_relaxed);
+    const_cast<ConcurrentArrayCache *>(this)->protection_profiles_.note_demand(
+        current_behavior_group(entry), reinterpret_cast<uintptr_t>(&entry),
+        state.size, kind == profile::ReferenceKind::Write, 64);
+  }
   const_cast<ConcurrentArrayCache *>(this)->record_resident_profile_reference(
       entry, kind);
   if (!hybrid_profiling_enabled()) {
@@ -324,6 +357,13 @@ inline void ConcurrentArrayCache::record_local_fast_path_access(
 
 inline void ConcurrentArrayCache::record_non_fast_path_access(
     const FarObjectEntry &entry, profile::ReferenceKind kind) const {
+  if (::starfish::behavior_group_runtime::enabled() &&
+      sample_protection_profile_demand(kind)) {
+    const auto state = entry.load_state(std::memory_order_relaxed);
+    const_cast<ConcurrentArrayCache *>(this)->protection_profiles_.note_demand(
+        current_behavior_group(entry), reinterpret_cast<uintptr_t>(&entry),
+        state.size, kind == profile::ReferenceKind::Write, 64);
+  }
   const_cast<ConcurrentArrayCache *>(this)->record_resident_profile_reference(
       entry, kind);
   if (hybrid_profile_object_access_enabled()) {

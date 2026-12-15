@@ -217,21 +217,24 @@ inline bool ConcurrentArrayCache::ec_recovery_group_view(
   // EC-split uses the data-0 address as the remote identity of the whole
   // large object.  Its logical size is retained in the entry metadata, so
   // the READs below use fragment_size(byte_count) while publication still
-  // reports byte_count to the ordinary completion path.  Keep this branch
-  // before the small-object cutoff: ft_small_object() intentionally rejects
-  // the objects that use split placement.
-  const bool split_object = byte_count != 0 &&
-                            ec_batch_uses_split(byte_count) &&
-                            stripe_manager.slot_group_is_split(remote_addr);
-  if (!split_object && (byte_count == 0 || ec_batch_uses_split(byte_count))) {
-    return false;  // flat / large object path: not recoverable
+  // reports byte_count to the ordinary completion path. The same object
+  // size can also use a whole-object group under behavior-guided protection.
+  const bool split_object = stripe_manager.slot_group_is_split(remote_addr);
+  if (byte_count == 0 ||
+      (!config.behavior_group && !split_object &&
+       ec_batch_uses_split(byte_count))) {
+    return false;
   }
 
   SmallObjectStripeManager::SlotLayout layout;
   if (!stripe_manager.get_slot_layout(remote_addr, &layout)) return false;
   const uint8_t own_shard = layout.data_shard_idx;
   if (own_shard >= kStripeCodecDataShards) return false;
-  if (layout.slot_size == 0) return false;
+  if (layout.slot_size == 0 ||
+      (layout.packed_object_size != 0 &&
+       layout.packed_object_size != byte_count)) {
+    return false;
+  }
 
   uint32_t fragment_bytes = byte_count;
   if (split_object) {
@@ -263,9 +266,18 @@ inline bool ConcurrentArrayCache::ec_recovery_group_view(
   if (!stripe_manager.get_slot_group_layout(group_id, &view.group)) {
     return false;  // the group is free again: nothing to rebuild from
   }
-  if (view.group.segments[own_shard].shard_idx != own_shard ||
-      view.group.segments[own_shard].addr != remote_addr) {
-    return false;  // the entry does not point at its own data segment
+  const auto &own_segment = view.group.segments[own_shard];
+  if (own_segment.shard_idx != own_shard) return false;
+  if (remote_addr < own_segment.addr) return false;
+  const uint64_t object_offset = remote_addr - own_segment.addr;
+  if (object_offset != 0 &&
+      (split_object || layout.packed_object_size == 0 ||
+       layout.data_addr != remote_addr)) {
+    return false;
+  }
+  if (object_offset > own_segment.slot_size ||
+      fragment_bytes > own_segment.slot_size - object_offset) {
+    return false;
   }
   if (split_object && (view.group.segments[0].shard_idx != 0 ||
                        view.group.segments[0].addr != remote_addr)) {
@@ -288,9 +300,16 @@ inline bool ConcurrentArrayCache::ec_recovery_group_view(
   uint32_t endpoints[ec_read_recovery::kEcReadSegmentCount];
   for (size_t segment = 0; segment < ec_read_recovery::kEcReadSegmentCount;
        segment++) {
-    const auto &seg = view.group.segments[segment];
-    const uint32_t required_bytes = split_object ? fragment_bytes : byte_count;
-    if (seg.slot_size < required_bytes) return false;
+    auto &seg = view.group.segments[segment];
+    if (object_offset > seg.slot_size ||
+        fragment_bytes > seg.slot_size - object_offset) {
+      return false;
+    }
+    // Reed-Solomon codes each byte position independently. The healthy
+    // read uses the object's address; recovery reads only the matching
+    // byte range from each survivor, even for a packed shard.
+    seg.addr += object_offset;
+    seg.slot_size -= static_cast<uint32_t>(object_offset);
     // The group's segment attribution and the address mapping must agree
     // (the same invariant the group write path asserts before posting).
     if (config.map_remote_addr(seg.addr).first != seg.endpoint_idx) {
@@ -435,7 +454,8 @@ ConcurrentArrayCache::post_ec_degraded_read_entry(FarObjectEntry *entry,
   // The successful pin acquired the published state; use its matching client
   // for both the context owner and RDMA submissions, not that stale argument.
   if (ec_split::direct_read_enabled() &&
-      ec_batch_uses_split(entry->load_state(std::memory_order_relaxed).size)) {
+      ec_remote_is_split(entry->remote_addr(),
+                         entry->load_state(std::memory_order_relaxed).size)) {
     client_idx = entry->get_client_idx();
   }
   void *local_addr = entry->local_addr();
@@ -525,9 +545,11 @@ ConcurrentArrayCache::post_ec_degraded_read_entry(FarObjectEntry *entry,
   const auto storage_mode =
       direct_split_read ? ec_read_recovery::EcReadStorageMode::kDirectSplit
                         : ec_read_recovery::EcReadStorageMode::kScratch;
+  const bool large_scratch =
+      view.split_object || byte_count > ec_read_scratch_pool_.slot_size();
   const bool scratch_pool_valid =
-      direct_split_read || (view.split_object ? ec_split_buffers_.valid()
-                                              : ec_read_scratch_pool_.valid());
+      direct_split_read || (large_scratch ? ec_split_buffers_.valid()
+                                          : ec_read_scratch_pool_.valid());
   if (client == nullptr || !scratch_pool_valid) {
     profile_post_attempt.set_outcome(Outcome::kUnavailable);
     return Result::kUnavailable;
@@ -538,9 +560,9 @@ ConcurrentArrayCache::post_ec_degraded_read_entry(FarObjectEntry *entry,
     {
       EcRecoveryProfile::ScopedTimer timer(
           ec_recovery_profile(), EcRecoveryProfile::Stage::kScratchAcquire);
-      if (view.split_object) {
-        // Split buffers accept the group's padded fragment slot size. The
-        // actual READ length remains the logical fragment extent below.
+      if (large_scratch) {
+        // The variable-size pool handles both split fragments and whole
+        // objects larger than the fixed scratch pool.
         acquired = ec_split_buffers_.acquire(view.group.slot_size, client_idx,
                                              &scratch);
       } else {
@@ -571,7 +593,7 @@ ConcurrentArrayCache::post_ec_degraded_read_entry(FarObjectEntry *entry,
   ec_recovery_profile().note_token_acquire_result(acquired);
   if (!acquired) {
     if (!direct_split_read) {
-      if (view.split_object) {
+      if (large_scratch) {
         (void)ec_split_buffers_.release(scratch);
       } else {
         (void)ec_read_scratch_pool_.release(scratch);
@@ -721,8 +743,8 @@ inline void ConcurrentArrayCache::handle_ec_read_segment_complete(
 inline void ConcurrentArrayCache::finish_ec_read_context(
     uint64_t token_id, const ec_read_recovery::EcReadContextEvent &event) {
   const auto release_scratch =
-      [this](const ec_batch::EcStagingGroupSlot &scratch, bool split_object) {
-        const bool released = split_object
+      [this](const ec_batch::EcStagingGroupSlot &scratch, bool large_scratch) {
+        const bool released = large_scratch
                                   ? ec_split_buffers_.release(scratch)
                                   : ec_read_scratch_pool_.release(scratch);
         if (!released) {
@@ -742,7 +764,9 @@ inline void ConcurrentArrayCache::finish_ec_read_context(
         ec_read_recovery::EcReadStorageMode::kDirectSplit) {
       EcRecoveryProfile::ScopedTimer timer(
           ec_recovery_profile(), EcRecoveryProfile::Stage::kScratchRelease);
-      release_scratch(event.scratch, event.split_payload_bytes != 0);
+      release_scratch(event.scratch,
+                      event.split_payload_bytes != 0 ||
+                      event.profile_byte_count > ec_read_scratch_pool_.slot_size());
     }
     ec_recovery_abandons_.fetch_add(1, std::memory_order_relaxed);
     if (!ec_read_tokens_.release(token_id))
@@ -754,6 +778,8 @@ inline void ConcurrentArrayCache::finish_ec_read_context(
   if (event.kind != ec_read_recovery::EcReadTokenEventKind::kWinner) return;
   ec_read_recovery::EcReadContext *token = event.token;
   const bool split_object = token->split_payload_bytes != 0;
+  const bool large_scratch =
+      split_object || token->byte_count > ec_read_scratch_pool_.slot_size();
   const bool direct_split_read =
       token->storage_mode == ec_read_recovery::EcReadStorageMode::kDirectSplit;
   const uint32_t object_bytes =
@@ -783,7 +809,7 @@ inline void ConcurrentArrayCache::finish_ec_read_context(
           EntryState::FETCHING ||
       owner_entry->local_addr() != dst ||
       owner_entry->remote_addr() != token->remote_addr) {
-    if (!direct_split_read) release_scratch(scratch, split_object);
+    if (!direct_split_read) release_scratch(scratch, large_scratch);
     if (!ec_read_tokens_.release(token_id))
       ERROR("ec_recovery: cannot release obsolete context");
     release_degraded_read_owner(target_block);
@@ -865,7 +891,7 @@ inline void ConcurrentArrayCache::finish_ec_read_context(
   if (!direct_split_read) {
     EcRecoveryProfile::ScopedTimer timer(
         ec_recovery_profile(), EcRecoveryProfile::Stage::kScratchRelease);
-    release_scratch(scratch, split_object);
+    release_scratch(scratch, large_scratch);
   }
   if (rebuilt &&
       owner_entry->load_state(std::memory_order_acquire).state ==
@@ -1112,10 +1138,7 @@ inline bool ConcurrentArrayCache::ec_recovery_assist_wait(
     // The manager bit is sufficient to identify this path; do not require
     // a dead endpoint here.  The post attempt itself rechecks liveness and
     // the assist below polls all endpoint CQs on every retry.
-    const bool split_object =
-        object_bytes != 0 && ec_batch_uses_split(object_bytes) &&
-        remote_allocator.small_object_stripe_manager().slot_group_is_split(
-            remote_addr);
+    const bool split_object = ec_remote_is_split(remote_addr, object_bytes);
     if (split_object) recovery_needed = true;
   }
   if (!recovery_needed) return false;
@@ -1128,10 +1151,7 @@ inline bool ConcurrentArrayCache::ec_recovery_assist_wait(
     // behavior remains the legacy dead-endpoint fallback.
     const uint32_t object_bytes = static_cast<uint32_t>(
         entry->load_state(std::memory_order_relaxed).size);
-    const bool split_object =
-        object_bytes != 0 && ec_batch_uses_split(object_bytes) &&
-        remote_allocator.small_object_stripe_manager().slot_group_is_split(
-            remote_addr);
+    const bool split_object = ec_remote_is_split(remote_addr, object_bytes);
     if (!split_object) return false;
   }
   ec_recovery_wait_assists_.fetch_add(1, std::memory_order_relaxed);

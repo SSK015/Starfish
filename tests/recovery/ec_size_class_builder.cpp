@@ -8,7 +8,9 @@
 #undef NDEBUG
 #endif
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -304,6 +306,107 @@ void run_hole_case(Checks &checks, SmallObjectStripeManager &manager,
                "partial group commits and retires cleanly");
 }
 
+using EcGranularity =
+    starfish::cache::design2::behavior_group::EcGranularity;
+
+void run_granularity_case(Checks &checks, SmallObjectStripeManager &manager,
+                          BufferPools &pools, size_t requested,
+                          uint32_t behavior, size_t owner,
+                          EcGranularity granularity, bool expect_packed) {
+  const size_t member_stride =
+      ::starfish::allocator::get_bin_size(bin_for_size(requested));
+  std::array<std::vector<uint8_t>, 2> objects;
+  for (size_t i = 0; i < objects.size(); ++i) {
+    objects[i].resize(requested);
+    std::memset(objects[i].data(), static_cast<int>(0x31 + i),
+                objects[i].size());
+  }
+
+  EcSizeClassBuilder builder(&manager, &pools, owner);
+  checks.check(builder.valid(), "granularity builder is valid");
+  std::array<uint64_t, 2> addresses{};
+  for (size_t i = 0; i < objects.size(); ++i) {
+    checks.check(builder.add_object(objects[i].data(), objects[i].size(),
+                                    &addresses[i], behavior, granularity) ==
+                     EcBatchStatus::kOk,
+                 "granularity route stages object");
+  }
+  checks.check(builder.flush() == EcBatchStatus::kOk,
+               "granularity route seals partial group");
+
+  EcSizeClassBuilder::SealedGroup record;
+  const bool has_record = builder.peek_pending(&record);
+  checks.check(has_record, "granularity record is pending");
+  if (!has_record) {
+    (void)builder.drop_partial();
+    return;
+  }
+  checks.equal(record.behavior_group, behavior,
+               "granularity record preserves behavior key");
+  checks.equal(record.slot_size,
+               static_cast<uint32_t>(expect_packed
+                                         ? std::bit_ceil(std::max<size_t>(
+                                               4096, 2 * member_stride))
+                                         : member_stride),
+               "granularity uses its physical fragment stride");
+  checks.check((record.packed_objects != nullptr) == expect_packed,
+               "packed source list matches physical layout mode");
+
+  bool contents_ok = true;
+  if (expect_packed && record.packed_objects == nullptr) {
+    (void)cleanup_group(manager, builder, record);
+    return;
+  }
+  if (expect_packed) {
+    checks.equal(record.packed_objects->size(), size_t{2},
+                 "packed record retains every member source");
+    checks.check(record.packed_objects->at(0).object == objects[0].data() &&
+                     record.packed_objects->at(1).object == objects[1].data() &&
+                     record.packed_objects->at(0).size == requested &&
+                     record.packed_objects->at(1).size == requested,
+                 "packed record preserves exact object identities and sizes");
+    checks.check(record.group.segments[0].addr == addresses[0],
+                 "first packed member starts at data-fragment base");
+    checks.equal(addresses[1] - addresses[0],
+                 static_cast<uint64_t>(member_stride),
+                 "second packed member occupies a real adjacent subslot");
+    checks.equal(record.live_mask, uint8_t{0x1},
+                 "two packed members occupy one live data shard");
+    const auto *data = static_cast<const uint8_t *>(record.staging.data[0]);
+    for (size_t i = 0; i < objects[0].size(); ++i)
+      if (data[i] != objects[0][i]) contents_ok = false;
+    for (size_t i = objects[0].size(); i < member_stride; ++i)
+      if (data[i] != 0) contents_ok = false;
+    for (size_t i = 0; i < objects[1].size(); ++i)
+      if (data[member_stride + i] != objects[1][i]) contents_ok = false;
+    for (size_t i = objects[1].size(); i < member_stride; ++i)
+      if (data[member_stride + i] != 0) contents_ok = false;
+  } else {
+    checks.check(record.packed_objects == nullptr,
+                 "ordinary slot layout has no packed source list");
+    checks.check(addresses[0] == record.group.segments[0].addr &&
+                     addresses[1] == record.group.segments[1].addr,
+                 "ordinary objects retain one data shard each");
+    checks.equal(record.live_mask, uint8_t{0x3},
+                 "ordinary layout records two live data shards");
+    for (size_t shard = 0; shard < objects.size(); ++shard) {
+      const auto *data =
+          static_cast<const uint8_t *>(record.staging.data[shard]);
+      for (size_t i = 0; i < objects[shard].size(); ++i)
+        if (data[i] != objects[shard][i]) contents_ok = false;
+      for (size_t i = objects[shard].size(); i < member_stride; ++i)
+        if (data[i] != 0) contents_ok = false;
+    }
+  }
+  checks.check(contents_ok,
+               "physical data fragments contain payloads and zero padding");
+  const auto encoded = copy_record_shards(record);
+  checks.check(recover_all_single_and_double_losses(encoded, record.slot_size),
+               "physical layout survives every single/double shard loss");
+  checks.check(cleanup_group(manager, builder, record),
+               "granularity group releases after completion");
+}
+
 void run_backpressure_case(Checks &checks, SmallObjectStripeManager &manager,
                            BufferPools &pools) {
   std::array<uint8_t, 128> object{};
@@ -349,7 +452,7 @@ void run_backpressure_case(Checks &checks, SmallObjectStripeManager &manager,
 void run_rejection_case(Checks &checks, SmallObjectStripeManager &manager,
                         BufferPools &pools) {
   EcSizeClassBuilder builder(&manager, &pools, 99);
-  std::array<uint8_t, 4097> large{};
+  std::array<uint8_t, 65537> large{};
   std::array<uint8_t, 64> small{};
   checks.check(builder.add_object(nullptr, small.size(), nullptr, 0) ==
                    EcBatchStatus::kInvalidArgument,
@@ -357,9 +460,13 @@ void run_rejection_case(Checks &checks, SmallObjectStripeManager &manager,
   checks.check(builder.add_object(small.data(), 0, nullptr, 0) ==
                    EcBatchStatus::kInvalidArgument,
                "zero-sized object is rejected");
-  checks.check(builder.add_object(large.data(), large.size(), nullptr, 0) ==
+  checks.check(builder.add_object(large.data(), 4097, nullptr, 0) ==
                    EcBatchStatus::kObjectTooLarge,
-               "object above 4096 remains on split path");
+               "legacy size-class route retains the 4 KiB cutoff");
+  checks.check(builder.add_object(large.data(), large.size(), nullptr, 0,
+                                  EcGranularity::SizeClassPacked) ==
+                   EcBatchStatus::kObjectTooLarge,
+               "adaptive route rejects objects above the 64 KiB ceiling");
   checks.check(builder.add_object(small.data(), small.size(), nullptr, 6) ==
                    EcBatchStatus::kInvalidArgument,
                "invalid behavior key is rejected");
@@ -446,6 +553,16 @@ int run() {
                   static_cast<uint32_t>(requested == 4096 ? 5 : 2),
                   requested + 1);
   }
+  run_granularity_case(checks, manager, pools, 777, 2, 701,
+                       EcGranularity::CoarsePacked, true);
+  run_granularity_case(checks, manager, pools, 4096, 2, 702,
+                       EcGranularity::CoarsePacked, true);
+  run_granularity_case(checks, manager, pools, 32768, 2, 703,
+                       EcGranularity::CoarsePacked, true);
+  run_granularity_case(checks, manager, pools, 777, 3, 704,
+                       EcGranularity::Fine, false);
+  run_granularity_case(checks, manager, pools, 65536, 3, 705,
+                       EcGranularity::CoarsePacked, false);
   run_hole_case(checks, manager, pools);
   run_backpressure_case(checks, manager, pools);
   run_rejection_case(checks, manager, pools);

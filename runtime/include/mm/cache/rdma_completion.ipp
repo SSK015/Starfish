@@ -220,6 +220,11 @@ retry:
             }
           }
           entry.set_remote_invalid();
+          if (::starfish::behavior_group_runtime::enabled()) {
+            protection_profiles_.note_invalidation(
+                current_behavior_group(entry),
+                reinterpret_cast<uintptr_t>(&entry));
+          }
           remote_allocator.deallocate(old_remote);
           profile::count_excl_interrupted_evict_free(obj.size);
         }
@@ -389,6 +394,10 @@ retry:
     // allocator has stopped seeing the failed slot.
     if (old_remote != FarObjectEntry::RemoteAddrInvalid48) {
       entry.set_remote_invalid();
+      if (::starfish::behavior_group_runtime::enabled()) {
+        protection_profiles_.note_invalidation(
+            current_behavior_group(entry), reinterpret_cast<uintptr_t>(&entry));
+      }
       remote_allocator.deallocate(old_remote);
     }
     auto published_state = cleanup_state;
@@ -621,10 +630,19 @@ retry:
     if (!retain_backup) {
       update_remote_backup_reservation(entry, false, obj.size);
       entry.set_remote_invalid();
+      if (::starfish::behavior_group_runtime::enabled()) {
+        protection_profiles_.note_invalidation(
+            current_behavior_group(entry), reinterpret_cast<uintptr_t>(&entry));
+      }
     }
 
     if (!source_is_recompute) {
       six_commit_fetch(entry, local_ptr, obj.size);
+      if (::starfish::behavior_group_runtime::enabled()) {
+        protection_profiles_.note_fetch(
+            current_behavior_group(entry), reinterpret_cast<uintptr_t>(&entry),
+            obj.size);
+      }
     }
     auto new_state = lock_state;
     new_state.invalid = 0;
@@ -678,6 +696,11 @@ retry:
     auto new_state = old_state;
     new_state.state = LOCAL;
     if (!entry.cas_state_weak(old_state, new_state)) goto retry;
+    if (!source_is_recompute && ::starfish::behavior_group_runtime::enabled()) {
+      protection_profiles_.note_fetch(
+          current_behavior_group(entry), reinterpret_cast<uintptr_t>(&entry),
+          obj.size);
+    }
   }
 }
 

@@ -141,6 +141,22 @@ constexpr ProtectionDecision choose_protection(
   return decision;
 }
 
+// The eviction path can choose among EC backends now. It can enable the
+// replication predicate once a replica has a full write/read/reclaim path.
+constexpr ProtectionDecision choose_ec_protection(
+    ProtectionPredicates predicates, bool fine_cpu_available,
+    bool whole_object_fits) noexcept {
+  predicates.replication_budget_slack = false;
+  auto decision = choose_protection(predicates);
+  if (decision.ec_granularity == EcGranularity::Fine && !fine_cpu_available) {
+    decision.ec_granularity = EcGranularity::CoarsePacked;
+  }
+  if (!whole_object_fits) {
+    decision.object_layout = ObjectLayout::Split;
+  }
+  return decision;
+}
+
 constexpr bool valid_decision(const ProtectionDecision &decision) noexcept {
   if (!valid_protection_method(decision.method) ||
       !valid_ec_granularity(decision.ec_granularity) ||

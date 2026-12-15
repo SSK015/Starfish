@@ -101,6 +101,56 @@ bool find_reused_group(
   return false;
 }
 
+void test_packed_members(SmallObjectStripeManager &manager, Checks &checks) {
+  constexpr uint32_t kShardBytes = 4096;
+  constexpr uint32_t kStride = 1024;
+  SmallObjectStripeManager::SlotGroupHandle packed;
+  const bool allocated =
+      manager.allocate_packed_group(kShardBytes, kStride, 4, &packed);
+  checks.check(allocated, "allocate packed group");
+  if (!allocated) return;
+
+  uint64_t first = 0, interior = 0, other_shard = 0;
+  checks.check(manager.reserve_packed_slot(packed.id, 0, 777, &first) &&
+                   manager.reserve_packed_slot(packed.id, 1, 721, &interior) &&
+                   manager.reserve_packed_slot(packed.id, 4, 613, &other_shard),
+               "reserve independent members across two data shards");
+  checks.check(first == packed.segments[0].addr &&
+                   interior == first + kStride &&
+                   other_shard == packed.segments[1].addr,
+               "packed members get direct RDMA byte addresses");
+  SmallObjectStripeManager::SlotLayout layout{};
+  checks.check(!manager.get_slot_layout(interior, &layout),
+               "unsealed member is not readable");
+  checks.check(manager.seal_packed_group(packed.id), "seal packed group");
+  checks.check(manager.get_slot_layout(interior, &layout) &&
+                   layout.data_addr == interior &&
+                   layout.slot_size == kShardBytes &&
+                   layout.packed_object_size == 721 &&
+                   layout.parity_addr[0] == packed.segments[4].addr + kStride,
+               "reverse map resolves exact object and parity slice");
+  uint32_t count = 0;
+  checks.check(manager.get_slot_group_object_count(packed.id, &count) &&
+                   count == 3,
+               "group reports all three logical members");
+
+  checks.check(manager.release_group_object(interior, &count) ==
+                   GroupRelease::kGroupReleaseObjectReleased &&
+                   count == 2 &&
+                   !manager.get_slot_layout(interior, nullptr) &&
+                   !manager.slot_group_addr_is_settled(interior) &&
+                   manager.get_slot_layout(first, nullptr),
+               "freeing a packed member retains its neighboring object");
+  checks.check(manager.release_group_object(first, &count) ==
+                   GroupRelease::kGroupReleaseObjectReleased &&
+                   count == 1 && manager.get_slot_layout(other_shard, nullptr),
+               "an empty data shard leaves the rest of its group live");
+  checks.check(manager.release_group_object(other_shard, &count) ==
+                   GroupRelease::kGroupReleaseGroupReleased &&
+                   count == 0 && manager.slot_group_addr_is_settled(interior),
+               "last packed member retires the whole group");
+}
+
 int run() {
   Checks checks;
   checks.check(configure_remote_fixture(), "ec_batch fixture configured");
@@ -231,6 +281,8 @@ int run() {
     checks.check(!manager.slot_group_is_split(reused.segments[0].addr),
                  "ordinary group remains non-split after release");
   }
+
+  test_packed_members(manager, checks);
 
   std::printf("EC_SPLIT_MANAGER checks=%d failures=%d\n", checks.count,
               checks.failures);

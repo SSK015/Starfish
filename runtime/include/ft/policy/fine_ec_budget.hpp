@@ -1,0 +1,155 @@
+#pragma once
+
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <ctime>
+#include <limits>
+#include <mutex>
+
+namespace starfish::cache::design2 {
+
+// Shared 10%-of-application-CPU budget for Fine EC. Admission is a read-only
+// check. Encode guards reserve a bounded in-flight set before measuring thread
+// CPU time, so concurrent workers cannot all spend a stale allowance.
+// A group already staged as Fine waits for its turn and is never rejected;
+// later groups see the reservation/debt and select Coarse instead.
+class FineEcBudget {
+ public:
+  using Clock = std::chrono::steady_clock;
+  using Duration = std::chrono::nanoseconds;
+  static constexpr auto kBurstWindow = std::chrono::milliseconds(20);
+  static constexpr auto kResumeCredit = kBurstWindow / 4;
+
+  explicit FineEcBudget(std::size_t application_workers)
+      : workers_(std::max<std::size_t>(application_workers, 1)),
+        max_concurrent_encoders_(std::max<std::size_t>(1, workers_ / 10)) {}
+
+  bool allows_fine(Clock::time_point now = Clock::now()) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return in_flight_encoders_ < max_concurrent_encoders_ &&
+           now >= resume_after_ && now > charged_until_;
+  }
+
+  // Direct accounting hook retained for deterministic budget tests and
+  // callers that already have a measured CPU interval.
+  void charge(Duration cpu_time, Clock::time_point now = Clock::now()) {
+    if (cpu_time <= Duration::zero()) return;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      charge_locked(cpu_time, now);
+    }
+    condition_.notify_all();
+  }
+
+  class EncodeCharge {
+   public:
+    explicit EncodeCharge(FineEcBudget *budget) : budget_(budget) {
+      if (!budget_) return;
+      budget_->begin_encoding();
+      start_ = thread_cpu_time();
+    }
+
+    EncodeCharge(const EncodeCharge &) = delete;
+    EncodeCharge &operator=(const EncodeCharge &) = delete;
+
+    ~EncodeCharge() {
+      if (!budget_) return;
+      const auto end = thread_cpu_time();
+      const auto cpu_time =
+          start_ >= Duration::zero() && end > start_ ? end - start_
+                                                     : Duration::zero();
+      budget_->finish_encoding(cpu_time);
+    }
+
+   private:
+    FineEcBudget *budget_;
+    Duration start_{};
+
+    static Duration thread_cpu_time() {
+      timespec time{};
+      if (::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time) != 0)
+        return Duration{-1};
+      return std::chrono::seconds(time.tv_sec) + Duration(time.tv_nsec);
+    }
+  };
+
+ private:
+  void begin_encoding() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    for (;;) {
+      const auto now = Clock::now();
+      if (in_flight_encoders_ < max_concurrent_encoders_ &&
+          now >= resume_after_ && now > charged_until_) {
+        ++in_flight_encoders_;
+        return;
+      }
+      if (in_flight_encoders_ >= max_concurrent_encoders_) {
+        condition_.wait(lock, [this] {
+          return in_flight_encoders_ < max_concurrent_encoders_;
+        });
+        continue;
+      }
+      auto eligible = resume_after_;
+      if (charged_until_ < Clock::time_point::max()) {
+        const auto after_charge = charged_until_ + Duration{1};
+        if (after_charge > eligible) eligible = after_charge;
+      }
+      if (eligible <= now) continue;
+      condition_.wait_until(lock, eligible);
+    }
+  }
+
+  void finish_encoding(Duration cpu_time) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (cpu_time > Duration::zero()) charge_locked(cpu_time, Clock::now());
+      if (in_flight_encoders_ != 0) --in_flight_encoders_;
+    }
+    condition_.notify_all();
+  }
+
+  void charge_locked(Duration cpu_time, Clock::time_point now) {
+    const auto cpu_ns = static_cast<std::uint64_t>(cpu_time.count());
+#if defined(__SIZEOF_INT128__)
+    const auto numerator =
+        static_cast<unsigned __int128>(cpu_ns) * 10 + workers_ - 1;
+    const auto virtual_ns = numerator / workers_;
+    const auto max_ns =
+        static_cast<unsigned __int128>(std::numeric_limits<Duration::rep>::max());
+    const auto virtual_duration = Duration(static_cast<Duration::rep>(
+        std::min(virtual_ns, max_ns)));
+#else
+    const auto max_cpu =
+        static_cast<std::uint64_t>(std::numeric_limits<Duration::rep>::max());
+    const auto scaled = cpu_ns > max_cpu / 10 ? max_cpu : cpu_ns * 10;
+    const auto virtual_ns =
+        std::min<std::uint64_t>(max_cpu, (scaled + workers_ - 1) / workers_);
+    const auto virtual_duration = Duration(
+        static_cast<Duration::rep>(virtual_ns));
+#endif
+    const auto floor = now - kBurstWindow;
+    const auto base = std::max(charged_until_, floor);
+    const auto max_time = Clock::time_point::max();
+    charged_until_ =
+        virtual_duration > max_time - base ? max_time : base + virtual_duration;
+    if (charged_until_ >= now) {
+      const auto credit =
+          std::chrono::duration_cast<Clock::duration>(kResumeCredit);
+      resume_after_ =
+          credit > max_time - charged_until_ ? max_time : charged_until_ + credit;
+    }
+  }
+
+  const std::size_t workers_;
+  const std::size_t max_concurrent_encoders_;
+  mutable std::mutex mutex_;
+  std::condition_variable condition_;
+  std::size_t in_flight_encoders_ = 0;
+  Clock::time_point charged_until_ = Clock::time_point::min();
+  Clock::time_point resume_after_ = Clock::time_point::min();
+};
+
+}  // namespace starfish::cache::design2

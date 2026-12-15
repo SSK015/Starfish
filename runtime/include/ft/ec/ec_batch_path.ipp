@@ -90,6 +90,16 @@ inline bool ec_batch_record_is_postable(const EcGroupSendRecord &record,
   } else if (record.source_mode == EcGroupSourceMode::kSplitDirect) {
     return false;
   }
+  if (record.packed_objects) {
+    if (record.packed_objects->empty() || !record.size_class_staging ||
+        record.split_object || record.source_mode != EcGroupSourceMode::kStaging)
+      return false;
+    for (const auto &member : *record.packed_objects) {
+      if (member.object == nullptr || member.size == 0 ||
+          member.size > record.slot_size)
+        return false;
+    }
+  }
   for (size_t i = 0; !record.split_object && i < kEcBatchDataSlots; i++) {
     if (record.objects[i] != nullptr &&
         record.object_sizes[i] > record.slot_size) {
@@ -916,6 +926,10 @@ inline void ConcurrentArrayCache::handle_ec_batch_write_complete(uint64_t wr_id,
       complete_evict_writeback(const_cast<void *>(record.objects[i]));
     }
   }
+  if (record.packed_objects) {
+    for (const auto &member : *record.packed_objects)
+      complete_evict_writeback(const_cast<void *>(member.object));
+  }
   const bool staging_released =
       (record.split_object || record.size_class_staging)
           ? ec_split_buffers_.release(record.staging)
@@ -948,11 +962,118 @@ inline bool ConcurrentArrayCache::ec_batch_staging_ready() {
          ec_staging_pool_.valid();
 }
 
+namespace ec_batch {
+
+inline bool ec_region_scan_profitable(
+    ::starfish::allocator::BlockHead *first, size_t object_size,
+    const ::starfish::allocator::RegionHead *region) {
+  constexpr size_t kMinimumCopySavings = 1024;
+  if (object_size * ec_batch::kEcBatchDataSlots < kMinimumCopySavings)
+    return false;
+
+  const size_t stride = ::starfish::allocator::get_bin_size(region->bin);
+  auto *block = first;
+  for (size_t i = 1; i < ec_batch::kEcBatchDataSlots; ++i) {
+    auto *next = block->next;
+    if (next == nullptr ||
+        ::starfish::allocator::block_to_region(next) != region)
+      return false;
+    const auto previous_address = reinterpret_cast<uintptr_t>(block);
+    const auto next_address = reinterpret_cast<uintptr_t>(next);
+    if (next_address + stride != previous_address &&
+        previous_address + stride != next_address)
+      return false;
+    const auto object = next->obj_meta_data.load(std::memory_order_relaxed);
+    if (object.is_null() || object.size != object_size) return false;
+    block = next;
+  }
+  return true;
+}
+
+}  // namespace ec_batch
+
+inline std::optional<design2::behavior_group::ProtectionDecision>
+ConcurrentArrayCache::choose_eviction_ec(
+    EvictBufferSet &buffers, ::starfish::allocator::BlockHead *block,
+    size_t size, uint32_t behavior_group, bool region_walk) {
+  const auto &config = ::starfish::get_config();
+  if (!config.behavior_group || !::starfish::behavior_group_runtime::enabled() ||
+      config.ft_incremental_update || config.ft_incremental_one_sided ||
+      ::starfish::ec_benchmark_phase::enabled()) {
+    // Explicit incremental benchmark/protocol modes choose their own
+    // physical routes, including one-sided recovery's source-ownership rules.
+    return std::nullopt;
+  }
+
+  using namespace design2::behavior_group;
+  auto predicates = protection_profiles_.predicates(behavior_group, size);
+  predicates.large_object = ec_batch_uses_split(size);
+  const bool fine_cpu_available =
+      !predicates.frequent_lifecycle || fine_ec_budget_.allows_fine();
+  const bool uses_unpacked_slots = predicates.frequent_lifecycle
+                                       ? fine_cpu_available
+                                       : !predicates.stable_cold;
+  if (region_walk && buffers.direct_builder && !predicates.large_object &&
+      uses_unpacked_slots) {
+    // Confirm the savings on each four-object run. Remaining members
+    // can reuse the decision only while the marked-list walk stays on it.
+    if (buffers.direct_scan_next != block) {
+      const auto *region = ::starfish::allocator::block_to_region(block);
+      buffers.direct_scan_remaining =
+          ec_batch::ec_region_scan_profitable(block, size, region)
+              ? ec_batch::kEcBatchDataSlots : 0;
+    }
+    if (buffers.direct_scan_remaining != 0) {
+      predicates.batched_region_scan_profitable = true;
+      --buffers.direct_scan_remaining;
+      buffers.direct_scan_next =
+          buffers.direct_scan_remaining == 0 ? nullptr : block->next;
+    } else {
+      buffers.direct_scan_next = nullptr;
+    }
+  } else {
+    buffers.direct_scan_next = nullptr;
+    buffers.direct_scan_remaining = 0;
+  }
+  return choose_ec_protection(
+      predicates, fine_cpu_available, size <= ec_batch::kEcSizeClassMaxSlotSize);
+}
+
 inline bool ConcurrentArrayCache::stage_ec_batch_object(
     EvictBufferSet &buffers, void *local_addr, size_t size,
     FarObjectEntry *entry, uint32_t behavior_group, bool direct_split_write,
-    bool force_fresh_ec) {
+    bool force_fresh_ec,
+    std::optional<design2::behavior_group::ProtectionDecision> protection) {
   buffers.last_stage_owns_old_remote = false;
+  if (protection) {
+    using design2::behavior_group::EcGranularity;
+    using design2::behavior_group::ObjectLayout;
+    const bool fine = protection->ec_granularity == EcGranularity::Fine;
+    if (protection->object_layout == ObjectLayout::Split) {
+      return stage_ec_split_object(buffers, local_addr, size, entry,
+                                   behavior_group, direct_split_write, fine);
+    }
+    auto *block = static_cast<::starfish::allocator::BlockHead *>(local_addr) - 1;
+    if (!force_fresh_ec && protection->use_batched_region_scan &&
+        buffers.direct_builder &&
+        ::starfish::allocator::ec_write_source_borrowed(block)) {
+      const auto *region = ::starfish::allocator::block_to_region(block);
+      if (buffers.direct_scan_region != region) {
+        // Keep direct batches in the source region that justified
+        // bypassing the copy. Post older groups before staging this one.
+        if (buffers.direct_scan_region != nullptr)
+          flush_ec_direct_groups(buffers, rdma::thread_info.thread_id);
+        buffers.direct_scan_region = region;
+      }
+      return stage_ec_direct_object(buffers, local_addr, size, entry,
+                                    behavior_group, false, false,
+                                    fine ? &fine_ec_budget_ : nullptr);
+    }
+    return stage_ec_size_class_object(buffers, local_addr, size, entry,
+                                      behavior_group,
+                                      protection->ec_granularity);
+  }
+
   if (direct_split_write) {
     return stage_ec_split_object(buffers, local_addr, size, entry,
                                  behavior_group, true);
@@ -1093,8 +1214,9 @@ inline bool ConcurrentArrayCache::stage_ec_batch_object(
 // submission. Dirty/no-backup versions also use this safe fresh-group path.
 inline bool ConcurrentArrayCache::stage_ec_size_class_object(
     EvictBufferSet &buffers, void *local_addr, size_t size,
-    FarObjectEntry *entry, uint32_t behavior_group) {
-  if (size == 0 || size > ec_batch::kEcBatchStagingMaxSlotSize ||
+    FarObjectEntry *entry, uint32_t behavior_group,
+    design2::behavior_group::EcGranularity granularity) {
+  if (size == 0 || size > ec_batch::kEcSizeClassMaxSlotSize ||
       behavior_group >= ec_batch::kEcBatchBehaviorGroupCount)
     ERROR("behavior_group: invalid whole-object protection request");
   const size_t client_idx = rdma::thread_info.thread_id;
@@ -1105,6 +1227,7 @@ inline bool ConcurrentArrayCache::stage_ec_size_class_object(
     buffers.size_class_builder.reset(new ec_batch::EcSizeClassBuilder(
         &remote_allocator.small_object_stripe_manager(), &ec_split_buffers_,
         client_idx));
+    buffers.size_class_builder->set_fine_ec_budget(&fine_ec_budget_);
     buffers.ec_cache = this;
   }
   auto &builder = *buffers.size_class_builder;
@@ -1127,7 +1250,8 @@ inline bool ConcurrentArrayCache::stage_ec_size_class_object(
     uint64_t address = ::starfish::allocator::remote::InvalidRemoteAddr;
     const auto status = consumed ? builder.flush()
                                  : builder.add_object(local_addr, size,
-                                                      &address, behavior_group);
+                                                      &address, behavior_group,
+                                                      granularity);
     if (!consumed &&
         address != ::starfish::allocator::remote::InvalidRemoteAddr) {
       entry->set_remote_addr(address);
@@ -1158,7 +1282,8 @@ inline bool ConcurrentArrayCache::stage_ec_size_class_object(
 
 inline bool ConcurrentArrayCache::stage_ec_split_object(
     EvictBufferSet &buffers, void *local_addr, size_t size,
-    FarObjectEntry *entry, uint32_t behavior_group, bool direct_split_write) {
+    FarObjectEntry *entry, uint32_t behavior_group, bool direct_split_write,
+    bool fine_encoding) {
   auto *breakdown = buffers.breakdown;
   const auto release_direct_source = [&] {
     if (!direct_split_write || local_addr == nullptr) return;
@@ -1293,9 +1418,11 @@ inline bool ConcurrentArrayCache::stage_ec_split_object(
       sources[i] = static_cast<const uint8_t *>(local_addr) + fragment.offset;
     }
     encoded = ec_split::encode_direct(sources, direct_fragment_bytes, staging,
-                                      breakdown);
+                                      breakdown,
+                                      fine_encoding ? &fine_ec_budget_ : nullptr);
   } else {
-    encoded = ec_split::encode(local_addr, size, staging);
+    encoded = ec_split::encode(local_addr, size, staging,
+                               fine_encoding ? &fine_ec_budget_ : nullptr);
   }
   bool sealed = false;
   if (encoded) {
@@ -1388,6 +1515,8 @@ inline void ConcurrentArrayCache::flush_ec_batch_groups(
   // Mutators/shutdown may help real completions, but cannot access another
   // worker's half-built groups. Every worker flushes its own batch tail.
   if (buffers == nullptr) return;
+  buffers->direct_scan_next = nullptr;
+  buffers->direct_scan_remaining = 0;
   profile::evict_breakdown::Scope tail_scope(
       buffers->breakdown, profile::evict_breakdown::Stage::StageControl);
   auto *client = rdma::get_client(client_idx);

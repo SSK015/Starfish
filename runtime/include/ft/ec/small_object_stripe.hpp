@@ -25,6 +25,8 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "profiling/runtime_metadata.hpp"
@@ -430,6 +432,25 @@ class SmallObjectStripeManager {
     }
   };
 
+  // Coarse groups share the ordinary stripe geometry. Only these groups
+  // allocate a member table. The stripe mutex protects every member.
+  struct PackedGroup {
+    uint32_t member_stride = 0;
+    uint32_t members_per_shard = 0;
+    uint32_t live_members = 0;
+    uint32_t behavior_group = 0;
+    std::array<uint32_t, kDataShards> live_per_shard{};
+    std::vector<uint32_t> member_bytes;
+
+    size_t member_index(uint8_t shard, uint64_t offset) const {
+      if (offset % member_stride != 0 ||
+          offset / member_stride >= members_per_shard) {
+        return member_bytes.size();
+      }
+      return shard * members_per_shard + offset / member_stride;
+    }
+  };
+
   struct Stripe {
     uint64_t stripe_id = kInvalidStripeId;
     // Placement and group-only status are immutable after publication.
@@ -477,6 +498,8 @@ class SmallObjectStripeManager {
     // exact object size without an address-keyed table or a global lock.
     std::vector<std::array<uint32_t, kDataShards>> group_payload_sizes;
     std::vector<uint8_t> group_payload_unknown;
+    std::unordered_map<uint32_t, PackedGroup> packed_groups;
+    std::atomic<bool> has_packed_groups{false};
     // Per-stripe accounting.  All fields below are plain values and are
     // read/written only while this stripe's existing mutex is held.
     uint64_t occupied_group_bytes = 0;
@@ -543,6 +566,7 @@ class SmallObjectStripeManager {
     uint32_t slots_per_shard = 0;
     uint32_t slot_id = 0;
     uint64_t slot_offset = 0;
+    uint32_t packed_object_size = 0;
     uint8_t data_shard_idx = 0xff;
     uint64_t data_addr = kInvalidRemoteAddr;
     uint64_t data_shard_base = kInvalidRemoteAddr;
@@ -2591,12 +2615,26 @@ class SmallObjectStripeManager {
     if (data_base == kInvalidRemoteAddr || data_addr < data_base) {
       return false;
     }
-    uint64_t slot_offset = data_addr - data_base;
-    if (stripe->slot_size == 0 || (slot_offset % stripe->slot_size) != 0) {
-      return false;
-    }
-    uint64_t slot_id = slot_offset / stripe->slot_size;
+    const uint64_t slot_offset = data_addr - data_base;
+    if (stripe->slot_size == 0) return false;
+    const uint64_t slot_id = slot_offset / stripe->slot_size;
     if (slot_id >= stripe->slots_per_shard) return false;
+    const uint64_t member_offset = slot_offset % stripe->slot_size;
+    uint32_t packed_size = 0;
+    if (stripe->has_packed_groups.load(std::memory_order_acquire)) {
+      std::lock_guard<std::mutex> lock(stripe->mutex);
+      const auto group = stripe->packed_groups.find(slot_id);
+      if (group != stripe->packed_groups.end()) {
+        if (group_state_locked(*stripe, slot_id) != kSlotGroupSealed)
+          return false;
+        const auto &packed = group->second;
+        const size_t index = packed.member_index(binding.shard_idx, member_offset);
+        if (index >= packed.member_bytes.size()) return false;
+        packed_size = packed.member_bytes[index];
+        if (packed_size == 0) return false;
+      }
+    }
+    if (member_offset != 0 && packed_size == 0) return false;
 
     if (layout_out != nullptr) {
       SlotLayout layout;
@@ -2606,6 +2644,7 @@ class SmallObjectStripeManager {
       layout.slots_per_shard = stripe->slots_per_shard;
       layout.slot_id = static_cast<uint32_t>(slot_id);
       layout.slot_offset = slot_offset;
+      layout.packed_object_size = packed_size;
       layout.data_shard_idx = binding.shard_idx;
       layout.data_addr = data_addr;
       layout.data_shard_base = data_base;
@@ -2810,6 +2849,82 @@ class SmallObjectStripeManager {
     }
     return fill_group_handle(*stripe, static_cast<uint16_t>(bin), slot_id,
                              group_out);
+  }
+
+  bool allocate_packed_group(uint32_t fragment_stride, uint32_t member_stride,
+                             uint32_t behavior_group, SlotGroupHandle *out) {
+    if (out == nullptr || member_stride == 0 ||
+        fragment_stride / member_stride < 2 ||
+        fragment_stride > 64 * 1024 ||
+        behavior_group >= kReuseBehaviorGroupCount) {
+      return false;
+    }
+    PackedGroup packed;
+    packed.member_stride = member_stride;
+    packed.members_per_shard = fragment_stride / member_stride;
+    packed.behavior_group = behavior_group;
+    packed.member_bytes.resize(kDataShards * packed.members_per_shard);
+    if (!allocate_slot_group(fragment_stride, out)) return false;
+    if (out->slot_size != fragment_stride) {
+      mark_dead_group(out->id);
+      return false;
+    }
+    auto *stripe = stripe_by_id(out->id.stripe_id);
+    std::lock_guard<std::mutex> lock(stripe->mutex);
+    const bool inserted =
+        stripe->packed_groups.emplace(out->id.slot_id, std::move(packed)).second;
+    ASSERT(inserted);
+    stripe->has_packed_groups.store(true, std::memory_order_release);
+    return true;
+  }
+
+  bool reserve_packed_slot(const SlotGroupId &id, uint32_t ordinal,
+                           uint32_t payload_size, uint64_t *addr) {
+    auto *stripe = stripe_by_id(id.stripe_id);
+    if (stripe == nullptr || addr == nullptr ||
+        id.slot_id >= stripe->slots_per_shard) {
+      return false;
+    }
+    std::lock_guard<std::mutex> lock(stripe->mutex);
+    auto it = stripe->packed_groups.find(id.slot_id);
+    if (it == stripe->packed_groups.end() ||
+        group_state_locked(*stripe, id.slot_id) != kSlotGroupInProgress) {
+      return false;
+    }
+    auto &packed = it->second;
+    if (ordinal >= packed.member_bytes.size() || payload_size == 0 ||
+        payload_size > packed.member_stride || packed.member_bytes[ordinal] != 0) {
+      return false;
+    }
+    const auto shard = ordinal / packed.members_per_shard;
+    const auto member = ordinal % packed.members_per_shard;
+    *addr = stripe->shard_base[shard] +
+            static_cast<uint64_t>(id.slot_id) * stripe->slot_size +
+            static_cast<uint64_t>(member) * packed.member_stride;
+    packed.member_bytes[ordinal] = payload_size;
+    ++packed.live_members;
+    ++packed.live_per_shard[shard];
+    return true;
+  }
+
+  bool seal_packed_group(const SlotGroupId &id) {
+    auto *stripe = stripe_by_id(id.stripe_id);
+    if (stripe == nullptr || id.slot_id >= stripe->slots_per_shard) return false;
+    std::lock_guard<std::mutex> lock(stripe->mutex);
+    const auto it = stripe->packed_groups.find(id.slot_id);
+    if (it == stripe->packed_groups.end() || it->second.live_members == 0)
+      return false;
+    const auto &packed = it->second;
+    std::array<uint32_t, kDataShards> payload{};
+    uint8_t live_mask = 0;
+    for (size_t shard = 0; shard < kDataShards; ++shard) {
+      const size_t first = shard * packed.members_per_shard;
+      for (size_t i = 0; i < packed.members_per_shard; ++i)
+        payload[shard] += packed.member_bytes[first + i];
+      if (payload[shard] != 0) live_mask |= static_cast<uint8_t>(1u << shard);
+    }
+    return seal_slot_group_locked(stripe, id, live_mask, payload.data(),
+                                  packed.behavior_group);
   }
 
   // Allocate a bounded prefix of fresh split groups.  The caller owns the
@@ -3357,7 +3472,8 @@ class SmallObjectStripeManager {
             slot >= stripe->group_durable.size() ||
             stripe->group_durable[slot] == 0 ||
             slot >= stripe->group_is_split.size() ||
-            stripe->group_is_split[slot] != 0) {
+            stripe->group_is_split[slot] != 0 ||
+            stripe->packed_groups.contains(slot)) {
           continue;
         }
         const uint8_t live =
@@ -3668,6 +3784,7 @@ class SmallObjectStripeManager {
         !group_update_pending_locked(*stripe, id.slot_id) &&
         id.slot_id < stripe->group_durable.size()) {
       stripe->group_durable[id.slot_id] = 1;
+      if (stripe->packed_groups.contains(id.slot_id)) return;
       if (!::starfish::ec_benchmark_phase::enabled() &&
           id.slot_id < stripe->group_live_mask.size() &&
           (stripe->group_live_mask[id.slot_id] & 0x0fu) != 0x0fu &&
@@ -3718,6 +3835,13 @@ class SmallObjectStripeManager {
       return false;
     }
     std::lock_guard<std::mutex> lock(stripe->mutex);
+    return seal_slot_group_locked(stripe, id, live_mask, sizes, behavior_group);
+  }
+
+ private:
+  bool seal_slot_group_locked(Stripe *stripe, const SlotGroupId &id,
+                              uint8_t live_mask, const uint32_t *sizes,
+                              uint32_t behavior_group) {
     if (group_state_locked(*stripe, id.slot_id) != kSlotGroupInProgress) {
       return false;
     }
@@ -3757,10 +3881,12 @@ class SmallObjectStripeManager {
     }
     set_group_state_locked(*stripe, id.slot_id, kSlotGroupSealed);
     account_group_seal_locked(*stripe, id.slot_id, false);
-    update_reuse_index_locked(*stripe, id.slot_id);
+    if (!stripe->packed_groups.contains(id.slot_id))
+      update_reuse_index_locked(*stripe, id.slot_id);
     return true;
   }
 
+ public:
   // Seal one large-object split group. All four data fragments are valid
   // internal shards, while data[0] remains the sole public owner.
   bool seal_split_slot_group(const SlotGroupId &id, uint32_t payload_size = 0) {
@@ -3842,6 +3968,7 @@ class SmallObjectStripeManager {
     const bool split = id.slot_id < stripe.group_is_split.size() &&
                        stripe.group_is_split[id.slot_id] != 0;
     account_group_dead_locked(stripe, id.slot_id, split);
+    stripe.packed_groups.erase(id.slot_id);
     stripe.live_count -= live;
     stripe.group_live_mask[id.slot_id] = 0;
     stripe.group_pending_mask[id.slot_id] = 0;
@@ -3955,7 +4082,7 @@ class SmallObjectStripeManager {
 
     SlotGroupId id;
     id.stripe_id = binding.stripe_id;
-    bool split_group_released = false;
+    bool group_released = false;
     {
       std::lock_guard<std::mutex> lock(stripe->mutex);
       uint64_t base = stripe->shard_base[binding.shard_idx];
@@ -3963,9 +4090,7 @@ class SmallObjectStripeManager {
         return kGroupReleaseNotGrouped;
       }
       uint64_t offset = addr - base;
-      if (stripe->slot_size == 0 || (offset % stripe->slot_size) != 0) {
-        return kGroupReleaseNotGrouped;
-      }
+      if (stripe->slot_size == 0) return kGroupReleaseNotGrouped;
       uint64_t slot64 = offset / stripe->slot_size;
       if (slot64 >= stripe->slots_per_shard) {
         return kGroupReleaseNotGrouped;
@@ -3973,11 +4098,22 @@ class SmallObjectStripeManager {
       const uint32_t slot = static_cast<uint32_t>(slot64);
       id.slot_id = slot;
       const uint8_t state = group_state_locked(*stripe, slot);
-      if (state == kSlotGroupFree) {
+      const auto packed = stripe->packed_groups.find(slot);
+      if (packed != stripe->packed_groups.end()) {
+        if (state != kSlotGroupSealed) return kGroupReleaseRejected;
+        const auto result = release_packed_member_locked(
+            *stripe, id, binding.shard_idx, offset % stripe->slot_size,
+            packed->second, remaining_out);
+        if (result != kGroupReleaseGroupReleased) return result;
+        group_released = true;
+      } else if (state == kSlotGroupDead) {
+        return kGroupReleaseRejected;
+      } else if (offset % stripe->slot_size != 0) {
+        return kGroupReleaseNotGrouped;
+      } else if (state == kSlotGroupFree) {
         // No group ever owned this offset: a plain single-object slot.
         return kGroupReleaseNotGrouped;
-      }
-      if (state == kSlotGroupInProgress) {
+      } else if (state == kSlotGroupInProgress) {
         // An in-progress group has not published a sealed live-mask;
         // releasing one of its addresses must not silently turn it
         // into a reusable/dead group.  The write/refcount owner must
@@ -4001,7 +4137,7 @@ class SmallObjectStripeManager {
           if (!mark_dead_group_locked(*stripe, id)) {
             return kGroupReleaseRejected;
           }
-          split_group_released = true;
+          group_released = true;
         } else {
           const uint8_t bit = static_cast<uint8_t>(1u << binding.shard_idx);
           if ((stripe->group_live_mask[slot] & bit) == 0) {
@@ -4068,9 +4204,9 @@ class SmallObjectStripeManager {
             if (!mark_dead_group_locked(*stripe, id)) {
               return kGroupReleaseRejected;
             }
-            split_group_released = true;
+            group_released = true;
           }
-          if (!split_group_released) {
+          if (!group_released) {
             account_group_object_release_locked(*stripe, slot,
                                                 binding.shard_idx);
             stripe->group_live_mask[slot] =
@@ -4096,7 +4232,7 @@ class SmallObjectStripeManager {
       }
     }
 
-    const bool group_dead = split_group_released || mark_dead_group(id);
+    const bool group_dead = group_released || mark_dead_group(id);
     // False only if the same group was already released as a whole by a
     // concurrent path; the re-queue below is harmless then.
     if (!group_dead) return kGroupReleaseRejected;
@@ -4108,6 +4244,43 @@ class SmallObjectStripeManager {
     return kGroupReleaseGroupReleased;
   }
 
+ private:
+  GroupReleaseResult release_packed_member_locked(
+      Stripe &stripe, const SlotGroupId &id, uint8_t shard, size_t offset,
+      PackedGroup &packed, uint32_t *remaining_out) {
+    const size_t index = packed.member_index(shard, offset);
+    if (index >= packed.member_bytes.size() || packed.member_bytes[index] == 0)
+      return kGroupReleaseRejected;
+
+    if (packed.live_members == 1) {
+      return mark_dead_group_locked(stripe, id) ? kGroupReleaseGroupReleased
+                                               : kGroupReleaseRejected;
+    }
+
+    const uint32_t payload = packed.member_bytes[index];
+    packed.member_bytes[index] = 0;
+    --packed.live_members;
+    const uint32_t slot = id.slot_id;
+    if (--packed.live_per_shard[shard] == 0) {
+      // Last member in this data fragment. Keep the bytes in the codeword,
+      // but retire the entire fragment from the live-shard accounting.
+      account_group_object_release_locked(stripe, slot, shard);
+      const auto bit = static_cast<uint8_t>(1u << shard);
+      stripe.group_live_mask[slot] &= static_cast<uint8_t>(~bit);
+      const uint8_t previous = stripe.group_live_objects[slot]--;
+      --stripe.live_count;
+      --stripe.group_counts_by_live[previous];
+      ++stripe.group_counts_by_live[previous - 1];
+    } else {
+      stripe.group_payload_sizes[slot][shard] -= payload;
+      stripe.live_payload_bytes -= payload;
+      stripe.padding_bytes += payload;
+    }
+    if (remaining_out != nullptr) *remaining_out = packed.live_members;
+    return kGroupReleaseObjectReleased;
+  }
+
+ public:
   // Settled-address query used by the remote allocator's per-object release:
   // true when the slot group this address belongs to holds no object any
   // more - it reached the terminal state dead, or (safety net) it is a
@@ -4126,15 +4299,18 @@ class SmallObjectStripeManager {
     const uint64_t base = stripe->shard_base[binding.shard_idx];
     if (base == kInvalidRemoteAddr || addr < base) return false;
     const uint64_t offset = addr - base;
-    if (stripe->slot_size == 0 || (offset % stripe->slot_size) != 0) {
-      return false;
-    }
+    if (stripe->slot_size == 0) return false;
     const uint64_t slot64 = offset / stripe->slot_size;
     if (slot64 >= stripe->slots_per_shard) return false;
     const uint32_t slot = static_cast<uint32_t>(slot64);
     const uint8_t state = group_state_locked(*stripe, slot);
-    if (state == kSlotGroupDead) return true;
+    const bool at_fragment_base = offset % stripe->slot_size == 0;
+    if (state == kSlotGroupDead) {
+      return at_fragment_base ||
+             stripe->has_packed_groups.load(std::memory_order_relaxed);
+    }
     if (state == kSlotGroupSealed) {
+      if (!at_fragment_base || stripe->packed_groups.contains(slot)) return false;
       if (group_update_pending_locked(*stripe, slot)) return false;
       return stripe->group_live_objects[slot] == 0;
     }
@@ -4217,6 +4393,11 @@ class SmallObjectStripeManager {
     }
     std::lock_guard<std::mutex> lock(stripe->mutex);
     if (count_out != nullptr) {
+      const auto packed = stripe->packed_groups.find(id.slot_id);
+      if (packed != stripe->packed_groups.end()) {
+        *count_out = packed->second.live_members;
+        return true;
+      }
       *count_out = (id.slot_id < stripe->group_live_objects.size())
                        ? stripe->group_live_objects[id.slot_id]
                        : 0;
