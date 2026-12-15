@@ -115,8 +115,8 @@ class EcDirectGroupBuilder {
       }
       ++allocated_;
       r.slot_size = r.group.slot_size;
-      r.parity[0] = lease.parity[0];
-      r.parity[1] = lease.parity[1];
+      for (size_t parity = 0; parity < Bank::kParitySlots; ++parity)
+        r.parity[parity] = lease.parity[parity];
       r.zero_pad = lease.zero_pad;
       r.parity_lkey = lease.lkey;
       r.owner = lease.owner;
@@ -124,7 +124,7 @@ class EcDirectGroupBuilder {
       r.generation = lease.generation;
     }
     auto &r = g.entry->record;
-    if (size > r.slot_size || r.live_count >= 4)
+    if (size > r.slot_size || r.live_count >= Bank::kDataSlots)
       return EcBatchStatus::kObjectTooLarge;
     if (fine_budget != nullptr) g.fine_budget = fine_budget;
     const size_t slot = r.live_count++;
@@ -134,7 +134,9 @@ class EcDirectGroupBuilder {
     *address = r.group.segments[slot].addr;
     ++objects_;
     data_bytes_ += size;
-    return r.live_count == 4 ? seal(physical_key) : EcBatchStatus::kOk;
+    return r.live_count == Bank::kDataSlots
+               ? seal(physical_key)
+               : EcBatchStatus::kOk;
   }
   EcBatchStatus flush() {
     for (size_t key = 0; key < active_open_count(); ++key) {

@@ -3,9 +3,9 @@
 // allocator size class.
 //
 // Unlike EcGroupBuilderT (which owns the fixed <=4 KiB staging pool), this
-// builder obtains one registered six-segment lease for the exact allocator bin
-// returned by the size-class manager.  The six data/parity buffers are then
-// encoded with the same ISA-L RS(4,2) codec and published as an ordinary
+// builder obtains one registered configured-segment lease for the exact
+// allocator bin returned by the size-class manager. Data/parity buffers are
+// encoded with the selected RS codec and published as an ordinary
 // EcGroupSendRecord.  It deliberately has no split-object path: each data
 // shard names one complete object and all unused bytes in that shard are zero.
 // Adaptive eviction can also store larger whole objects, or pack several
@@ -38,9 +38,9 @@
 namespace starfish::cache::ec_batch {
 
 static_assert(kEcBatchDataSlots == kStripeCodecDataShards,
-              "size-class EC builder requires RS(4,2) data geometry");
+              "size-class EC builder must match configured data geometry");
 static_assert(kEcBatchParitySlots == kStripeCodecParityShards,
-              "size-class EC builder requires RS(4,2) parity geometry");
+              "size-class EC builder must match configured parity geometry");
 
 // Semantic behavior groups are dense 0..5.  The allocator currently exposes
 // 56 bins, and the lookup is indexed as behavior * RegionBinCount + bin.
@@ -560,7 +560,7 @@ class EcSizeClassBuilderT {
     return true;
   }
 
-  // Called only after the sender's final six CQEs for this record.
+  // Called only after the sender's final configured-shard CQEs for this record.
   bool release_sent(const Record &record) {
     if (!record.size_class_staging) return false;
     return release_pool(pool_, record.staging);
@@ -661,14 +661,10 @@ class EcSizeClassBuilderT {
     record.live_count = static_cast<uint8_t>(
         __builtin_popcount(static_cast<unsigned>(current->live_mask)));
     record.slot_size = current->handle.slot_size;
-    record.objects[0] = current->objects[0];
-    record.objects[1] = current->objects[1];
-    record.objects[2] = current->objects[2];
-    record.objects[3] = current->objects[3];
-    record.object_sizes[0] = current->object_sizes[0];
-    record.object_sizes[1] = current->object_sizes[1];
-    record.object_sizes[2] = current->object_sizes[2];
-    record.object_sizes[3] = current->object_sizes[3];
+    for (size_t i = 0; i < kEcBatchDataSlots; ++i) {
+      record.objects[i] = current->objects[i];
+      record.object_sizes[i] = current->object_sizes[i];
+    }
     record.staging = current->staging;
     record.sequence = next_sequence_++;
     record.automatic = automatic;

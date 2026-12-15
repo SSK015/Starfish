@@ -2,9 +2,8 @@
 
 // Erasure-coded (EC) stripe layout for small remote objects.
 //
-// The layout originated in the design-3 "sponge" prototype. A stripe has four
-// data shards and two parity shards. Each shard occupies one 256 KiB allocator
-// region. The manager maps object addresses back to their stripe and slot so
+// The layout originated in the design-3 "sponge" prototype. A stripe uses the
+// configured number of data and parity shards. Each shard occupies one allocator region. The manager maps object addresses back to their stripe and slot so
 // eviction and recovery can locate the corresponding data and parity.
 //
 // SmallObjectStripeEncoder provides shard encoding and reconstruction. The
@@ -32,6 +31,7 @@
 
 #include "profiling/runtime_metadata.hpp"
 #include "mm/allocator/region_remote_allocator.hpp"
+#include "ft/ec/ec_geometry.hpp"
 #include "ft/ec/small_object_stripe_codec.hpp"
 
 #include "ft/ec/ec_benchmark_phase.hpp"
@@ -51,14 +51,18 @@ static_assert(
         ::starfish::rdma::Configure::ft_ec_shard_size_bytes,
     "EC shard size must equal the region size (and ft_small_stripe_shard_size_bytes)");
 
-// Geometry: 4 data shards + 2 parity shards, one region each.
-inline constexpr uint8_t kSmallObjectStripeDataShards = 4;
-inline constexpr uint8_t kSmallObjectStripeParityShards = 2;
+// Configured geometry: kData data shards + kParity parity shards, one region each.
+inline constexpr uint8_t kSmallObjectStripeDataShards =
+    static_cast<uint8_t>(::starfish::ec_geometry::kData);
+inline constexpr uint8_t kSmallObjectStripeParityShards =
+    static_cast<uint8_t>(::starfish::ec_geometry::kParity);
 inline constexpr uint8_t kSmallObjectStripeShardCount =
-    kSmallObjectStripeDataShards + kSmallObjectStripeParityShards;
-static_assert(kSmallObjectStripeDataShards == 4 &&
-                  kSmallObjectStripeParityShards == 2,
-              "this phase only supports a 4+2 EC layout");
+    static_cast<uint8_t>(::starfish::ec_geometry::kTotal);
+static_assert(kSmallObjectStripeDataShards == ::starfish::ec_geometry::kData &&
+                  kSmallObjectStripeParityShards ==
+                      ::starfish::ec_geometry::kParity &&
+                  kSmallObjectStripeShardCount == ::starfish::ec_geometry::kTotal,
+              "stripe geometry must match the configured RS layout");
 
 // A manager-side snapshot for one single-shard background rebuild.  The
 // addresses in original_base remain logical: the manager keeps its existing
@@ -433,8 +437,7 @@ class SmallObjectStripeManager {
     }
   };
 
-  // Coarse groups share the ordinary stripe geometry. Only these groups
-  // allocate a member table. The stripe mutex protects every member.
+  // Both packed layouts keep a member table under the stripe mutex.
   struct PackedGroup {
     uint32_t member_stride = 0;
     uint32_t members_per_shard = 0;
@@ -472,7 +475,7 @@ class SmallObjectStripeManager {
     // --- slot-group metadata (EC group allocation; lazily materialised) --
     // group_state_words is the group state bitmap: 2 bits per slot_id
     // (slot_id -> bits [2*slot_id, 2*slot_id+1]); group_live_mask holds the
-    // 4-bit live mask per slot_id (bit i = data shard i).
+    // Data-shard live mask per slot_id (bit i = data shard i).
     bool in_group_pool = false;
     uint32_t next_group_slot = 0;   // group allocation cursor
     uint32_t reuse_scan_slot = 0;   // bounded retired-slot scan cursor
@@ -489,13 +492,13 @@ class SmallObjectStripeManager {
     std::vector<uint8_t> group_durable;
     std::vector<uint32_t> group_behavior_group;
     std::vector<uint64_t> group_generation;
-    // Live *object* counter per slot_id: how many of the group's four data
+    // Live *object* counter per slot_id: how many of the group's data
     // segments still hold an object.  Maintained together with
     // group_live_mask (count == popcount(mask)) by seal_slot_group /
     // release_group_object / mark_dead_group.
     std::vector<uint8_t> group_live_objects;
-    // A split object owns all four data fragments as one public object.
-    // The live mask remains 0xf; this metadata distinguishes split
+    // A split object owns all data fragments as one public object.
+    // The live mask contains all data shards; this metadata distinguishes split
     // ownership from an ordinary batch with holes.
     std::vector<uint8_t> group_is_split;
     // Payload accounting is group-local so release can subtract the
@@ -593,10 +596,9 @@ class SmallObjectStripeManager {
   // -------------------------------------------------------------------
   // Slot groups (EC group-granularity allocation)
   //
-  // One group is one slot offset on all six shards: 4 data segments (one
-  // per data shard, segments 0..3) plus the 2 parity segments (4..5) at
-  // that same offset.  The six segments always live on six distinct
-  // endpoints.  The four data slots of a group only ever exist together:
+  // One group is one slot offset across all shards: one data segment per data
+  // shard followed by the parity segments. The segments live on distinct
+  // endpoints. The data slots of a group only ever exist together:
   // they are reserved atomically from the per-shard free bitmaps and can
   // only be reused as a whole group, never piecewise.
   // -------------------------------------------------------------------
@@ -614,18 +616,18 @@ class SmallObjectStripeManager {
     bool valid() const { return stripe_id != kInvalidStripeId; }
   };
 
-  // One of the six segments of a group.  offset is the in-shard byte offset
-  // and is identical for all six segments.
+  // One segment of a group. offset is the in-shard byte offset shared by all
+  // segments.
   struct SlotGroupSegment {
-    uint8_t shard_idx = 0xff;  // 0..3 data, 4..5 parity
+    uint8_t shard_idx = 0xff;  // data shards first, then parity shards
     uint32_t endpoint_idx = std::numeric_limits<uint32_t>::max();
     uint64_t offset = 0;
     uint64_t addr = kInvalidRemoteAddr;
     uint32_t slot_size = 0;
   };
 
-  // Handle of one allocated group: the six segments plus the common slot
-  // offset/size needed to re-derive the layout later.
+  // Handle of one allocated group: all data and parity segments plus the
+  // common slot offset/size needed to re-derive the layout later.
   struct SlotGroupHandle {
     SlotGroupId id;
     uint16_t bin = 0;
@@ -943,7 +945,7 @@ class SmallObjectStripeManager {
   static uint8_t group_pending_mask_locked(const Stripe &stripe,
                                            uint32_t slot) {
     if (slot >= stripe.group_pending_mask.size()) return 0;
-    return static_cast<uint8_t>(stripe.group_pending_mask[slot] & 0x0fu);
+    return static_cast<uint8_t>(stripe.group_pending_mask[slot] & ::starfish::ec_geometry::kDataMask);
   }
 
   static bool group_update_pending_locked(const Stripe &stripe, uint32_t slot) {
@@ -951,7 +953,7 @@ class SmallObjectStripeManager {
   }
 
   // Snapshot only durable sealed groups with at least one live object.
-  // `busy` also covers sealed groups whose initial six-way write has not
+  // `busy` also covers sealed groups whose initial full-stripe write has not
   // yet become durable; rebuilding such a codeword would race its writer.
   static bool background_live_groups_locked(const Stripe &stripe,
                                             uint64_t *live_groups,
@@ -990,7 +992,7 @@ class SmallObjectStripeManager {
         continue;
       }
       const uint8_t live =
-          static_cast<uint8_t>(stripe.group_live_mask[slot] & 0x0fu);
+          static_cast<uint8_t>(stripe.group_live_mask[slot] & ::starfish::ec_geometry::kDataMask);
       if (live == 0) continue;
       live_slots->push_back(slot);
       ++(*live_groups);
@@ -1014,8 +1016,8 @@ class SmallObjectStripeManager {
           continue;
         }
         const uint8_t live =
-            static_cast<uint8_t>(stripe.group_live_mask[slot] & 0x0fu);
-        if (live != 0x0fu) return true;
+            static_cast<uint8_t>(stripe.group_live_mask[slot] & ::starfish::ec_geometry::kDataMask);
+        if (live != ::starfish::ec_geometry::kDataMask) return true;
       }
       return false;
     }
@@ -1047,7 +1049,7 @@ class SmallObjectStripeManager {
     return true;
   }
 
-  // Invariant 3: the six shards of a group must sit on six distinct
+  // Invariant 3: every shard in a group must sit on a distinct
   // endpoints; unset endpoints (kInvalidEndpointIdx) also fail here.
   static bool endpoints_distinct(const Stripe &stripe) {
     for (uint8_t a = 0; a < kShardCount; a++) {
@@ -1105,7 +1107,7 @@ class SmallObjectStripeManager {
   static uint8_t group_live_slots_locked(const Stripe &stripe, uint32_t slot) {
     if (slot >= stripe.group_live_mask.size()) return 0;
     return static_cast<uint8_t>(__builtin_popcount(
-        static_cast<unsigned>(stripe.group_live_mask[slot] & 0x0fu)));
+        static_cast<unsigned>(stripe.group_live_mask[slot] & ::starfish::ec_geometry::kDataMask)));
   }
 
   static uint32_t group_unknown_count_locked(const Stripe &stripe,
@@ -1116,7 +1118,7 @@ class SmallObjectStripeManager {
     }
     return static_cast<uint32_t>(__builtin_popcount(
         static_cast<unsigned>(stripe.group_payload_unknown[slot] &
-                              stripe.group_live_mask[slot] & 0x0fu)));
+                              stripe.group_live_mask[slot] & ::starfish::ec_geometry::kDataMask)));
   }
 
   static uint64_t group_payload_bytes_locked(const Stripe &stripe,
@@ -1125,7 +1127,7 @@ class SmallObjectStripeManager {
         slot >= stripe.group_live_mask.size()) {
       return 0;
     }
-    const uint8_t mask = stripe.group_live_mask[slot] & 0x0fu;
+    const uint8_t mask = stripe.group_live_mask[slot] & ::starfish::ec_geometry::kDataMask;
     uint64_t bytes = 0;
     for (uint8_t i = 0; i < kDataShards; i++) {
       if ((mask & static_cast<uint8_t>(1u << i)) != 0) {
@@ -1259,7 +1261,7 @@ class SmallObjectStripeManager {
     }
   }
 
-  // Fill one previously retired data slot while keeping the six-segment
+  // Fill one previously retired data slot while keeping the full-stripe
   // reservation and sealed-group parity accounting intact.  The caller has
   // already validated the pending generation and holds stripe.mutex.
   static void account_group_slot_reuse_commit_locked(Stripe &stripe,
@@ -1285,10 +1287,10 @@ class SmallObjectStripeManager {
     }
   }
 
-  // Invariants 1 and 2: a candidate offset is only taken when all four data
-  // shards have that offset free *at the same time*; the four free bits are
+  // Invariants 1 and 2: a candidate offset is only taken when all data
+  // shards have that offset free *at the same time*; their free bits are
   // then cleared together inside this single critical section.  A dead group
-  // already has its four slots reserved, so it is reused as a whole.
+  // already has its data slots reserved, so it is reused as a whole.
   bool allocate_group_from_stripe_locked(Stripe &stripe, uint32_t *slot_id_out,
                                          bool *from_dead_out = nullptr) {
     // Creation publishes the empty stripe before its first group is
@@ -1357,7 +1359,7 @@ class SmallObjectStripeManager {
 
   bool group_has_space_locked(const Stripe &stripe) const {
     if (stripe.group_dead_count != 0) return true;
-    // Necessary but not sufficient: a fresh group also needs the four free
+    // Necessary but not sufficient: a fresh group also needs all data-shard free
     // bits to sit at one common offset.
     return stripe.free_count >= kDataShards;
   }
@@ -1376,8 +1378,8 @@ class SmallObjectStripeManager {
     pool.stripes_with_space.push_back(stripe_id);
   }
 
-  // Fills all six segments of a handle in one shot; never returns a partial
-  // handle.  Also re-checks the six-distinct-endpoint invariant.
+  // Fills every segment of a handle in one shot; never returns a partial
+  // handle. Also re-checks the distinct-endpoint invariant.
   bool fill_group_handle(const Stripe &stripe, uint16_t bin, uint32_t slot_id,
                          SlotGroupHandle *group_out,
                          bool check_endpoint_distinct = true) const {
@@ -1465,9 +1467,9 @@ class SmallObjectStripeManager {
     return count;
   }
 
-  // Select exactly six distinct endpoints for one new stripe.  Once the
-  // standby is activated it is deliberately included in every newly chosen
-  // six-endpoint group, even when server_count is larger than seven.
+  // Select exactly kShardCount distinct endpoints for one new stripe. Once
+  // the standby is activated it is deliberately included in every newly
+  // chosen group, even when server_count has additional endpoints.
   std::vector<size_t> select_endpoints_for_new_stripe() {
     std::vector<size_t> regular;
     const bool standby_active = standby_active_for_policy();
@@ -1575,7 +1577,7 @@ class SmallObjectStripeManager {
         slot < stripe.group_is_split.size() &&
         stripe.group_is_split[slot] == 0 &&
         slot < stripe.group_live_mask.size() &&
-        (stripe.group_live_mask[slot] & 0x0fu) != 0x0fu &&
+        (stripe.group_live_mask[slot] & ::starfish::ec_geometry::kDataMask) != ::starfish::ec_geometry::kDataMask &&
         !group_update_pending_locked(stripe, slot) &&
         slot < stripe.group_behavior_group.size()) {
       behavior = stripe.group_behavior_group[slot];
@@ -1615,7 +1617,7 @@ class SmallObjectStripeManager {
   // Normal indexed lookup knows the immutable behavior key of the sealed
   // group.  Remove only that exact candidate bit; the aggregate hint is
   // deliberately conservative and is refreshed by batch operations (or by
-  // full cleanup) rather than scanning all six keys per object.
+  // full cleanup) rather than scanning all behavior keys per object.
   void clear_reuse_key_locked(Stripe &stripe, uint32_t slot,
                               uint32_t behavior_group) {
     if (!::starfish::ec_benchmark_phase::enabled() ||
@@ -1683,8 +1685,8 @@ class SmallObjectStripeManager {
     return true;
   }
 
-  // require_distinct_endpoints: a slot group needs all six shards on six
-  // distinct endpoints, so group allocations create stripes with this set
+  // require_distinct_endpoints: a slot group needs every shard on a distinct
+  // endpoint, so group allocations create stripes with this set
   // (and bail out instead of building a stripe that cannot host a group).
   // One failed physical group stripe may fund at most one replacement.
   // Credits are discovered only on a fault-enabled allocation miss and
@@ -1733,7 +1735,7 @@ class SmallObjectStripeManager {
       // Preserve the pre-standby placement exactly for sponge and for
       // all legacy/non-ec_batch callers: the original modulo walk was
       // allowed to repeat endpoints when the caller did not require a
-      // six-way group.
+      // multi-shard group.
       if (require_distinct_endpoints &&
           (config.server_count < static_cast<int>(kShardCount) ||
            config.server_count <= 0)) {
@@ -1776,7 +1778,7 @@ class SmallObjectStripeManager {
         recovery_replacement_stripes_.fetch_sub(1, std::memory_order_relaxed);
     };
 
-    // Shards of one stripe live on six distinct live memory servers.  The
+    // Shards of one stripe live on distinct live memory servers. The
     // endpoint selector excludes a configured standby until failure and
     // includes it in every new post-failure stripe.
     for (uint8_t shard = 0; shard < kShardCount; shard++) {
@@ -2057,6 +2059,20 @@ class SmallObjectStripeManager {
           static_cast<uint64_t>(stripe.group_is_split.capacity()) *
           sizeof(uint8_t);
 
+      // The unordered_map header is already included in sizeof(Stripe).
+      // Members and tombstones are needed by fetch and 2PC, even when
+      // optional space measurement is disabled. Account for retained buckets
+      // and allocated node/array payloads, excluding allocator bookkeeping.
+      if (stripe.packed_groups.bucket_count() > 1)
+        snapshot.group_bytes += stripe.packed_groups.bucket_count() * sizeof(void *);
+      for (const auto &item : stripe.packed_groups) {
+        const auto &packed = item.second;
+        snapshot.group_bytes += sizeof(item) + sizeof(void *);
+        snapshot.group_bytes +=
+            (packed.member_bytes.capacity() +
+             packed.retired_member_bytes.capacity()) * sizeof(uint32_t);
+      }
+
       // Payload-size/unknown tables are useful for space measurement but
       // are not part of the five metadata categories.
       snapshot.measurement_aux_bytes +=
@@ -2329,11 +2345,11 @@ class SmallObjectStripeManager {
       ++missing_count;
     }
     if (missing_count == 0) return BackgroundRebuildStatus::Skip;
-    if (missing_count > 2 ||
-        static_cast<uint8_t>(kShardCount - missing_count) < 4) {
+    if (missing_count > kParityShards ||
+        static_cast<uint8_t>(kShardCount - missing_count) < kDataShards) {
       return BackgroundRebuildStatus::Unsupported;
     }
-    if (missing_count == 2 &&
+    if (missing_count > 1 &&
         ::starfish::get_config().ft_background_rebuild_failures != 2) {
       return BackgroundRebuildStatus::Unsupported;
     }
@@ -2408,8 +2424,7 @@ class SmallObjectStripeManager {
   bool publish_background_rebuild_set(
       const BackgroundRebuildSet &view,
       const std::array<uint64_t, kSmallObjectStripeShardCount> &targets) {
-    constexpr uint8_t kAllShardMask =
-        static_cast<uint8_t>((1u << kShardCount) - 1u);
+    constexpr uint8_t kAllShardMask = ::starfish::ec_geometry::kAllMask;
     if (view.stripe_id == kInvalidStripeId || view.missing_mask == 0 ||
         (view.missing_mask & static_cast<uint8_t>(~kAllShardMask)) != 0 ||
         view.slot_size == 0 || view.shard_bytes != shard_table_.shard_size() ||
@@ -2425,13 +2440,13 @@ class SmallObjectStripeManager {
         ++missing_count;
       }
     }
-    if (missing_count == 0 || missing_count > 2 ||
-        static_cast<uint8_t>(kShardCount - missing_count) < 4) {
+    if (missing_count == 0 || missing_count > kParityShards ||
+        static_cast<uint8_t>(kShardCount - missing_count) < kDataShards) {
       return false;
     }
 
     const auto &cfg = ::starfish::get_config();
-    if (missing_count == 2 && cfg.ft_background_rebuild_failures != 2) {
+    if (missing_count > 1 && cfg.ft_background_rebuild_failures != 2) {
       return false;
     }
 
@@ -2829,11 +2844,11 @@ class SmallObjectStripeManager {
   }
 
   // ---------------------------- slot-group API ----------------------------
-  // Allocates one slot group whose size class contains `size`.  The handle
-  // holds the six segments (0..3 data, 4..5 parity) and their common slot
-  // offset/size; handle.id identifies the group for seal / release / layout
-  // queries.  Returns false if the cluster has fewer than six endpoints or
-  // if no stripe has four data slots free at one common offset.
+  // Allocates one slot group whose size class contains `size`. The handle
+  // holds all data and parity segments and their common slot offset/size;
+  // handle.id identifies the group for seal / release / layout
+  // queries. Returns false if fewer than kShardCount endpoints are available
+  // or if no stripe has kData data slots free at one common offset.
   bool allocate_slot_group(size_t size, SlotGroupHandle *group_out,
                            bool backup_growth = false,
                            bool recovery_replacement = false) {
@@ -2842,7 +2857,7 @@ class SmallObjectStripeManager {
         (backup_growth || !recovery_replacement_enabled()))
       return false;
     if (count_endpoints_for_new_allocations() < kShardCount) {
-      // Six distinct live endpoints per group are impossible.  A
+      // Distinct live endpoints per shard are required. A
       // configured standby is counted only after failure activation.
       return false;
     }
@@ -3217,8 +3232,8 @@ class SmallObjectStripeManager {
         continue;
       }
       const uint8_t live =
-          static_cast<uint8_t>(stripe->group_live_mask[slot_id] & 0x0fu);
-      const uint8_t holes = static_cast<uint8_t>(~live & 0x0fu);
+          static_cast<uint8_t>(stripe->group_live_mask[slot_id] & ::starfish::ec_geometry::kDataMask);
+      const uint8_t holes = static_cast<uint8_t>(~live & ::starfish::ec_geometry::kDataMask);
       if (holes == 0) {
         {
           ::starfish::profile::ec_rmw_prepare::Scope index_scope(
@@ -3405,8 +3420,8 @@ class SmallObjectStripeManager {
         }
 
         const uint8_t live =
-            static_cast<uint8_t>(stripe->group_live_mask[slot_id] & 0x0fu);
-        const uint8_t holes = static_cast<uint8_t>(~live & 0x0fu);
+            static_cast<uint8_t>(stripe->group_live_mask[slot_id] & ::starfish::ec_geometry::kDataMask);
+        const uint8_t holes = static_cast<uint8_t>(~live & ::starfish::ec_geometry::kDataMask);
         if (holes == 0) {
           ::starfish::profile::ec_rmw_prepare::Scope index_scope(
               trace != nullptr ? &trace->index : nullptr);
@@ -3538,8 +3553,8 @@ class SmallObjectStripeManager {
           continue;
         }
         const uint8_t live =
-            static_cast<uint8_t>(stripe->group_live_mask[slot] & 0x0fu);
-        const uint8_t holes = static_cast<uint8_t>(~live & 0x0fu);
+            static_cast<uint8_t>(stripe->group_live_mask[slot] & ::starfish::ec_geometry::kDataMask);
+        const uint8_t holes = static_cast<uint8_t>(~live & ::starfish::ec_geometry::kDataMask);
         if (holes == 0) continue;
         found_any_hole = true;
         if (slot >= stripe->group_behavior_group.size() ||
@@ -3700,8 +3715,8 @@ class SmallObjectStripeManager {
             continue;
           }
           const uint8_t live =
-              static_cast<uint8_t>(stripe->group_live_mask[slot] & 0x0fu);
-          const uint8_t holes = static_cast<uint8_t>(~live & 0x0fu);
+              static_cast<uint8_t>(stripe->group_live_mask[slot] & ::starfish::ec_geometry::kDataMask);
+          const uint8_t holes = static_cast<uint8_t>(~live & ::starfish::ec_geometry::kDataMask);
           if (holes == 0) continue;
           const uint8_t shard =
               static_cast<uint8_t>(__builtin_ctz(static_cast<unsigned>(holes)));
@@ -3972,7 +3987,7 @@ class SmallObjectStripeManager {
     stripe->group_pending_mask[id.slot_id] = 0;
     stripe->live_count++;
     if (!::starfish::ec_benchmark_phase::enabled() &&
-        stripe->group_live_mask[id.slot_id] != 0x0fu) {
+        stripe->group_live_mask[id.slot_id] != ::starfish::ec_geometry::kDataMask) {
       stripe->reuse_candidate.store(true, std::memory_order_release);
     } else {
       update_reuse_index_locked(*stripe, id.slot_id);
@@ -4085,13 +4100,13 @@ class SmallObjectStripeManager {
         stripe->group_pending_mask[slot] = 0;
         stripe->live_count++;
         if (!::starfish::ec_benchmark_phase::enabled()) {
-          if (stripe->group_live_mask[slot] != 0x0fu) {
+          if (stripe->group_live_mask[slot] != ::starfish::ec_geometry::kDataMask) {
             stripe->reuse_candidate.store(true, std::memory_order_release);
           }
         } else {
           touched[reuse.behavior_group] = true;
           auto &candidates = stripe->reuse_bits[reuse.behavior_group];
-          if (index_eligible && stripe->group_live_mask[slot] != 0x0fu) {
+          if (index_eligible && stripe->group_live_mask[slot] != ::starfish::ec_geometry::kDataMask) {
             candidates.set(slot);
           } else {
             candidates.reset(slot);
@@ -4165,7 +4180,7 @@ class SmallObjectStripeManager {
         }
       } else {
         if (!::starfish::ec_benchmark_phase::enabled() &&
-            stripe->group_live_mask[id.slot_id] != 0x0fu) {
+            stripe->group_live_mask[id.slot_id] != ::starfish::ec_geometry::kDataMask) {
           stripe->reuse_candidate.store(true, std::memory_order_release);
         } else {
           update_reuse_index_locked(*stripe, id.slot_id);
@@ -4204,13 +4219,13 @@ class SmallObjectStripeManager {
         slot >= stripe->group_generation.size() ||
         stripe->group_generation[slot] == 0 ||
         slot >= stripe->group_live_mask.size() ||
-        (stripe->group_live_mask[slot] & 0x0fu) == 0)
+        (stripe->group_live_mask[slot] & ::starfish::ec_geometry::kDataMask) == 0)
       return std::nullopt;
     return stripe->group_generation[slot];
   }
 
-  // Mark initial group publication durable after all six terminal write
-  // outcomes are observed.  Slot reuse is intentionally restricted to this
+  // Mark initial group publication durable after all shard write outcomes
+  // are observed.  Slot reuse is intentionally restricted to this
   // state so its PREPARE reads never race an initial write round.
   void mark_slot_group_durable(const SlotGroupId &id) {
     Stripe *stripe = stripe_by_id(id.stripe_id);
@@ -4233,7 +4248,7 @@ class SmallObjectStripeManager {
       }
       if (!::starfish::ec_benchmark_phase::enabled() &&
           id.slot_id < stripe->group_live_mask.size() &&
-          (stripe->group_live_mask[id.slot_id] & 0x0fu) != 0x0fu &&
+          (stripe->group_live_mask[id.slot_id] & ::starfish::ec_geometry::kDataMask) != ::starfish::ec_geometry::kDataMask &&
           id.slot_id < stripe->group_is_split.size() &&
           stripe->group_is_split[id.slot_id] == 0) {
         stripe->reuse_candidate.store(true, std::memory_order_release);
@@ -4270,15 +4285,17 @@ class SmallObjectStripeManager {
     return (pending & static_cast<uint8_t>(1u << binding.shard_idx)) != 0;
   }
 
-  // free -> in_progress -> sealed.  live_mask is a 4-bit mask (bit i = data
-  // shard i); any value below 16 is accepted, including fewer than four live
-  // objects.  Slots that are not live hold no object and their shard content
-  // is defined to be zero (the writer guarantees it).  The group keeps owning
-  // all four data slots, live or not, so they are never handed out singly.
+  // free -> in_progress -> sealed. live_mask has one bit per data shard. Slots
+  // that are not live hold no object and their shard content is defined to be
+  // zero (the writer guarantees it). The group keeps owning every data slot,
+  // live or not, so they are never handed out singly.
   bool seal_slot_group(const SlotGroupId &id, uint8_t live_mask,
                        const uint32_t *sizes = nullptr,
                        uint32_t behavior_group = 0) {
-    if ((live_mask & 0xf0u) != 0) return false;
+    if ((live_mask & static_cast<uint8_t>(
+                         ~::starfish::ec_geometry::kDataMask)) != 0) {
+      return false;
+    }
     Stripe *stripe = stripe_by_id(id.stripe_id);
     if (stripe == nullptr || id.slot_id >= stripe->slots_per_shard) {
       return false;
@@ -4336,8 +4353,8 @@ class SmallObjectStripeManager {
   }
 
  public:
-  // Seal one large-object split group. All four data fragments are valid
-  // internal shards, while data[0] remains the sole public owner.
+  // Seal one large-object split group. All data fragments are valid internal
+  // shards, while data[0] remains the sole public owner.
   bool seal_split_slot_group(const SlotGroupId &id, uint32_t payload_size = 0) {
     Stripe *stripe = stripe_by_id(id.stripe_id);
     if (stripe == nullptr || id.slot_id >= stripe->slots_per_shard) {
@@ -4351,7 +4368,7 @@ class SmallObjectStripeManager {
     const uint64_t max_payload =
         static_cast<uint64_t>(kDataShards) * stripe->slot_size;
     if (payload_size != 0 && payload_size > max_payload) return false;
-    stripe->group_live_mask[id.slot_id] = 0xfu;
+    stripe->group_live_mask[id.slot_id] = ::starfish::ec_geometry::kDataMask;
     stripe->group_pending_mask[id.slot_id] = 0;
     stripe->group_durable[id.slot_id] = 0;
     stripe->group_behavior_group[id.slot_id] = 0;
@@ -4371,7 +4388,7 @@ class SmallObjectStripeManager {
     return true;
   }
 
-  // Whole-group release: in_progress/sealed -> dead.  The four data slots
+  // Whole-group release: in_progress/sealed -> dead. The data slots
   // stay reserved inside the group, so they can only come back as one new
   // group (dead -> in_progress); the single-object path never sees them.
   bool mark_dead_group(const SlotGroupId &id) {
@@ -4390,7 +4407,7 @@ class SmallObjectStripeManager {
 
   // State-machine core of a group release: in_progress/sealed -> dead, with
   // the group's remaining live objects taken out of the stripe's live count
-  // (an in_progress group owns the four slots it never published).  dead is
+  // (an in_progress group owns the slots it never published). dead is
   // the only legal terminal state a group can be reused from
   // (dead -> in_progress).  The caller holds stripe.mutex; an already
   // dead/free group is refused and left untouched.
@@ -4496,7 +4513,7 @@ class SmallObjectStripeManager {
     kGroupReleaseNotGrouped = 0,
     // The address named a live object of a sealed group that still holds
     // other objects.  Only that one data segment was released; the group
-    // keeps owning all four of its slots, so none of them becomes singly
+    // keeps owning all of its data slots, so none becomes singly
     // allocatable.
     kGroupReleaseObjectReleased = 1,
     // The address named the group's last live object: the whole group is
@@ -4513,7 +4530,7 @@ class SmallObjectStripeManager {
   // this first and only falls back to mark_dead() for
   // kGroupReleaseNotGrouped.
   //
-  // Invariants: the group's four data slots stay reserved (dead_bits /
+  // Invariants: the group's data slots stay reserved (dead_bits /
   // free_bits are never touched here, so the single-object path cannot see
   // them), a sealed group is only released as a whole, and a group only
   // becomes reusable through the group allocator.  `remaining_out`, when
@@ -4783,7 +4800,7 @@ class SmallObjectStripeManager {
     return false;
   }
 
-  // Group-level layout accessor: all six segments as
+  // Group-level layout accessor: all data and parity segments as
   // (endpoint_idx, offset, slot_size) plus their absolute addresses in one
   // call.  Valid for any non-free state; a dead group keeps its addresses
   // until the offset is reused by a new group.
@@ -4801,7 +4818,7 @@ class SmallObjectStripeManager {
     return fill_group_handle(*stripe, stripe->bin, id.slot_id, group_out);
   }
 
-  // Current group state plus (for sealed groups) the 4-bit live mask.
+  // Current group state plus (for sealed groups) the data-shard live mask.
   bool get_slot_group_state(const SlotGroupId &id, SlotGroupState *state_out,
                             uint8_t *live_mask_out = nullptr) const {
     const Stripe *stripe = stripe_by_id(id.stripe_id);
@@ -4850,7 +4867,7 @@ class SmallObjectStripeManager {
   }
 
   // Live internal-segment counter of one group. For a split object it is
-  // four fragments for one public owner.
+  // kData fragments for one public owner.
   bool get_slot_group_object_count(const SlotGroupId &id,
                                    uint32_t *count_out) const {
     const Stripe *stripe = stripe_by_id(id.stripe_id);
@@ -4915,7 +4932,7 @@ class SmallObjectStripeManager {
       // Endpoint occupancy is derived from active groups only.  Dead
       // groups are reusable reservations and are intentionally excluded;
       // including both their dead reservation and the next reuse would
-      // double count one physical six-segment offset.
+      // double count one physical stripe offset.
       const uint64_t group_bytes = group_reserved_bytes(*stripe);
       const uint64_t active_groups =
           group_bytes == 0 ? 0 : stripe->occupied_group_bytes / group_bytes;
@@ -4976,7 +4993,7 @@ class SmallObjectStripeManager {
 };
 
 // ---------------------------------------------------------------------------
-// RS(4,2) parity encoder and shard reconstruction.
+// Configured RS parity encoder and shard reconstruction.
 //
 // The field arithmetic and parity lookup tables live in
 // ft/ec/small_object_stripe_codec.hpp.
@@ -5001,10 +5018,9 @@ class SmallObjectStripeEncoder {
 
   static constexpr bool implemented() { return true; }
 
-  // Encode the two parity shards of one stripe from its four data shards:
+  // Encode the parity shards of one stripe from its data shards:
   //   parity[p][i] = sum_j coef[p][j] * data[j][i]      (GF(2^8), poly 0x1d)
-  // with G1's coefficient table (parity0 = XOR of the four data shards,
-  // parity1 = sum_j 2^j * data_j).  byte_count defaults to a whole shard.
+  // with the default 4+2 coefficient table. byte_count defaults to a whole shard.
   static bool encode(const void *const data_shards[kDataShards],
                      void *const parity_shards[kParityShards],
                      size_t byte_count = kShardSize, size_t shard_offset = 0) {
@@ -5012,20 +5028,17 @@ class SmallObjectStripeEncoder {
                                              byte_count, shard_offset);
   }
 
-  // Rebuild the missing shards of one stripe in place.  shards[0..3] are the
-  // data shards and shards[4..5] the parity shards, indexed exactly like
-  // Stripe::shard_base / SlotLayout; alive_mask says which of them are alive
-  // (readable).  The 1 or 2 missing shards named by the complement of
-  // alive_mask are written in place, so all six pointers must be valid.  Works
-  // for all 6 single-missing and all 15 double-missing sets.
+  // Rebuild missing shards in place. Data shards come first, followed by parity
+  // shards, as in Stripe::shard_base / SlotLayout. The complement of alive_mask
+  // must name 1..kParity shards; all kTotal buffers are required. Supports all
+  // erasure sets allowed by the configured geometry.
   static bool rebuild(uint8_t alive_mask, void *const shards[kShardCount],
                       size_t byte_count = kShardSize, size_t shard_offset = 0) {
     return small_object_stripe_rebuild_shards(alive_mask, shards, byte_count,
                                               shard_offset);
   }
 
-  // Rebuild one missing shard from four explicitly listed survivors (repair
-  // path: one dead endpoint, four live ones).
+  // Rebuild one missing shard from kData explicitly listed survivors.
   static bool rebuild_one(uint8_t missing_shard_idx,
                           const uint8_t survivor_idx[kDataShards],
                           const void *const survivors[kDataShards], void *dst,

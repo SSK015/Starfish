@@ -1,4 +1,5 @@
 #pragma once
+#include "ft/ec/ec_geometry.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -8,8 +9,8 @@
 namespace starfish::cache::ec_background {
 inline constexpr uint32_t kWorkers = 4;
 inline constexpr uint32_t kPipelineDepth = 8;
-inline constexpr uint32_t kOpsPerJob = 5;
-inline constexpr uint32_t kDualOpsPerJob = 6;
+inline constexpr uint32_t kOpsPerJob = ec_geometry::kData + 1;
+inline constexpr uint32_t kDualOpsPerJob = ec_geometry::kData + 2;
 inline constexpr uint32_t kSlots = kWorkers * kPipelineDepth * kDualOpsPerJob;
 inline constexpr uint64_t kBurstBytes = 4ull * 1024 * 1024;
 
@@ -17,6 +18,7 @@ inline constexpr uint64_t kBurstBytes = 4ull * 1024 * 1024;
 inline constexpr uint64_t kTag = 3ull << 60;
 inline constexpr uint64_t kTagMask = 15ull << 60;
 inline constexpr uint64_t kSlotMask = 0xffull;
+static_assert(kSlots <= kSlotMask + 1);
 inline constexpr uint64_t kSequenceShift = 8;
 inline constexpr uint64_t kSequenceMask = (1ull << 52) - 1;
 inline bool is_wr_id(uint64_t id) { return (id & kTagMask) == kTag; }

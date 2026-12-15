@@ -1,7 +1,7 @@
 #pragma once
 
-// GF(2^8) Reed-Solomon codec for the small-object EC stripe (4 data + 2 parity
-// shards, one shard == one remote region).
+// GF(2^8) Reed-Solomon codec for the configured small-object EC stripe
+// (one shard == one remote region).
 //
 // Production full-group encoding uses ISA-L with the same G1 coefficients and
 // field polynomial. Coefficient expansion is process-once, prewarmed during EC
@@ -11,7 +11,7 @@
 // (starfish-design3-20260824/include/rdma/sponge_rpc.hpp); the mapping is:
 //
 //   G1 site                                       here
-//   sponge_rpc.hpp:26-27   4 data + 2 parity      kStripeCodec*Shards
+//   sponge_rpc.hpp:26-27   4 data + 2 parity (default) kStripeCodec*Shards
 //   sponge_rpc.hpp:33      GF(2^8), poly 0x1d     SmallObjectStripeGf256
 //   sponge_rpc.hpp:34      1<<16 pair LUT         kStripeCodecGfPairLutSize
 //   sponge_rpc.hpp:822-836 gf_mul (bitwise)       Gf256::mul              [copy]
@@ -22,13 +22,10 @@
 //   sponge_rpc.hpp:873-888 ..._bytes_with_lut     ..._apply_bytes_with_lut [copy]
 //   sponge_rpc.hpp:890-917 ..._parity_delta_bytes ..._encode_parity_delta  [copy]
 //
-// The copied pieces are kept identical on purpose: same primitive polynomial
-// (0x1d), same generator-matrix construction (rows 4/5 are the Vandermonde rows
-// with bases 1 and 2, i.e. parity0 = XOR of the four data shards and
-// parity1 = sum_j 2^j * data_j), same 256-entry and 65536-entry LUT layout and
-// the same pair-LUT construction.  The resulting coef/mul/mul16 tables are
-// therefore byte-for-byte G1's tables (the stripe self-check compares them and
-// the encoded parity against a verbatim copy of the G1 reference code).
+// The default 4+2 layout remains identical: same primitive polynomial (0x1d),
+// generator-matrix construction (rows k/k+1 use bases 1 and 2), and same
+// 256-entry and 65536-entry LUT layout and pair-LUT construction. The default
+// coef/mul/mul16 tables remain byte-for-byte G1's tables.
 //
 // The two deliberate deviations from G1 are marked [new] below:
 //
@@ -53,6 +50,7 @@
 #include <cstring>
 #include <limits>
 
+#include "ft/ec/ec_geometry.hpp"
 #include "profiling/runtime_ec_cpu.hpp"
 
 #if __has_include(<isa-l/erasure_code.h>)
@@ -65,13 +63,14 @@ namespace starfish::cache {
 
 // Geometry of the ported code; small_object_stripe.hpp static_asserts that this
 // agrees with its own kSmallObjectStripe* constants.
-inline constexpr size_t kStripeCodecDataShards = 4;
-inline constexpr size_t kStripeCodecParityShards = 2;
-inline constexpr size_t kStripeCodecShardCount =
-    kStripeCodecDataShards + kStripeCodecParityShards;
+inline constexpr size_t kStripeCodecDataShards = ::starfish::ec_geometry::kData;
+inline constexpr size_t kStripeCodecParityShards = ::starfish::ec_geometry::kParity;
+inline constexpr size_t kStripeCodecShardCount = ::starfish::ec_geometry::kTotal;
 inline constexpr size_t kStripeCodecGfPairLutSize = 1u << 16;
-static_assert(kStripeCodecDataShards == 4 && kStripeCodecParityShards == 2,
-              "the ported codec is fixed at 4 data + 2 parity shards");
+static_assert(kStripeCodecDataShards == ::starfish::ec_geometry::kData &&
+                  kStripeCodecParityShards == ::starfish::ec_geometry::kParity &&
+                  kStripeCodecShardCount == ::starfish::ec_geometry::kTotal,
+              "codec geometry must match the configured RS layout");
 
 // ---------------------------------------------------------------------------
 // GF(2^8) with primitive polynomial 0x1d (G1 sponge_rpc.hpp:33).  The
@@ -164,7 +163,7 @@ class SmallObjectStripeGf256 {
 
 // G1 SpongeShardParityLut (sponge_rpc.hpp:781-785).
 struct SmallObjectStripeShardParityLut {
-  uint8_t coef[kStripeCodecParityShards] = {0, 0};
+  uint8_t coef[kStripeCodecParityShards] = {};
   uint8_t mul[kStripeCodecParityShards][SmallObjectStripeGf256::kFieldSize] =
       {};
   uint16_t mul16[kStripeCodecParityShards][kStripeCodecGfPairLutSize] = {};
@@ -353,18 +352,36 @@ struct SmallObjectStripeIsaLEncodeTables {
         profile::runtime_ec_cpu::Operation::Setup);
     // Preserve the exact existing wire/recovery format. No matrix
     // generation or coefficient expansion is performed per group.
-    uint8_t coefficients[kStripeCodecParityShards * kStripeCodecDataShards] = {
-        1, 1, 1, 1, 1, 2, 4, 8,
-    };
+    uint8_t coefficients[kStripeCodecParityShards * kStripeCodecDataShards] = {};
+    if constexpr (::starfish::ec_geometry::kDefault) {
+      // Preserve the exact existing 4+2 ISA-L table initialization.
+      constexpr uint8_t kDefaultCoefficients[8] = {1, 1, 1, 1, 1, 2, 4, 8};
+      std::memcpy(coefficients, kDefaultCoefficients,
+                  sizeof(kDefaultCoefficients));
+    } else {
+      // Alternate layouts use the same systematic Vandermonde generator as
+      // the rebuild path.
+      uint8_t matrix[kStripeCodecShardCount * kStripeCodecDataShards] = {};
+      SmallObjectStripeGf256::build_generator_matrix(matrix);
+      for (size_t parity = 0; parity < kStripeCodecParityShards; ++parity) {
+        for (size_t data = 0; data < kStripeCodecDataShards; ++data) {
+          coefficients[parity * kStripeCodecDataShards + data] =
+              matrix[(kStripeCodecDataShards + parity) *
+                         kStripeCodecDataShards +
+                     data];
+        }
+      }
+    }
     ec_init_tables(kStripeCodecDataShards, kStripeCodecParityShards,
                    coefficients, bytes);
     for (size_t shard = 0; shard < kStripeCodecDataShards; ++shard) {
-      // ISA-L stores 32 expanded bytes per matrix coefficient, row-
-      // major. Gather the two entries of this column without another
-      // coefficient/matrix initialization.
-      std::memcpy(delta[shard], bytes + shard * 32, 32);
-      std::memcpy(delta[shard] + 32,
-                  bytes + (kStripeCodecDataShards + shard) * 32, 32);
+      // ISA-L expands coefficients in row-major parity/data order. Gather
+      // this data column into the compact per-input delta table.
+      for (size_t parity = 0; parity < kStripeCodecParityShards; ++parity) {
+        std::memcpy(delta[shard] + parity * 32,
+                    bytes + (parity * kStripeCodecDataShards + shard) * 32,
+                    32);
+      }
     }
   }
 };
@@ -391,7 +408,8 @@ inline bool small_object_stripe_encode_parity_delta(uint8_t data_shard_idx,
                                                     uint8_t *parity0_delta,
                                                     uint8_t *parity1_delta) {
   if (data_shard_idx >= kStripeCodecDataShards || data_delta == nullptr ||
-      parity0_delta == nullptr || parity1_delta == nullptr ||
+      parity0_delta == nullptr ||
+      (kStripeCodecParityShards > 1 && parity1_delta == nullptr) ||
       byte_count > static_cast<size_t>(INT_MAX)) {
     return false;
   }
@@ -400,8 +418,13 @@ inline bool small_object_stripe_encode_parity_delta(uint8_t data_shard_idx,
       profile::runtime_ec_cpu::Operation::Update);
   const auto &tables = detail::small_object_stripe_isal_tables();
   uint8_t *source[] = {const_cast<uint8_t *>(data_delta)};
-  uint8_t *parity[] = {parity0_delta, parity1_delta};
-  ec_encode_data(static_cast<int>(byte_count), 1, 2,
+  uint8_t *parity[kStripeCodecParityShards] = {};
+  parity[0] = parity0_delta;
+  if (kStripeCodecParityShards > 1) {
+    parity[kStripeCodecParityShards - 1] = parity1_delta;
+  }
+  ec_encode_data(static_cast<int>(byte_count), 1,
+                 kStripeCodecParityShards,
                  const_cast<uint8_t *>(tables.delta[data_shard_idx]), source,
                  parity);
   return true;
@@ -416,14 +439,19 @@ inline bool small_object_stripe_update_parity(uint8_t data_shard_idx,
                                               uint8_t *parity0,
                                               uint8_t *parity1) {
   if (data_shard_idx >= kStripeCodecDataShards || data_delta == nullptr ||
-      parity0 == nullptr || parity1 == nullptr ||
+      parity0 == nullptr ||
+      (kStripeCodecParityShards > 1 && parity1 == nullptr) ||
       byte_count > static_cast<size_t>(INT_MAX))
     return false;
   if (byte_count == 0) return true;
   profile::runtime_ec_cpu::Scope ec_scope(
       profile::runtime_ec_cpu::Operation::Update);
   const auto &tables = detail::small_object_stripe_isal_tables();
-  uint8_t *parity[] = {parity0, parity1};
+  uint8_t *parity[kStripeCodecParityShards] = {};
+  parity[0] = parity0;
+  if (kStripeCodecParityShards > 1) {
+    parity[kStripeCodecParityShards - 1] = parity1;
+  }
   ec_encode_data_update(static_cast<int>(byte_count), kStripeCodecDataShards,
                         kStripeCodecParityShards, data_shard_idx,
                         const_cast<uint8_t *>(tables.bytes),
@@ -482,13 +510,11 @@ inline bool small_object_stripe_encode_shards(
 // [new] Decode / rebuild.  G1 has no decoder: it recomputed parity deltas on the
 // write path and never had to recover a shard.  The scheme here is the standard
 // systematic-RS reconstruction on G1's own generator matrix: for the surviving
-// rows S, invert the 4x4 submatrix M = G[S] and reconstruct
+// rows S, invert the kData x kData submatrix M = G[S] and reconstruct
 //   missing shard m = sum_k ( sum_j G[m][j] * M^-1[j][k] ) * survivor[k],
-// i.e. every survivor contributes with one precomputed GF coefficient.  All 6
-// single-missing and all 15 double-missing shard sets are solvable because the
-// generator matrix is MDS: its identity rows are the four "infinity" points and
-// rows 4/5 are the evaluation points 1 and 2, so any 4 of its 6 rows are
-// independent.
+// i.e. every survivor contributes with one precomputed GF coefficient. The
+// supported systematic Vandermonde geometries are MDS, so any kData rows are
+// independent and all erasure sets up to kParity are recoverable.
 // ---------------------------------------------------------------------------
 class SmallObjectStripeRebuildTable {
  public:
@@ -497,16 +523,15 @@ class SmallObjectStripeRebuildTable {
   struct Plan {
     bool valid = false;
     uint8_t missing_count = 0;
-    uint8_t missing[kStripeCodecParityShards] = {0, 0};
-    uint8_t survivor[kStripeCodecDataShards] = {0, 0, 0, 0};
+    uint8_t missing[kStripeCodecParityShards] = {};
+    uint8_t survivor[kStripeCodecDataShards] = {};
     // coef[m][k]: coefficient of survivor k for the m-th missing shard.
     uint8_t coef[kStripeCodecParityShards][kStripeCodecDataShards] = {};
   };
 
   // Plan for one missing set: bit i of `missing_mask` means "shard i is
-  // missing".  Masks with 0 or more than 2 missing bits yield an invalid plan;
-  // the survivors used are the four lowest-indexed alive shards.  The
-  // 64-entry table is built on first use.
+  // missing". Masks with 0 or more than kParity missing bits yield an invalid
+  // plan; the kData lowest-indexed alive shards are used.
   static const Plan &for_mask(uint8_t missing_mask) {
     static const std::array<Plan, kMaskCount> plans = build_all();
     return plans[missing_mask & static_cast<uint8_t>(kMaskCount - 1)];
@@ -523,7 +548,7 @@ class SmallObjectStripeRebuildTable {
     return plans;
   }
 
-  // Gauss-Jordan inversion of a 4x4 GF(2^8) matrix; false iff singular.
+  // Gauss-Jordan inversion of the kData x kData GF(2^8) matrix.
   static bool invert_matrix(const uint8_t *m, uint8_t *inv) {
     constexpr size_t n = kStripeCodecDataShards;
     uint8_t a[n][2 * n];
@@ -578,7 +603,7 @@ class SmallObjectStripeRebuildTable {
 
   static void build_plan(uint8_t mask, Plan *plan) {
     *plan = Plan{};
-    uint8_t survivor_idx[kStripeCodecDataShards] = {0, 0, 0, 0};
+    uint8_t survivor_idx[kStripeCodecDataShards] = {};
     size_t survivor_count = 0;
     size_t missing_count = 0;
     for (uint8_t shard = 0; shard < kStripeCodecShardCount; shard++) {
@@ -593,13 +618,13 @@ class SmallObjectStripeRebuildTable {
     }
     if (missing_count == 0 || missing_count > kStripeCodecParityShards ||
         survivor_count < kStripeCodecDataShards) {
-      return;  // 0 or more than 2 missing shards, or fewer than 4 alive
+      return;  // unsupported erasure count or fewer than kData survivors
     }
 
     uint8_t matrix[kStripeCodecShardCount * kStripeCodecDataShards] = {};
     SmallObjectStripeGf256::build_generator_matrix(matrix);
-    // Any 4 of the alive rows work (the generator matrix is MDS), so the
-    // four lowest-indexed alive shards are used.
+    // Any kData alive rows work for these MDS geometries; use the lowest
+    // indexed surviving shards.
     uint8_t sub[kStripeCodecDataShards * kStripeCodecDataShards] = {};
     for (size_t k = 0; k < kStripeCodecDataShards; k++) {
       for (size_t j = 0; j < kStripeCodecDataShards; j++) {
@@ -637,7 +662,8 @@ inline bool small_object_stripe_rebuild_target(
     const SmallObjectStripeRebuildTable::Plan &plan, uint8_t missing_idx,
     const void *const survivor_ptrs[kStripeCodecDataShards], void *dst,
     size_t byte_count, size_t shard_offset = 0) {
-  if (!plan.valid || dst == nullptr) {
+  if (!plan.valid || survivor_ptrs == nullptr || dst == nullptr ||
+      shard_offset > std::numeric_limits<size_t>::max() - byte_count) {
     return false;
   }
   size_t slot = plan.missing_count;
@@ -665,23 +691,22 @@ inline bool small_object_stripe_rebuild_target(
   return true;
 }
 
-// Rebuild every missing shard of one stripe.
-//   alive_mask  one bit per shard: bit s set means shard s is alive (readable);
-//               its complement must name exactly 1 or 2 shards to rebuild.
-//   shards      one buffer per shard, data shards first (0..3) and parity
-//               shards last (4..5), indexed exactly like
-//               SmallObjectStripeManager::Stripe::shard_base / SlotLayout.
-//               The alive entries are read, the missing ones are written in
-//               place, so all six pointers must be non-null.
-// One call covers all 6 single-missing and all 15 double-missing sets; the
-// survivors actually used are the four lowest-indexed alive shards, and any
-// four alive shards are enough (the generator matrix is MDS).
+// Rebuild every missing shard of one stripe. alive_mask has one bit per shard
+// and its complement must name 1..kParity erasures. Buffers are ordered with
+// data shards first and parity shards last, as in Stripe::shard_base / SlotLayout.
+// All shard buffers are required because missing shards are written in place.
+// Every supported erasure set is covered; any kData survivors suffice.
 inline bool small_object_stripe_rebuild_shards(
     uint8_t alive_mask, void *const shards[kStripeCodecShardCount],
     size_t byte_count, size_t shard_offset = 0) {
+  if (shards == nullptr ||
+      (alive_mask & static_cast<uint8_t>(~::starfish::ec_geometry::kAllMask)) !=
+          0 ||
+      shard_offset > std::numeric_limits<size_t>::max() - byte_count) {
+    return false;
+  }
   const uint8_t missing_mask =
-      static_cast<uint8_t>(~alive_mask) &
-      static_cast<uint8_t>((1u << kStripeCodecShardCount) - 1u);
+      static_cast<uint8_t>(~alive_mask) & ::starfish::ec_geometry::kAllMask;
   if (missing_mask == 0) {
     return false;  // nothing to rebuild
   }
@@ -695,11 +720,11 @@ inline bool small_object_stripe_rebuild_shards(
     }
   }
   if (alive < kStripeCodecDataShards) {
-    return false;  // fewer than the four shards the code needs
+    return false;  // fewer than kData shards the code needs
   }
   const auto &plan = SmallObjectStripeRebuildTable::for_mask(missing_mask);
   if (!plan.valid) {
-    return false;  // more than 2 missing, or fewer than 4 alive
+    return false;  // more than kParity missing, or fewer than kData alive
   }
   const void *survivors[kStripeCodecDataShards];
   for (size_t k = 0; k < kStripeCodecDataShards; k++) {
@@ -715,22 +740,22 @@ inline bool small_object_stripe_rebuild_shards(
   return true;
 }
 
-// Rebuild a single missing shard from four explicitly listed survivors (the
-// repair path: one dead endpoint next to four live ones).  Any input order is
-// accepted; the survivors are sorted internally, because the plan's
-// coefficients and the plan's survivor slots are both in ascending shard order.
+// Rebuild one missing shard from kData explicitly listed survivors. Any input
+// order is accepted; survivors are sorted internally because plan coefficients
+// and survivor slots are both in ascending shard order.
 inline bool small_object_stripe_rebuild_one(
     uint8_t missing_shard_idx,
     const uint8_t survivor_idx[kStripeCodecDataShards],
     const void *const survivors[kStripeCodecDataShards], void *dst,
     size_t byte_count, size_t shard_offset = 0) {
-  if (missing_shard_idx >= kStripeCodecShardCount || dst == nullptr) {
+  if (missing_shard_idx >= kStripeCodecShardCount || survivor_idx == nullptr ||
+      survivors == nullptr || dst == nullptr ||
+      shard_offset > std::numeric_limits<size_t>::max() - byte_count) {
     return false;
   }
-  uint8_t sorted_idx[kStripeCodecDataShards] = {0, 0, 0, 0};
-  const void *sorted_ptrs[kStripeCodecDataShards] = {nullptr, nullptr, nullptr,
-                                                     nullptr};
-  uint8_t mask = static_cast<uint8_t>((1u << kStripeCodecShardCount) - 1u);
+  uint8_t sorted_idx[kStripeCodecDataShards] = {};
+  const void *sorted_ptrs[kStripeCodecDataShards] = {};
+  uint8_t mask = ::starfish::ec_geometry::kAllMask;
   for (size_t k = 0; k < kStripeCodecDataShards; k++) {
     if (survivor_idx[k] >= kStripeCodecShardCount || survivors[k] == nullptr ||
         survivor_idx[k] == missing_shard_idx) {

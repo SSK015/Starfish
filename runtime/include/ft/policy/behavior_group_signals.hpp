@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "ft/ec/ec_geometry.hpp"
 #include "ft/policy/behavior_group_policy.hpp"
 
 namespace starfish::cache::design2::behavior_group {
@@ -209,7 +210,7 @@ class ProtectionProfiles {
     result.remote_demand_byte_ratio_ppm =
         ratio_ppm(aggregate.remote_read_bytes, aggregate.demand_read_bytes);
     result.split_extra_requests_ppm = ratio_ppm(
-        multiply_saturated(aggregate.read_requests, 3),
+        multiply_saturated(aggregate.read_requests, ec_geometry::kData - 1),
         aggregate.demand_reads);
     result.complete_windows = state.history_count;
     return result;
@@ -821,7 +822,7 @@ class ProtectionProfiles {
         stable_quiet && aggregate.lifetime_samples >= 2 &&
         mean_lifetime >= kLongProtectedLifetimeNs;
     const auto split_extra_requests_ppm = ratio_ppm(
-        multiply_saturated(aggregate.read_requests, 3), aggregate.demand_reads);
+        multiply_saturated(aggregate.read_requests, ec_geometry::kData - 1), aggregate.demand_reads);
     const bool low_fanout =
         aggregate.demand_reads >= kMinEvidenceEvents &&
         split_extra_requests_ppm <= kLowSplitExtraRequestsPpm;

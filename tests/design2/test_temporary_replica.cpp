@@ -164,6 +164,14 @@ bool test_immutable_leases_and_rep_to_ec_swap() {
   }
   CHECK(discarded.size() == 2 && discarded[0] == 9003 && discarded[1] == 9004);
   CHECK(directory.find(alias).ec_address() == 9001);
+  directory.note_conversion_failure(Directory::ConversionFailure::Scratch);
+  directory.note_conversion_failure(Directory::ConversionFailure::Write);
+  const auto stats = directory.stats_snapshot();
+  CHECK(stats.conversion_failures == 2);
+  CHECK(stats.conversion_errors[static_cast<size_t>(
+            Directory::ConversionFailure::Scratch)] == 1);
+  CHECK(stats.conversion_errors[static_cast<size_t>(
+            Directory::ConversionFailure::Write)] == 1);
   CHECK(directory.erase(alias));
   CHECK(!directory.find(alias));
   CHECK(replicas_freed.load() == 0 && ec_freed.load() == 0);

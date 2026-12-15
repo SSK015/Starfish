@@ -151,7 +151,7 @@ class Server {
 
     server_info->addr = reinterpret_cast<uint64_t>(buffer);
     server_info->lid = port_attr.lid;
-    server_info->psn = psn;
+    server_info->psn = psn | protocol_tag(config);
     server_info->qp_count = qp_count;
     server_info->rkey = mr.memory_region->rkey;
 
@@ -162,6 +162,9 @@ class Server {
         tcp::send_all(conn_fd, server_info, server_info_size, 0);
     ASSERT(sent_size == server_info_size);
 
+    if (!matching_protocol(client_info_head.psn, config))
+      Configure::config_error("client and server EC layout or update protocol mismatch");
+    client_info_head.psn &= kPsnMask;
     // modify state to RTR/RTS
     for (size_t i = 0; i < qp_count; i++) {
       qps[i].ready_to_recv(client_info_head.lid, client_info_head.psn,

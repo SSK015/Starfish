@@ -65,8 +65,8 @@ CONFIG(size_t, ft_small_object_cutoff, 4096)
 // Each remote shard has the same size as a local allocator region (256 KiB).
 // See the static assertion in ft/ec/small_object_stripe.hpp.
 CONFIG(size_t, ft_small_stripe_shard_size_bytes, 256 * 1024)
-CONFIG(size_t, ft_ec_data_shards, 4)
-CONFIG(size_t, ft_ec_parity_shards, 2)
+CONFIG(size_t, ft_ec_data_shards, ::starfish::ec_geometry::kData)
+CONFIG(size_t, ft_ec_parity_shards, ::starfish::ec_geometry::kParity)
 // Optional ec_batch standby endpoint.  The endpoint is still configured and
 // connected with server_count at startup, but is excluded from new EC
 // allocations until a live endpoint is reported dead.  -1 keeps the legacy

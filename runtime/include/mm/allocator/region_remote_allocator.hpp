@@ -1161,7 +1161,8 @@ class RemoteGlobalHeap {
     // remaining endpoint out of initial placements, including Rep.
     second_standby_ = -1;
     if (standby_endpoint_ >= 0 && config.ft_background_rebuild &&
-        config.ft_background_rebuild_failures == 2 && endpoint_count_ >= 8) {
+        config.ft_background_rebuild_failures == 2 &&
+        endpoint_count_ >= ec_geometry::kTotal + 2) {
       second_standby_ = static_cast<int>(endpoint_count_ - 1);
       if (second_standby_ == standby_endpoint_) --second_standby_;
     }

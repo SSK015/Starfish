@@ -1,13 +1,15 @@
 #pragma once
 
+#include "ft/ec/ec_geometry.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 
 namespace starfish::rdma::ec_update {
 
-// One compute process coordinates a transaction over one dead data slot and
-// its two parity slots. PREPARE never modifies the visible registered memory.
+// One compute process coordinates a transaction over one data slot and all
+// parity slots. PREPARE never modifies visible registered memory.
 // A COMMIT decision is irrevocable; all surviving participants must acknowledge
 // it before the allocator exposes the replacement. Compute-process restart is
 // outside this in-memory protocol's failure model.
@@ -16,6 +18,9 @@ inline constexpr uint16_t kVersion = 1;
 inline constexpr size_t kMaxBytes = 4096;
 inline constexpr size_t kSlots = 64;
 inline constexpr size_t kReceiveDepth = 64;
+inline constexpr size_t kParticipantCount =
+    ::starfish::ec_geometry::kParity + 1;
+static_assert(kParticipantCount <= 8);
 
 enum class Op : uint8_t {
   DataPrepare = 1,
@@ -35,7 +40,7 @@ struct Message {
   uint32_t owner = 0;  // logical Evict worker; survives fibre migration
   uint16_t slot = 0;   // worker-private transaction position
   uint16_t bytes = 0;
-  uint8_t participant = 0;  // 0=data, 1=parity0, 2=parity1
+  uint8_t participant = 0;  // 0=data, then parity shards in order
   uint8_t response = 0;
   uint16_t reserved = 0;
   uint8_t payload[kMaxBytes]{};
@@ -43,18 +48,21 @@ struct Message {
 
 inline constexpr size_t kHeaderBytes = offsetof(Message, payload);
 
-// Approximate wire cost of the current 2PC update: DataPrepare request and
-// XOR-delta response, two ParityPrepare requests, and three prepare/commit
-// request-response pairs. Full-group EC publication sends six shard images.
-// The fixed headers keep tiny packed members from being selected solely by
-// payload size.
+// Estimate wire cost for one data prepare/delta response, one parity prepare
+// per parity shard, and prepare/commit acknowledgements from every
+// participant. Full-group publication writes every EC shard image.
+// Fixed headers keep tiny packed members from being selected only by payload.
 inline constexpr uint64_t incremental_2pc_cost_bytes(size_t update_bytes) {
-  return static_cast<uint64_t>(update_bytes) * 4 +
-         static_cast<uint64_t>(kHeaderBytes) * 12;
+  constexpr uint64_t parity = ::starfish::ec_geometry::kParity;
+  constexpr uint64_t participants = kParticipantCount;
+  return static_cast<uint64_t>(update_bytes) * (2 + parity) +
+         static_cast<uint64_t>(kHeaderBytes) *
+             (2 + 2 * parity + 2 * participants);
 }
 inline constexpr uint64_t full_group_write_cost_bytes(size_t group_bytes) {
-  return static_cast<uint64_t>(group_bytes) * 6 +
-         static_cast<uint64_t>(kHeaderBytes) * 6;
+  constexpr uint64_t total = ::starfish::ec_geometry::kTotal;
+  return static_cast<uint64_t>(group_bytes) * total +
+         static_cast<uint64_t>(kHeaderBytes) * total;
 }
 inline constexpr bool incremental_2pc_is_cheaper(size_t update_bytes,
                                                   size_t group_bytes) {
@@ -79,7 +87,8 @@ inline size_t wire_bytes(const Message &m) {
 }
 inline bool valid(const Message &m, size_t wire_size) {
   return m.magic == kMagic && m.version == kVersion && m.generation != 0 &&
-         m.slot < kSlots && m.participant < 3 && m.response <= 1 &&
+         m.slot < kSlots && m.participant < kParticipantCount &&
+         m.response <= 1 &&
          m.op >= Op::DataPrepare && m.op <= Op::Abort && m.bytes > 0 &&
          m.bytes <= kMaxBytes && wire_size == wire_bytes(m);
 }

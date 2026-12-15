@@ -110,7 +110,9 @@ class Participant {
             ? 1
             : static_cast<uint16_t>(request.bytes > kMaxBytes ? kMaxBytes
                                                               : request.bytes);
-    response.participant = request.participant < 3 ? request.participant : 0;
+    response.participant = request.participant < kParticipantCount
+                                ? request.participant
+                                : 0;
     response.response = 1;
     return response;
   }

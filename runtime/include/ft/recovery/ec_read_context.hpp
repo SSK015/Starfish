@@ -156,17 +156,10 @@ struct alignas(256) EcReadContext {
 
   // State layout (all fields are updated through compare_exchange):
   //
-  //   [ 0,15] generation
-  //   [   16] active
-  //   [17,22] alive mask
-  //   [23,28] posted mask
-  //   [29,34] completed mask
-  //   [35,40] failed mask
-  //   [   41] posting closed
-  //   [   42] finalizer claimed
-  //   [   43] generation retired
+  // Low 16 bits are the generation, followed by the active bit,
+  // four geometry-width masks and the posting/finalizer/retirement flags.
   //
-  // Bits 44..63 are reserved and always zero.
+  // Bits above the retirement flag are reserved and always zero.
   std::atomic<uint64_t> state_{0};
   std::atomic<EcReadContext *> return_next_{nullptr};
   EcReadContextPool *pool_ = nullptr;
@@ -458,13 +451,14 @@ class EcReadContextPool {
   static constexpr uint64_t kGenerationShift = 0;
   static constexpr uint64_t kActiveShift = 16;
   static constexpr uint64_t kAliveShift = 17;
-  static constexpr uint64_t kPostedShift = 23;
-  static constexpr uint64_t kCompletedShift = 29;
-  static constexpr uint64_t kFailedShift = 35;
-  static constexpr uint64_t kPostingClosedShift = 41;
-  static constexpr uint64_t kFinalizerClaimShift = 42;
-  static constexpr uint64_t kRetiredShift = 43;
-  static constexpr uint64_t kSixBitMask = 0x3f;
+  static constexpr uint64_t kPostedShift = kAliveShift + kEcReadSegmentCount;
+  static constexpr uint64_t kCompletedShift = kPostedShift + kEcReadSegmentCount;
+  static constexpr uint64_t kFailedShift = kCompletedShift + kEcReadSegmentCount;
+  static constexpr uint64_t kPostingClosedShift = kFailedShift + kEcReadSegmentCount;
+  static constexpr uint64_t kFinalizerClaimShift = kPostingClosedShift + 1;
+  static constexpr uint64_t kRetiredShift = kFinalizerClaimShift + 1;
+  static_assert(kRetiredShift < 64);
+  static constexpr uint64_t kSegmentBits = (1ull << kEcReadSegmentCount) - 1;
 
   struct Owner {
     // This mutex is strictly owner-side allocation/free-list state.  It is
@@ -488,19 +482,19 @@ class EcReadContextPool {
   }
 
   static uint8_t state_alive_mask(uint64_t state) noexcept {
-    return static_cast<uint8_t>((state >> kAliveShift) & kSixBitMask);
+    return static_cast<uint8_t>((state >> kAliveShift) & kSegmentBits);
   }
 
   static uint8_t state_posted_mask(uint64_t state) noexcept {
-    return static_cast<uint8_t>((state >> kPostedShift) & kSixBitMask);
+    return static_cast<uint8_t>((state >> kPostedShift) & kSegmentBits);
   }
 
   static uint8_t state_completed_mask(uint64_t state) noexcept {
-    return static_cast<uint8_t>((state >> kCompletedShift) & kSixBitMask);
+    return static_cast<uint8_t>((state >> kCompletedShift) & kSegmentBits);
   }
 
   static uint8_t state_failed_mask(uint64_t state) noexcept {
-    return static_cast<uint8_t>((state >> kFailedShift) & kSixBitMask);
+    return static_cast<uint8_t>((state >> kFailedShift) & kSegmentBits);
   }
 
   static bool state_posting_closed(uint64_t state) noexcept {
@@ -527,11 +521,11 @@ class EcReadContextPool {
     uint64_t state =
         static_cast<uint64_t>(generation) & kEcReadContextGenerationMask;
     if (active) state |= uint64_t{1} << kActiveShift;
-    state |= (static_cast<uint64_t>(alive) & kSixBitMask) << kAliveShift;
-    state |= (static_cast<uint64_t>(posted) & kSixBitMask) << kPostedShift;
-    state |= (static_cast<uint64_t>(completed) & kSixBitMask)
+    state |= (static_cast<uint64_t>(alive) & kSegmentBits) << kAliveShift;
+    state |= (static_cast<uint64_t>(posted) & kSegmentBits) << kPostedShift;
+    state |= (static_cast<uint64_t>(completed) & kSegmentBits)
              << kCompletedShift;
-    state |= (static_cast<uint64_t>(failed) & kSixBitMask) << kFailedShift;
+    state |= (static_cast<uint64_t>(failed) & kSegmentBits) << kFailedShift;
     if (posting_closed) state |= uint64_t{1} << kPostingClosedShift;
     if (finalizer_claimed) state |= uint64_t{1} << kFinalizerClaimShift;
     if (retired) state |= uint64_t{1} << kRetiredShift;

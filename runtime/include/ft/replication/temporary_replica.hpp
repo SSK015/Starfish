@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ft/ec/ec_geometry.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -25,7 +27,10 @@ using GroupId = std::uint64_t;
 using DomainId = std::uint32_t;
 using RegionKey = std::uintptr_t;
 using Clock = std::chrono::steady_clock;
-inline constexpr std::size_t kTotalCopiesForEc42 = 3;
+inline constexpr std::size_t kTotalCopies =
+    ::starfish::ec_geometry::kParity + 1;
+// Preserve the former public name for existing tests and integrations.
+inline constexpr std::size_t kTotalCopiesForEc42 = kTotalCopies;
 inline constexpr std::size_t kMaxCandidateScan = 64;
 inline constexpr Alias kAliasTag = Alias{1} << 47;
 inline constexpr Alias kAliasAddressMask = (Alias{1} << 48) - 1;
@@ -46,7 +51,7 @@ struct ReplicaCopy {
   friend constexpr bool operator==(const ReplicaCopy &,
                                    const ReplicaCopy &) = default;
 };
-using CopyList = std::array<ReplicaCopy, kTotalCopiesForEc42>;
+using CopyList = std::array<ReplicaCopy, kTotalCopies>;
 using Cleanup = std::function<void(GroupId, const CopyList &)>;
 using EcCleanup = std::function<void(std::uint64_t)>;
 
@@ -375,6 +380,11 @@ class Directory {
   };
 
  public:
+  enum class ConversionFailure : uint8_t {
+    Capacity, Scratch, Read, Encode, Write, Publication, Layout, Shutdown, Count
+  };
+  static constexpr size_t kFailureKinds =
+      static_cast<size_t>(ConversionFailure::Count);
   struct StatsSnapshot {
     BudgetSnapshot budget;
     std::uint64_t writes_succeeded = 0;
@@ -387,6 +397,7 @@ class Directory {
     std::uint64_t conversions_packed_objects = 0;
     std::uint64_t conversions_split_objects = 0;
     std::uint64_t conversion_failures = 0;
+    std::array<std::uint64_t, kFailureKinds> conversion_errors{};
     std::uint64_t reclaimed_objects = 0;
     std::uint64_t reclaimed_copies = 0;
     std::uint64_t reclaimed_bytes = 0;
@@ -771,7 +782,7 @@ class Directory {
   // Rep admission follows the paper's current-slack rule for memory and
   // bandwidth. Message slack only has to cover this request's RDMA posts.
   bool budget_slack(
-      std::uint64_t messages_needed = kTotalCopiesForEc42,
+      std::uint64_t messages_needed = kTotalCopies,
       Clock::time_point now = Clock::now()) const {
     const auto snapshot = budget_snapshot(now);
     return snapshot.memory_limit_bytes != 0 &&
@@ -784,7 +795,7 @@ class Directory {
            snapshot.messages_free() >= messages_needed;
   }
   bool budget_slack(Clock::time_point now) const {
-    return budget_slack(kTotalCopiesForEc42, now);
+    return budget_slack(kTotalCopies, now);
   }
 
   // Copy ownership transfers only on nonzero return. Each copy names a distinct
@@ -1072,8 +1083,9 @@ class Directory {
   void note_repair_failure() noexcept {
     repairs_failed_.fetch_add(1, std::memory_order_relaxed);
   }
-  void note_conversion_failure() noexcept {
-    conversion_failures_.fetch_add(1, std::memory_order_relaxed);
+  void note_conversion_failure(ConversionFailure kind) noexcept {
+    conversion_errors_[static_cast<size_t>(kind)].fetch_add(
+        1, std::memory_order_relaxed);
   }
   void note_conversion_whole_objects(std::size_t count) noexcept {
     conversions_whole_objects_.fetch_add(count, std::memory_order_relaxed);
@@ -1095,7 +1107,7 @@ class Directory {
                            ? max
                            : object_bytes * static_cast<std::uint64_t>(copies);
     reclaimed_bytes_.fetch_add(bytes, std::memory_order_relaxed);
-    if (copies == kTotalCopiesForEc42)
+    if (copies == kTotalCopies)
       reclaimed_objects_.fetch_add(1, std::memory_order_relaxed);
   }
 
@@ -1121,8 +1133,11 @@ class Directory {
         conversions_packed_objects_.load(std::memory_order_relaxed);
     result.conversions_split_objects =
         conversions_split_objects_.load(std::memory_order_relaxed);
-    result.conversion_failures =
-        conversion_failures_.load(std::memory_order_relaxed);
+    for (size_t i = 0; i < kFailureKinds; ++i) {
+      result.conversion_errors[i] =
+          conversion_errors_[i].load(std::memory_order_relaxed);
+      result.conversion_failures += result.conversion_errors[i];
+    }
     result.reclaimed_objects =
         reclaimed_objects_.load(std::memory_order_relaxed);
     result.reclaimed_copies =
@@ -1146,7 +1161,13 @@ class Directory {
         << " conversions_packed_groups=" << stats.conversions_packed_groups
         << " conversions_packed_objects=" << stats.conversions_packed_objects
         << " conversions_split_objects=" << stats.conversions_split_objects
-        << " conversion_failures=" << stats.conversion_failures
+        << " conversion_failures=" << stats.conversion_failures;
+    constexpr const char *names[] = {"capacity", "scratch", "read", "encode",
+                                     "write", "publication", "layout", "shutdown"};
+    static_assert(sizeof(names) / sizeof(*names) == kFailureKinds);
+    for (size_t i = 0; i < kFailureKinds; ++i)
+      out << " conversion_" << names[i] << "_failures=" << stats.conversion_errors[i];
+    out
         << " reclaimed_objects=" << stats.reclaimed_objects
         << " reclaimed_copies=" << stats.reclaimed_copies
         << " reclaimed_bytes=" << stats.reclaimed_bytes
@@ -1249,7 +1270,7 @@ class Directory {
   std::atomic<std::uint64_t> conversions_packed_groups_{0};
   std::atomic<std::uint64_t> conversions_packed_objects_{0};
   std::atomic<std::uint64_t> conversions_split_objects_{0};
-  std::atomic<std::uint64_t> conversion_failures_{0};
+  std::array<std::atomic<std::uint64_t>, kFailureKinds> conversion_errors_{};
   std::atomic<std::uint64_t> reclaimed_objects_{0};
   std::atomic<std::uint64_t> reclaimed_copies_{0};
   std::atomic<std::uint64_t> reclaimed_bytes_{0};

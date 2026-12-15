@@ -3,6 +3,8 @@
  */
 #pragma once
 
+#include "ft/ec/ec_geometry.hpp"
+
 #include <infiniband/verbs.h>
 
 #include <arpa/inet.h>
@@ -119,13 +121,8 @@ struct Configure {
   enum FaultToleranceMethod { FT_NONE, FT_SPONGE, FT_EC_BATCH };
   FaultToleranceMethod ft_method_type = FT_NONE;
 
-  // Endpoints one ec_batch group needs: 4 data + 2 parity segments, each on
-  // its own endpoint.  Kept next to the enum because is_ec_batch_mode()'s
-  // server_count check is derived from it.
-  static constexpr size_t ft_ec_batch_endpoint_count = 6;
-  // A configured standby needs one additional endpoint beyond the six
-  // endpoints occupied by a group.  The standby remains connected and
-  // registered, but allocation excludes it until a failure is reported.
+  // Each segment in one group occupies a separate failure domain.
+  static constexpr size_t ft_ec_batch_endpoint_count = ec_geometry::kTotal;
   static constexpr size_t ft_ec_batch_standby_server_count =
       ft_ec_batch_endpoint_count + 1;
 
@@ -201,6 +198,13 @@ struct Configure {
   }
 
   void post_process_config() {
+    // Validate here as well as in self_check: the memory-server binary
+    // parses config but does not run the compute-side allocator checks.
+    if (ft_ec_data_shards != ec_geometry::kData ||
+        ft_ec_parity_shards != ec_geometry::kParity)
+      config_error("configured EC layout disagrees with this build (" +
+                   std::to_string(ec_geometry::kData) + "+" +
+                   std::to_string(ec_geometry::kParity) + ")");
     if (ft_reclaim_dead_ratio_bp > 10000)
       config_error("ft_reclaim_dead_ratio_bp must be in [0,10000]");
     if (profiling_method == "fine-grained") {
@@ -380,7 +384,7 @@ struct Configure {
     if (endpoint_count < standby_count ||
         endpoint_count - standby_count < ft_ec_batch_endpoint_count) {
       config_error(
-          "temporary replication requires at least six active failure domains");
+          "temporary replication requires one active failure domain per EC shard");
     }
     if (server_addr_list.size() != endpoint_count) {
       config_error(
@@ -617,10 +621,12 @@ struct Configure {
       if (ft_background_rebuild_failures < 1 ||
           ft_background_rebuild_failures > 2)
         config_error("ft_background_rebuild_failures must be 1 or 2");
-      if (ft_background_rebuild_failures == 2 &&
-          (server_count < 8 || server_count > 64))
-        config_error(
-            "dual background rebuild requires 8..64 endpoints (at least six survivors)");
+      if (ft_background_rebuild_failures > ec_geometry::kParity ||
+          server_count < static_cast<int>(ec_geometry::kTotal +
+                                          ft_background_rebuild_failures) ||
+          (ft_background_rebuild_failures == 2 && server_count > 64))
+        config_error("background repair requires one spare per expected "
+                     "failure and cannot exceed the EC parity count");
       const char *pool = std::getenv("FARLIB_SEPARATE_BACKGROUND_CLUSTER");
       if (!pool || std::string(pool) != "1")
         config_error(
@@ -638,18 +644,10 @@ struct Configure {
         config_error("ft_method=" + ft_method + " requires exclusive_cache=1");
       }
 
-      // ec_batch needs one endpoint per segment: the four data and two
-      // parity segments of a group are written to six *distinct*
-      // endpoints.  Checked before the generic per-shard check so an
-      // ec_batch run reports its own requirement, not a stripe one.
-      if (is_ec_batch_mode() &&
-          server_count < static_cast<int>(ft_ec_batch_endpoint_count)) {
-        config_error("ft_method=" + ft_method + " requires server_count >= " +
-                     std::to_string(ft_ec_batch_endpoint_count) +
-                     " (the 4 data + 2 parity segments of one group must land "
-                     "on 6 distinct endpoints), got " +
-                     std::to_string(server_count));
-      }
+      if (!ec_geometry::kDefault &&
+          (ft_method_type == FT_SPONGE || ft_incremental_one_sided))
+        config_error("alternate layouts require the batched EC writer with "
+                     "fresh groups or prepare/commit updates");
       if (server_count < static_cast<int>(ec_shard_count)) {
         config_error("ft_method=" + ft_method + " requires server_count >= " +
                      std::to_string(ec_shard_count) +
@@ -658,7 +656,7 @@ struct Configure {
       }
       // The standby is an ordinary configured/connected endpoint.  It
       // only changes allocation placement for ec_batch, where one
-      // additional endpoint is required beyond the six group slots.
+      // additional endpoint is required beyond the active group slots.
       // Keep ft_method=none (and the existing sponge/no-standby path)
       // byte-for-byte compatible when the option is left at -1.
       if (is_ec_batch_mode() && ft_standby_endpoint >= 0) {
@@ -666,7 +664,7 @@ struct Configure {
           config_error("ft_method=" + ft_method +
                        " with ft_standby_endpoint requires server_count >= " +
                        std::to_string(ft_ec_batch_standby_server_count) +
-                       " (six active endpoints plus one standby), got " +
+                       " (one active endpoint per shard plus one standby), got " +
                        std::to_string(server_count));
         }
         if (ft_standby_endpoint >= server_count) {
@@ -675,12 +673,6 @@ struct Configure {
               std::to_string(ft_standby_endpoint) +
               " for server_count=" + std::to_string(server_count));
         }
-      }
-      if (ft_ec_data_shards != 4 || ft_ec_parity_shards != 2) {
-        config_error("ft_method=" + ft_method +
-                     " supports only a 4+2 EC layout, got " +
-                     std::to_string(ft_ec_data_shards) + "+" +
-                     std::to_string(ft_ec_parity_shards));
       }
       if (ft_small_object_cutoff == 0) {
         config_error("ft_small_object_cutoff must be > 0");
@@ -695,8 +687,9 @@ struct Configure {
       if (behavior_group) {
         std::cout << "behavior_group enabled=1 classes=6"
                      " small=whole_size_class max_whole_bytes=4096"
-                     " large=split4 codec=isa-l layout=4+2"
-                     " incremental_server_parity="
+                     " large=profiled codec=isa-l layout="
+                  << ft_ec_data_shards << '+' << ft_ec_parity_shards
+                  << " incremental_server_parity="
                   << (ft_incremental_update && !ft_incremental_one_sided)
                   << " incremental_worker_rmw=" << ft_incremental_one_sided
                   << std::endl;

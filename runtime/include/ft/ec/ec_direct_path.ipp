@@ -55,7 +55,8 @@ inline void ConcurrentArrayCache::init_ec_direct_writes() {
   }
   std::cout << "INFO: ec_direct enabled=1 data_copy=0 persistent_rounds=1"
             << " fixed_parity_token=1 owners=" << ec_persistent_owner_count_
-            << " slots_per_owner=128 parity_slot_bytes=8192 zero_pad_bytes=4096"
+            << " slots_per_owner=128 parity_slot_bytes=" << Bank::kParityBytesPerSlot
+            << " zero_pad_bytes=" << Bank::kZeroPadBytes
             << " bank_init_count=" << ec_persistent_owner_count_ << std::endl;
 }
 
@@ -69,7 +70,7 @@ ConcurrentArrayCache::persistent_evict_buffers(size_t owner) {
 
 // Only conflicts with a borrowed source take this path. Normal mutable LOCAL
 // accesses already have dirty=1 and never reach it. Rescue is kept clean until
-// all six DMA operations finish; read-only rescue remains entirely nonblocking.
+// all configured DMA operations finish; read-only rescue remains entirely nonblocking.
 inline void ConcurrentArrayCache::wait_ec_write_source(FarObjectEntry &entry) {
   if (!ec_direct_bank_ && !::starfish::get_config().temporary_replication_enabled())
     return;
@@ -222,7 +223,7 @@ inline size_t ConcurrentArrayCache::post_ec_direct_pending(
     if (!bank_entry) ERROR("ec_direct: stale pending token");
     const auto &record = bank_entry->record;
     bool fits = true;
-    for (size_t s = 0; s < 6; ++s) {
+    for (size_t s = 0; s < ec_batch::EcDirectWriteBank::kSegmentsPerGroup; ++s) {
       const auto &segment = record.group.segments[s];
       if (segment.endpoint_idx >= buffers.server_count ||
           segment.slot_size != record.slot_size)
@@ -236,7 +237,7 @@ inline size_t ConcurrentArrayCache::post_ec_direct_pending(
         fits = false;
     }
     if (!fits) break;
-    for (size_t s = 0; s < 6; ++s) {
+    for (size_t s = 0; s < ec_batch::EcDirectWriteBank::kSegmentsPerGroup; ++s) {
       const auto &segment = record.group.segments[s];
       const uint64_t wr_id = ec_batch::encode_ec_batch_wr_id(token, s);
       if (ec_recovery_endpoint_is_dead(segment.endpoint_idx)) {
@@ -249,7 +250,7 @@ inline size_t ConcurrentArrayCache::post_ec_direct_pending(
       const auto mapped = config.map_remote_addr(segment.addr);
       ASSERT(mapped.first == segment.endpoint_idx);
       ASSERT(mapped.second + record.slot_size <= config.server_buffer_size);
-      if (s < 4 && record.objects[s]) {
+      if (s < ec_batch::EcDirectWriteBank::kDataSlots && record.objects[s]) {
         client->build_send_wr(batch.wrs[i], sges[0], mapped.second,
                               const_cast<void *>(record.objects[s]),
                               record.object_sizes[s], wr_id, true,
@@ -261,7 +262,9 @@ inline size_t ConcurrentArrayCache::post_ec_direct_pending(
           batch.wrs[i].num_sge = 2;
         }
       } else {
-        void *source = s < 4 ? record.zero_pad : record.parity[s - 4];
+        void *source = s < ec_batch::EcDirectWriteBank::kDataSlots
+                          ? record.zero_pad
+                          : record.parity[s - ec_batch::EcDirectWriteBank::kDataSlots];
         client->build_send_wr(batch.wrs[i], sges[0], mapped.second, source,
                               record.slot_size, wr_id, true, IBV_WR_RDMA_WRITE,
                               segment.endpoint_idx);
@@ -350,10 +353,10 @@ inline void ConcurrentArrayCache::complete_ec_direct_write(uint64_t token,
     return;
   }
   if (!entry->recoverable())
-    ERROR("ec_direct: fewer than four durable segments");
+    ERROR("ec_direct: fewer than configured data-shard durable segments");
   const int standby = ::starfish::get_config().ft_standby_endpoint;
   if (standby >= 0) {
-    for (size_t s = 0; s < 6; ++s) {
+    for (size_t s = 0; s < ec_batch::EcDirectWriteBank::kSegmentsPerGroup; ++s) {
       if (entry->record.group.segments[s].endpoint_idx ==
               static_cast<size_t>(standby) &&
           (entry->failed & (1u << s)) == 0) {
@@ -372,7 +375,7 @@ inline void ConcurrentArrayCache::complete_ec_direct_write(uint64_t token,
               << " failed_mask=" << static_cast<unsigned>(entry->failed)
               << std::endl;
   ec_diag_complete_last_.fetch_add(1, std::memory_order_relaxed);
-  for (size_t i = 0; i < 4; ++i) {
+  for (size_t i = 0; i < ec_batch::EcDirectWriteBank::kDataSlots; ++i) {
     if (auto *object = const_cast<void *>(entry->record.objects[i])) {
       auto *block = static_cast<::starfish::allocator::BlockHead *>(object) - 1;
       ::starfish::allocator::release_ec_write_source(block);

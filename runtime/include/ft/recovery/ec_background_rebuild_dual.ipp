@@ -44,9 +44,9 @@ inline void ConcurrentArrayCache::background_rebuild_work_dual() {
           << " tid=" << syscall(SYS_gettid) << " cpu=" << sched_getcpu()
           << " workers=" << kWorkers << " pipeline_depth=" << kPipelineDepth
           << " io_slots_per_job=" << kDualOpsPerJob << " scratch_bytes="
-          << kWorkers * kPipelineDepth * 6 * SmallObjectStripeShardSize
+          << kWorkers * kPipelineDepth * kDualOpsPerJob * SmallObjectStripeShardSize
           << " pacing_burst_bytes=" << kBurstBytes
-          << " verification=rdma_write_completion read_policy=four_survivors_shared"
+          << " verification=rdma_write_completion read_policy=minimum_survivors_shared"
           << " expected_failures=2 failed_mask=" << failed_mask
           << " replacement_policy=spare_then_unused_healthy"
           << " read_accounting=first_missing_role";
@@ -63,7 +63,7 @@ inline void ConcurrentArrayCache::background_rebuild_work_dual() {
   }
   if (ec_recovery_endpoint_is_dead(standby))
     ERROR("ec_background_rebuild: no healthy standby");
-  constexpr size_t parts_per_job = 6;  // four survivors, up to two outputs
+  constexpr size_t parts_per_job = kDualOpsPerJob;
   const size_t bytes = SmallObjectStripeShardSize;
   const size_t scratch_bytes = kPipelineDepth * parts_per_job * bytes;
   void *storage = nullptr;
@@ -96,9 +96,9 @@ inline void ConcurrentArrayCache::background_rebuild_work_dual() {
     Manager::BackgroundRebuildSet view;
     std::array<Io, kDualOpsPerJob> io;
     std::array<void *, parts_per_job> parts{};
-    std::array<uint8_t, 4> selected{};
+    std::array<uint8_t, ec_geometry::kData> selected{};
     uint64_t stripe_id = 0;
-    std::array<uint64_t, 6> targets;
+    std::array<uint64_t, ec_geometry::kTotal> targets;
     std::array<uint8_t, 2> missing{};
     std::array<size_t, 2> target_endpoints{};
     uint8_t missing_count = 0, posted_writes = 0;
@@ -300,7 +300,7 @@ inline void ConcurrentArrayCache::background_rebuild_work_dual() {
         size_t selected = 0;
         job.missing_count = 0;
         uint64_t occupied_endpoints = failed_mask;
-        for (uint8_t s = 0; s < 6; ++s) {
+        for (uint8_t s = 0; s < ec_geometry::kTotal; ++s) {
           if (job.view.missing_mask & (1u << s)) {
             if (job.missing_count == 2) {
               shared.failed.store(true);
@@ -309,10 +309,10 @@ inline void ConcurrentArrayCache::background_rebuild_work_dual() {
             job.missing[job.missing_count++] = s;
           } else {
             occupied_endpoints |= uint64_t(1) << job.view.endpoint[s];
-            if (selected < 4) job.selected[selected++] = s;
+            if (selected < ec_geometry::kData) job.selected[selected++] = s;
           }
         }
-        if (shared.failed.load() || selected != 4 || job.missing_count == 0) {
+        if (shared.failed.load() || selected != ec_geometry::kData || job.missing_count == 0) {
           shared.failed.store(true);
           break;
         }
@@ -343,7 +343,7 @@ inline void ConcurrentArrayCache::background_rebuild_work_dual() {
         progressed = true;
       }
       if (job.stage == Stage::ReadPost) {
-        while (job.posted_reads < 4) {
+        while (job.posted_reads < ec_geometry::kData) {
           const size_t i = job.posted_reads;
           if (!try_post(job.io[i], job.view.original_base[job.selected[i]],
                         job.parts[i], false, job.view.endpoint[job.missing[0]]))
@@ -351,20 +351,20 @@ inline void ConcurrentArrayCache::background_rebuild_work_dual() {
           ++job.posted_reads;
           progressed = true;
         }
-        if (job.posted_reads == 4) job.stage = Stage::ReadWait;
+        if (job.posted_reads == ec_geometry::kData) job.stage = Stage::ReadWait;
       }
       if (job.stage == Stage::ReadWait) {
         bool ready = true;
-        for (size_t i = 0; i < 4; ++i) ready = ready && job.io[i].result == 1;
+        for (size_t i = 0; i < ec_geometry::kData; ++i) ready = ready && job.io[i].result == 1;
         if (ready) {
-          const void *survivors[4]{job.parts[0], job.parts[1], job.parts[2],
-                                   job.parts[3]};
+          const void *survivors[ec_geometry::kData]{};
+          std::copy_n(job.parts.begin(), ec_geometry::kData, survivors);
           const auto begin = ec_recovery_profile_now_ns();
           bool ok = true;
           for (size_t m = 0; m < job.missing_count; ++m)
             ok = ok && SmallObjectStripeEncoder::rebuild_one(
                            job.missing[m], job.selected.data(), survivors,
-                           job.parts[4 + m], bytes);
+                           job.parts[ec_geometry::kData + m], bytes);
           decode_ns += ec_recovery_profile_now_ns() - begin;
           if (!ok) {
             shared.failed.store(true);
@@ -387,7 +387,7 @@ inline void ConcurrentArrayCache::background_rebuild_work_dual() {
             shared.failed.store(true);
             break;
           }
-          if (!try_post(job.io[4 + m], target, job.parts[4 + m], true,
+          if (!try_post(job.io[ec_geometry::kData + m], target, job.parts[ec_geometry::kData + m], true,
                         job.view.endpoint[shard]))
             break;
           ++job.posted_writes;
@@ -399,7 +399,7 @@ inline void ConcurrentArrayCache::background_rebuild_work_dual() {
       if (job.stage == Stage::WriteWait) {
         bool ready = true;
         for (size_t m = 0; m < job.missing_count; ++m)
-          ready = ready && job.io[4 + m].result == 1;
+          ready = ready && job.io[ec_geometry::kData + m].result == 1;
         if (!ready) continue;
         if (stopping()) break;
         // Both output WRs must complete before any redirection is
@@ -536,7 +536,7 @@ inline void ConcurrentArrayCache::background_rebuild_work_dual() {
         << " sq_full=" << shared.sq_full.load()
         << " cq_polls=" << shared.cq_polls.load() << " in_flight=0"
         << " expected_failures=2 failed_mask=" << failed_mask
-        << " read_policy=four_survivors_shared read_accounting=first_missing_role";
+        << " read_policy=minimum_survivors_shared read_accounting=first_missing_role";
     std::cout << (out.str() + "\n") << std::flush;
   }
 }

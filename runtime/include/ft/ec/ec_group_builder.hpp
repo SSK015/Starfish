@@ -1,42 +1,14 @@
 // ---------------------------------------------------------------------------
-// ec_batch write path, stage A2b - group accumulator + local RS(4,2) encode.
+// ec_batch write path: worker-local group accumulation and configured RS encode.
 //
-// One EcGroupBuilderT accumulates up to four objects into one slot group of the
-// EC stripe allocator, encodes the two parity segments locally and publishes the
-// sealed group.  This stage does NOT post any RDMA work: it stops at the point
-// where the six segments of a group are known (remote addr + endpoint per
-// segment) and the six source buffers are staged inside the registered client
-// MR.  The next stage consumes the published records and issues the six
-// single-sided WRITEs.
+// EcGroupBuilderT collects objects into the data shards of one allocator slot
+// group. It copies each object to registered staging memory, zero-fills unused
+// data shards, computes parity, seals the group, and queues the immutable
+// record for the later RDMA posting and completion stages. Groups may be
+// flushed while partial; the live mask distinguishes objects from zero holes.
 //
-// Per group:
-//   1. add_object() borrows one staging group slot from EcStagingPool, asks the
-//      allocator for a group of the object's size class (allocate_slot_group),
-//      copies the object into data slot i (zero padded to the group's slot
-//      size) and records the object pointer + size.
-//   2. When the fourth object arrives (or on an explicit flush()), the holes
-//      are zero filled, the two parity slots are computed with the ported
-//      GF(2^8) codec over exactly slot_size bytes, and the group is sealed with
-//      the 4-bit live mask (seal_slot_group).  Sealing is what makes the group
-//      visible to the allocation side and irreversible here: after this call
-//      the group takes no further objects and the record is immutable.
-//   3. The sealed group is appended to a FIFO of pending groups.  The next
-//      stage pops it with pop_pending(), posts the six writes and gives the
-//      staging slot back with release_sent() after the last CQE.
-//
-// Consistency model: a group is allocated, sealed and reused as a whole.  There
-// is no incremental update, no read-modify-write and no lock outside this class;
-// an object that is not among the four live shards of its group is a zero-filled
-// hole that the decoder still accounts for (live mask).
-//
-// Failure policy - nothing is silently dropped:
-//   * staging pool exhausted  -> kStagingExhausted (no group was allocated)
-//   * pending FIFO full       -> kPendingQueueFull, the *unsealed* group stays
-//                                staged; retry flush() after pop_pending()
-//   * allocator refused       -> kManagerRejected (staging slot returned)
-//   * encode/seal refused     -> kEncodeRejected / kSealRejected; the staging
-//                                slot is returned and the group is released as
-//                                a whole (mark_dead_group) so no slot leaks
+// Staging exhaustion, allocator refusal, codec/seal errors, and pending-queue
+// pressure retain explicit status and cleanup paths.
 // ---------------------------------------------------------------------------
 #pragma once
 #include "profiling/evict_breakdown.hpp"
@@ -61,8 +33,7 @@ struct PackedSource {
   uint32_t size;
 };
 
-// The group shape, the staging shape and the codec shape must be the same
-// 4 data + 2 parity / six-segment geometry.
+// Group, staging, allocator and codec must share the selected RS geometry.
 static_assert(kEcBatchDataSlots == kSmallObjectStripeDataShards,
               "ec_batch staging must match the allocator's data shards");
 static_assert(kEcBatchParitySlots == kSmallObjectStripeParityShards,
@@ -70,24 +41,24 @@ static_assert(kEcBatchParitySlots == kSmallObjectStripeParityShards,
 static_assert(kEcBatchSegmentsPerGroup == kSmallObjectStripeShardCount,
               "ec_batch staging must match the allocator's segment count");
 static_assert(kEcBatchDataSlots == kStripeCodecDataShards,
-              "ec_batch staging must match the RS(4,2) codec data shards");
+              "ec_batch staging must match the configured codec data shards");
 static_assert(kEcBatchParitySlots == kStripeCodecParityShards,
-              "ec_batch staging must match the RS(4,2) codec parity shards");
+              "ec_batch staging must match the configured codec parity shards");
 
 enum class EcBatchStatus : uint8_t {
   kOk = 0,
-  kGroupFull,         // // the staged group already holds four objects
+  kGroupFull,         // no free data shard remains in the open group
   kStagingExhausted,  // no free staging group slot (depth groups in flight)
   kPendingQueueFull,  // no room for another sealed group; retry after pop
   kManagerRejected,   // allocate_slot_group() refused to hand out a group
-  kEncodeRejected,    // the RS(4,2) codec refused
+  kEncodeRejected,    // the configured RS codec refused
   kSealRejected,      // seal_slot_group() refused (group not in progress)
   kObjectTooLarge,    // object does not fit the group's slot size
   kInvalidArgument,
 };
 
 // Local source ownership for a sealed group.  Staging is the historical
-// snapshot path; SplitDirect keeps four data sources borrowed from the final
+// snapshot path; SplitDirect borrows the configured data sources from the final
 // object and materializes only parity in the split lease.
 enum class EcGroupSourceMode : uint8_t {
   kStaging = 0,
@@ -149,12 +120,11 @@ class EcGroupBuilderT {
   using SlotGroupId = typename Manager::SlotGroupId;
   using SlotGroupSegment = typename Manager::SlotGroupSegment;
 
-  // One sealed, encoded group: the six remote segments (shard_idx,
-  // endpoint_idx, offset, addr, slot_size), the live mask, the objects it
-  // carries and the six local source buffers.  Produced by flush()/the fourth
+  // One sealed group: configured remote segments, live mask, object metadata,
+  // and the matching local source buffers. Produced by flush()/the final data
   // add_object() and consumed by the next stage (the RDMA write round).
   struct SealedGroup {
-    SlotGroupHandle group{};  // 6 segments: 0..3 data, 4..5 parity
+    SlotGroupHandle group{};  // kData data segments, then kParity parity
     uint8_t live_mask = 0;    // bit i set <=> data slot i holds object i
     uint8_t live_count = 0;   // popcount(live_mask)
     uint32_t slot_size = 0;   // bytes per segment (== group.slot_size)
@@ -162,19 +132,19 @@ class EcGroupBuilderT {
     uint32_t object_sizes[kEcBatchDataSlots]{};  // 0 in a hole
     EcStagingGroupSlot staging{};  // local source, inside the client MR
     uint64_t sequence = 0;         // seal order (FIFO identity)
-    bool automatic = false;        // sealed by the 4th object, not by flush()
+    bool automatic = false;        // sealed by the final data slot, not flush()
     uint32_t behavior_group = 0;   // immutable class identity
     // EC-split owns this group with one object anchored at data segment 0.
     bool split_object = false;
     // Whole-object size-class groups use the grow-on-demand registered
     // pool, not the fixed <=4 KiB legacy staging pool.
     bool size_class_staging = false;
-    // Packed members keep their write references until the six-segment
-    // token completes. Only coarse records own an object list.
+    // Packed members keep references until the token completes. Only coarse
+    // records own an object list.
     std::shared_ptr<const std::vector<PackedSource>> packed_objects;
     EcGroupSourceMode source_mode = EcGroupSourceMode::kStaging;
     // Direct split data sources/lengths.  objects[0] remains the logical
-    // object identity used by completion; these are the four RDMA data
+    // object identity used by completion; these are the RDMA data
     // SGE bases.  Parity still comes from staging.parity[].
     const void *split_data_sources[kEcBatchDataSlots]{};
     uint32_t split_data_lengths[kEcBatchDataSlots]{};
@@ -182,7 +152,7 @@ class EcGroupBuilderT {
 
     bool full() const { return live_count == kEcBatchDataSlots; }
 
-    // Remote segment i of this group (0..3 data, 4..5 parity): the RDMA
+    // Remote segment i of this group (data first, then parity): the RDMA
     // target is (endpoint_idx, addr).
     const SlotGroupSegment &segment(size_t i) const {
       return group.segments[i];
@@ -273,7 +243,7 @@ class EcGroupBuilderT {
     std::lock_guard<BuilderMutex> lock(mutex_);
     return partial_seal_count_;
   }
-  // Bytes of parity actually produced (2 * slot_size per sealed group).
+  // Bytes of parity produced per sealed group.
   uint64_t encoded_parity_bytes() const {
     std::lock_guard<BuilderMutex> lock(mutex_);
     return encoded_parity_bytes_;
@@ -309,17 +279,15 @@ class EcGroupBuilderT {
   // the group that is being accumulated, zero padded to the group's slot
   // size; the group is allocated on the first object of the group.
   //   - size > the staging slot size: kObjectTooLarge
-  //   - the group is already full (four staged objects, waiting for flush()
-  //     to find room in the pending FIFO): kGroupFull, nothing is written
-  //   - the four staged objects are complete: the group is encoded, sealed
+  //   - the group is full while the pending FIFO is blocked: kGroupFull
+  //   - the configured data slots are complete: the group is encoded, sealed
   //     and published, and the call returns kOk.
   EcBatchStatus add_object(const void *object, size_t size) {
     return add_object(object, size, nullptr, 0);
   }
 
   // Same as add_object() above, but also reports the absolute remote address
-  // of the data segment the object was copied into (one of the group's four
-  // data shards, segment index 0..3).  The eviction path uses it as the
+  // of the data shard the object was copied into. The eviction path uses it as the
   // object's remote address: the report happens under the builder lock and
   // before the group can be sealed, so no segment of this group can be posted
   // (and no completion can run) before that address is published.
@@ -405,9 +373,9 @@ class EcGroupBuilderT {
     return EcBatchStatus::kOk;
   }
 
-  // Closes the group that is being accumulated: zero fills the holes, encodes
-  // the two parity slots and seals the group.  Fewer than four objects is
-  // legal - the live mask records how many data slots carry an object, the
+  // Closes the group being accumulated: zero-fills holes, encodes parity,
+  // and seals the group. Fewer than kEcBatchDataSlots objects is legal; the
+  // live mask records data shards that carry an object, and the
   // rest are holes that read as zero.  With nothing staged it is a no-op.
   EcBatchStatus flush() {
     std::lock_guard<BuilderMutex> lock(mutex_);
@@ -475,7 +443,7 @@ class EcGroupBuilderT {
   }
 
   // Hands the staging slot of an already sent group back to the pool.  Only
-  // after the last CQE of that group's six writes.
+  // after the last configured segment CQE.
   bool release_sent(const SealedGroup &record) {
     if (staging_ == nullptr) return false;
     return staging_->release(record.staging);

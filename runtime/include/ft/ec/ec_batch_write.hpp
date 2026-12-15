@@ -2,11 +2,10 @@
 // ec_batch write path, stage B2 - group token + wr_id tag contract.
 //
 // A sealed group (EcGroupSendRecord, see ec_group_builder.hpp) is handed to
-// the cache, which posts its six segments (4 data + 2 parity, one per
-// endpoint) as single-sided RDMA WRITEs.  Six CQEs arrive later, possibly on
-// six different completion threads (full_checker() polls other clients' CQs),
-// so the identity of a group in flight has to live in *shared* state, not in a
-// thread_local or on the posting thread's stack.
+// the cache, which posts every configured data/parity segment as a single-sided
+// RDMA WRITE. CQEs may arrive on different completion threads, so the identity
+// of an in-flight group must live in shared state, not on the posting thread's
+// stack.
 //
 // This header owns that state: a bounded, allocation-free token table plus the
 // wr_id encoding that carries (token, segment) inside one uint64_t.
@@ -21,7 +20,7 @@
 //   bit 63      1 <=> ec_batch wr_id.  Pointers are canonical user addresses
 //               and never have bit 63 set, so the two namespaces are disjoint
 //               without assuming anything about the allocator's alignment.
-//   bits 56..62 segment index 0..5 (4 data, then the 2 parity segments)
+//   bits 56..62 segment index 0..kTotal-1 (data, then parity segments)
 //   bits 0..55  token id (0 is never used)
 //
 // encode/decode are static_assert-protected; is_ec_batch_wr_id() is the single
@@ -36,6 +35,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "ft/ec/ec_geometry.hpp"
 #include "ft/ec/ec_group_builder.hpp"
 
 namespace starfish::cache::ec_batch {
@@ -43,11 +43,12 @@ namespace starfish::cache::ec_batch {
 // ------------------------------ wr_id tag ---------------------------------
 inline constexpr uint64_t kEcBatchWrIdTagBit = 1ull << 63;
 inline constexpr uint64_t kEcBatchWrIdSegmentShift = 56;
-inline constexpr uint64_t kEcBatchWrIdSegmentMask = 0x7f;  // 7 bits, 0..5 used
+inline constexpr uint64_t kEcBatchWrIdSegmentMask = 0x7f;  // 7-bit segment field
 // Bit 62 of the high half is reserved for the *other* tagged round that shares
 // this wr_id contract: the degraded read of the EC recovery path (see
 // recovery/ec_read_recovery.hpp).  The write encoder below never sets it -
-// it puts the segment index in bits 56..62 and only 0..5 are used - so the two
+// it puts the segment index in bits 56..62 and only configured indices are
+// used - so the two
 // tag value sets are disjoint and is_ec_batch_wr_id() stays the single "is this
 // a write tag" classifier.
 inline constexpr uint64_t kEcBatchWrIdReservedTagBit = 1ull << 62;
@@ -62,7 +63,7 @@ static_assert((kEcBatchWrIdReservedTagBit & kEcBatchWrIdTokenMask) == 0,
 static_assert((kEcBatchWrIdReservedTagBit & kEcBatchWrIdTagBit) == 0,
               "the reserved tag bit is not the tag bit itself");
 static_assert(kEcBatchSegmentsPerGroup <= kEcBatchWrIdSegmentMask + 1,
-              "the segment field must hold all six segments");
+              "the segment field must hold every configured segment");
 static_assert((kEcBatchWrIdTagBit & kEcBatchWrIdTokenMask) == 0,
               "the tag bit must not overlap the token field");
 static_assert(sizeof(uint64_t) == sizeof(void *),
@@ -122,9 +123,9 @@ static_assert(kEcBatchTokenOwnerWordCount * 64 == kEcBatchTokenSlotsPerOwner,
 static_assert(kEcBatchTokenTableCapacity >= kEcBatchStagingDefaultDepth,
               "the token table must cover every group the staging pool holds");
 
-// One group in flight: the sealed record (group handle / six segments / the
-// four object pointers + sizes / the staging slot) plus the completion
-// accounting of its six segments.
+// One group in flight: the sealed record (group handle / configured segments
+// / data object pointers + sizes / staging slot) plus per-segment completion
+// accounting.
 struct alignas(64) EcBatchToken {
   EcGroupSendRecord record{};
   uint64_t generation = 1;  // zero is reserved for an invalid token identity
@@ -203,7 +204,9 @@ class EcBatchTokenTable {
   bool acquire(const EcGroupSendRecord &record, uint64_t *token_id_out,
                EcBatchToken **entry_out, size_t owner = 0) {
     if (token_id_out == nullptr || entry_out == nullptr) return false;
-    if (!valid_owner(owner)) return false;
+    if (!valid_owner(owner) ||
+        (record.live_mask & static_cast<uint8_t>(~kEcBatchDataMask)) != 0)
+      return false;
     // The objects of a group are completed through
     // complete_evict_writeback() with their raw pointer as the key, so
     // those pointers must stay outside the ec_batch wr_id namespace.
@@ -386,8 +389,9 @@ class EcBatchTokenTable {
       kStateFailedShift + kEcBatchSegmentsPerGroup;
   static constexpr uint64_t kStatePendingMask =
       (uint64_t{1} << kStatePendingBits) - 1;
-  static constexpr uint64_t kStateSegmentMask =
-      (uint64_t{1} << kEcBatchSegmentsPerGroup) - 1;
+  static constexpr uint64_t kStateSegmentMask = kEcBatchAllMask;
+  static_assert(kEcBatchSegmentsPerGroup <= kStatePendingMask);
+  static_assert(kStateGenerationShift + kEcBatchTokenGenerationBits <= 64);
 
   static uint64_t pack_state(uint64_t generation, uint8_t pending,
                              uint8_t acked, uint8_t failed) {
@@ -481,8 +485,8 @@ class EcBatchTokenTable {
 };
 
 // Thread-safety note: complete_segment() hands the entry back to exactly one
-// completion through the slot CAS, and only that winner calls release(), so the
-// six CQEs of a group can be reaped by six different threads without holding a
-// lock across complete_evict_writeback().
+// completion through the slot CAS, and only that winner calls release(), so all
+// configured segment CQEs can be reaped concurrently without a lock across
+// complete_evict_writeback().
 
 }  // namespace starfish::cache::ec_batch

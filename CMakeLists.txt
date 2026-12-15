@@ -31,6 +31,15 @@ message(STATUS "ISA-L EC codec: ${ISAL_LIBRARY}; headers: ${ISAL_INCLUDE_DIR}")
 include_directories(SYSTEM ${ISAL_INCLUDE_DIR})
 
 set(CMAKE_CXX_STANDARD 20)
+set(STARFISH_EC_LAYOUT "4+2" CACHE STRING "Data and parity shards per EC group")
+set_property(CACHE STARFISH_EC_LAYOUT PROPERTY STRINGS "4+1" "4+2" "6+2")
+if(NOT STARFISH_EC_LAYOUT MATCHES "^(4[+]1|4[+]2|6[+]2)$")
+    message(FATAL_ERROR "STARFISH_EC_LAYOUT must be 4+1, 4+2 or 6+2")
+endif()
+string(SUBSTRING "${STARFISH_EC_LAYOUT}" 0 1 STARFISH_EC_DATA)
+string(SUBSTRING "${STARFISH_EC_LAYOUT}" 2 1 STARFISH_EC_PARITY)
+add_compile_definitions(STARFISH_EC_DATA_SHARDS=${STARFISH_EC_DATA}
+                        STARFISH_EC_PARITY_SHARDS=${STARFISH_EC_PARITY})
 set(CMAKE_BUILD_TYPE "Release")
 set(CMAKE_EXPORT_COMPILE_COMMANDS 1)
 option(STARFISH_BUILD_TESTS "Build starfish tests" OFF)
@@ -87,7 +96,10 @@ add_library(libcache STATIC
     ${SRC_DIR}/async/uthreads.cpp)
 add_library(libasync STATIC ${SRC_DIR}/async/signal.cpp)
 # Also propagate the layout contract to targets outside this directory.
-target_compile_definitions(libcache INTERFACE ${STARFISH_CACHE_LAYOUT_DEFINITION})
+target_compile_definitions(libcache INTERFACE
+    ${STARFISH_CACHE_LAYOUT_DEFINITION}
+    STARFISH_EC_DATA_SHARDS=${STARFISH_EC_DATA}
+    STARFISH_EC_PARITY_SHARDS=${STARFISH_EC_PARITY})
 target_include_directories(libcache PUBLIC ${ISAL_INCLUDE_DIR})
 target_link_libraries(libcache PUBLIC ${ISAL_LIBRARY})
 set(COMMON_LIBS libcache libasync ibverbs Threads::Threads ${Boost_PROGRAM_OPTIONS_LIBRARY})
@@ -113,11 +125,27 @@ endif()
 
 if(STARFISH_BUILD_TESTS)
     add_library(cpu_profile_state OBJECT tests/cpu_profile_state.cpp)
-    add_subdirectory(tests/design2)
-    add_subdirectory(tests/recovery)
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/CMakeLists.txt")
-        add_subdirectory(tests/integration)
+    # The original fixtures include literal RS(4,2) data and loss masks.
+    # Other builds have their own exhaustive layout tests and RDMA fixture.
+    if(STARFISH_EC_LAYOUT STREQUAL "4+2")
+        add_subdirectory(tests/design2)
+        add_subdirectory(tests/recovery)
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/CMakeLists.txt")
+            add_subdirectory(tests/integration)
+        endif()
+    else()
+        add_executable(test_design2_rdma tests/design2/test_design2_rdma.cpp)
+        target_link_libraries(test_design2_rdma PRIVATE ${COMMON_LIBS})
+        set_target_properties(test_design2_rdma PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/design2")
     endif()
+    foreach(name IN ITEMS codec update read)
+        add_executable(test_ec_geometry_${name} tests/recovery/ec_geometry_${name}.cpp)
+        target_sources(test_ec_geometry_${name} PRIVATE $<TARGET_OBJECTS:cpu_profile_state>)
+        target_compile_options(test_ec_geometry_${name} PRIVATE -UNDEBUG)
+        target_link_libraries(test_ec_geometry_${name} PRIVATE Threads::Threads ${ISAL_LIBRARY})
+        add_test(NAME recovery_ec_geometry_${name} COMMAND test_ec_geometry_${name})
+    endforeach()
 endif()
 
 if(STARFISH_BUILD_APPLICATIONS)

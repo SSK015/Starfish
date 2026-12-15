@@ -34,7 +34,7 @@ class WorkerTempBufferProvider {
 
   // Immutable ownership and active-lease validation used before posting a
   // WR.  `owns_buffer` additionally checks that [ptr, ptr + bytes) lies in
-  // one of the six segments of `slot`.
+  // one of one configured segment of the staging slot.
   virtual bool owns_slot(const ec_batch::EcStagingGroupSlot &slot) const = 0;
   virtual bool owns_buffer(const ec_batch::EcStagingGroupSlot &slot,
                            const void *ptr, size_t bytes) const = 0;

@@ -92,13 +92,15 @@ void ConcurrentArrayCache::flush_ec_incremental_objects(EvictBufferSet &buffers,
       [&](size_t i,
           size_t p) -> const SmallObjectStripeManager::SlotGroupSegment & {
     const auto &r = worker.transactions[i].reservation;
-    return r.group.segments[p == 0 ? r.data_shard : p + 3];
+    return r.group.segments[
+        p == 0 ? r.data_shard
+               : ::starfish::ec_geometry::kData + p - 1];
   };
   auto run_phase = [&](Op op, auto selected) {
-    bool active[kSlots][3]{};
+    bool active[kSlots][kParticipantCount]{};
     for (size_t i = 0; i < worker.count; ++i) {
       auto &t = worker.transactions[i];
-      for (size_t p = 0; p < 3; ++p) {
+      for (size_t p = 0; p < kParticipantCount; ++p) {
         if (!selected(t, p)) continue;
         active[i][p] = true;
         auto &x = transport->get(owner, i, p);
@@ -132,10 +134,10 @@ void ConcurrentArrayCache::flush_ec_incremental_objects(EvictBufferSet &buffers,
     for (;;) {
       for (size_t ep = 0; ep < static_cast<size_t>(config.server_count); ++ep) {
         if (ec_recovery_endpoint_is_dead(ep)) continue;
-        ClientTransport::Exchange *pending[kSlots * 3];
+        ClientTransport::Exchange *pending[kSlots * kParticipantCount];
         size_t count = 0;
         for (size_t i = 0; i < worker.count; ++i)
-          for (size_t p = 0; p < 3; ++p) {
+          for (size_t p = 0; p < kParticipantCount; ++p) {
             auto &x = transport->get(owner, i, p);
             if (active[i][p] && !x.posted && segment(i, p).endpoint_idx == ep)
               pending[count++] = &x;
@@ -157,7 +159,7 @@ void ConcurrentArrayCache::flush_ec_incremental_objects(EvictBufferSet &buffers,
       }
       bool done = true;
       for (size_t i = 0; i < worker.count; ++i)
-        for (size_t p = 0; p < 3; ++p) {
+        for (size_t p = 0; p < kParticipantCount; ++p) {
           if (!active[i][p]) continue;
           auto &x = transport->get(owner, i, p);
           const bool dead =
@@ -175,7 +177,7 @@ void ConcurrentArrayCache::flush_ec_incremental_objects(EvictBufferSet &buffers,
         // it, and drain flushed SENDs before recycling local storage.
         bool fenced = false;
         for (size_t i = 0; i < worker.count; ++i)
-          for (size_t p = 0; p < 3; ++p) {
+          for (size_t p = 0; p < kParticipantCount; ++p) {
             if (!active[i][p]) continue;
             auto &x = transport->get(owner, i, p);
             const size_t ep = segment(i, p).endpoint_idx;
@@ -209,15 +211,19 @@ void ConcurrentArrayCache::flush_ec_incremental_objects(EvictBufferSet &buffers,
     if (!ok(i, 0)) continue;
     t.prepared_mask = 1;
     auto &p0 = transport->get(owner, i, 1);
-    auto &p1 = transport->get(owner, i, 2);
     transport->begin(p0);
-    transport->begin(p1);
+    uint8_t *p1_payload = nullptr;
+    if constexpr (::starfish::ec_geometry::kParity > 1) {
+      auto &p1 = transport->get(owner, i, 2);
+      transport->begin(p1);
+      p1_payload = p1.request.payload;
+    }
     profile::evict_breakdown::Scope timer(
         buffers.breakdown, profile::evict_breakdown::Stage::Encode);
     if (!small_object_stripe_encode_parity_delta(
-            t.reservation.data_shard, transport->get(owner, i, 0).reply.payload,
-            t.reservation.write_bytes, p0.request.payload,
-            p1.request.payload))
+            t.reservation.data_shard,
+            transport->get(owner, i, 0).reply.payload,
+            t.reservation.write_bytes, p0.request.payload, p1_payload))
       ERROR("ec_update: ISA-L delta encode rejected");
   }
   run_phase(Op::ParityPrepare, [](const auto &t, size_t p) {
@@ -226,9 +232,10 @@ void ConcurrentArrayCache::flush_ec_incremental_objects(EvictBufferSet &buffers,
   for (size_t i = 0; i < worker.count; ++i) {
     auto &t = worker.transactions[i];
     if (!(t.prepared_mask & 1)) continue;
-    for (size_t p = 1; p < 3; ++p)
+    for (size_t p = 1; p < kParticipantCount; ++p)
       if (ok(i, p)) t.prepared_mask |= 1u << p;
-    t.prepared = t.prepared_mask == 7;
+    t.prepared = t.prepared_mask ==
+                   ((1u << kParticipantCount) - 1u);
   }
   run_phase(Op::Abort, [](const auto &t, size_t p) {
     return !t.prepared && (t.prepared_mask & (1u << p));
@@ -236,7 +243,7 @@ void ConcurrentArrayCache::flush_ec_incremental_objects(EvictBufferSet &buffers,
   for (size_t i = 0; i < worker.count; ++i) {
     const auto &t = worker.transactions[i];
     if (t.prepared) continue;
-    for (size_t p = 0; p < 3; ++p)
+    for (size_t p = 0; p < kParticipantCount; ++p)
       if ((t.prepared_mask & (1u << p)) &&
           !ec_recovery_endpoint_is_dead(segment(i, p).endpoint_idx) &&
           !ok(i, p))
@@ -251,8 +258,9 @@ void ConcurrentArrayCache::flush_ec_incremental_objects(EvictBufferSet &buffers,
       unsigned survivors = 0;
       for (const auto &s : t.reservation.group.segments)
         survivors += !ec_recovery_endpoint_is_dead(s.endpoint_idx);
-      if (survivors < 4) ERROR("ec_update: fewer than four coherent survivors");
-      for (size_t p = 0; p < 3; ++p)
+      if (survivors < ::starfish::ec_geometry::kData)
+        ERROR("ec_update: fewer than k data shards remain coherent");
+      for (size_t p = 0; p < kParticipantCount; ++p)
         if (!ec_recovery_endpoint_is_dead(segment(i, p).endpoint_idx) &&
             !ok(i, p))
           ERROR("ec_update: participant refused irrevocable COMMIT");

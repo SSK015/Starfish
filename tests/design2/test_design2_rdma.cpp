@@ -42,6 +42,7 @@ using Object = std::array<uint64_t, 128>;
 using Ptr = UniqueFarPtr<Object>;
 using Clock = std::chrono::steady_clock;
 using Kind = design2::temporary_replica::Kind;
+constexpr size_t kActiveDomains = starfish::ec_geometry::kTotal;
 
 void check(bool ok, const char *reason) {
   if (!ok) throw std::runtime_error(reason);
@@ -120,11 +121,11 @@ void run(const starfish::rdma::Configure &cfg, const std::filesystem::path &dir,
       auto lease = replicas.find(addr);
       if (!lease || lease.kind() != Kind::Replicated) continue;
       for (const auto &copy : lease.copies())
-        check(copy.domain < 6, "standby used before failure");
+        check(copy.domain < kActiveDomains, "standby used before failure");
       target = lease.copies()[0].domain;
     } else {
       target = addr / cfg.server_buffer_size;
-      if (target >= 6) continue;
+      if (target >= kActiveDomains) continue;
     }
     victim = i;
     break;
@@ -150,7 +151,7 @@ void run(const starfish::rdma::Configure &cfg, const std::filesystem::path &dir,
   }
   std::ofstream request(dir / "request.tmp");
   request << target;
-  if (failures == 2 && !ordered) request << ' ' << (target + 1) % 6;
+  if (failures == 2 && !ordered) request << ' ' << (target + 1) % kActiveDomains;
   request << '\n';
   request.close();
   check(request.good(), "could not publish request");
@@ -181,7 +182,7 @@ void run(const starfish::rdma::Configure &cfg, const std::filesystem::path &dir,
         auto lease = replicas.find(alias);
         if (!lease || lease.kind() != Kind::ErasureCoded) continue;
         const auto ep = cfg.map_remote_addr(lease.ec_address()).first;
-        if (ep >= 6 || ep == target) continue;
+        if (ep >= kActiveDomains || ep == target) continue;
         converted = i;
         second = ep;
         identity = alias;
@@ -209,7 +210,7 @@ void run(const starfish::rdma::Configure &cfg, const std::filesystem::path &dir,
       if (!live[i]) continue;
       const auto &entry = objects[i].get_entry();
       if (entry.load_state().state != REMOTE ||
-          entry.remote_addr() / cfg.server_buffer_size != (target + 1) % 6)
+          entry.remote_addr() / cfg.server_buffer_size != (target + 1) % kActiveDomains)
         continue;
       verify(objects[i], i);
       break;
@@ -250,7 +251,7 @@ int main(int argc, char **argv) {
   starfish::rdma::Configure cfg;
   cfg.from_file(argv[1]);
   if (!cfg.ft_background_rebuild || !cfg.is_ec_batch_mode() ||
-      !cfg.behavior_group || cfg.server_count != 6 + cfg.ft_background_rebuild_failures)
+      !cfg.behavior_group || cfg.server_count != kActiveDomains + cfg.ft_background_rebuild_failures)
     return 2;
   starfish::runtime_init(cfg);
   int result = 0;

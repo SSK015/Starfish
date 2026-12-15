@@ -5,7 +5,7 @@
 namespace starfish::cache {
 namespace design2::temporary_replica {
 
-static_assert(kTotalCopiesForEc42 == kStripeCodecParityShards + 1);
+static_assert(kTotalCopies == ::starfish::ec_geometry::kParity + 1);
 
 // Distinct from the normal READ/WRITE, RMW, rebuild and EC WR IDs.
 inline constexpr uint64_t kIoTag = uint64_t{1} << 59;
@@ -110,7 +110,7 @@ inline bool ConcurrentArrayCache::wants_temporary_replica(
       size > ec_split::kMaxObjectBytes)
     return false;
   auto &directory = remote_allocator.temporary_replicas();
-  const bool slack = directory.budget_slack(design2::temporary_replica::kTotalCopiesForEc42);
+  const bool slack = directory.budget_slack(design2::temporary_replica::kTotalCopies);
   const bool fine_available = fine_ec_budget_.allows_fine();
   const auto predicates =
       protection_profiles_.predicates(group, size, region, slack,
@@ -135,15 +135,15 @@ inline bool ConcurrentArrayCache::stage_temporary_replica(
   const size_t charge = SlotPool::slot_size(size);
   if (charge == 0 ||
       charge > std::numeric_limits<std::uint64_t>::max() /
-                   kTotalCopiesForEc42 ||
+                   kTotalCopies ||
       size > std::numeric_limits<std::uint64_t>::max() /
-                 kTotalCopiesForEc42) {
+                 kTotalCopies) {
     directory.note_write_fallback();
     return false;
   }
   auto credit = directory.reserve(
-      kTotalCopiesForEc42 * charge, kTotalCopiesForEc42 * size,
-      kTotalCopiesForEc42);
+      kTotalCopies * charge, kTotalCopies * size,
+      kTotalCopies);
   if (!credit) {
     directory.note_write_fallback();
     return false;
@@ -300,7 +300,7 @@ inline bool ConcurrentArrayCache::read_converted_replica(
 
     uint8_t fetched = 0;
     size_t count = 0;
-    for (uint8_t shard = 0; shard < ec_split::kSegments; ++shard) {
+    for (uint8_t shard = 0; shard < ::starfish::ec_geometry::kTotal; ++shard) {
       const uint64_t source = manager.resolve_rebuilt_addr(
           group.id.stripe_id, shard, group.segments[shard].addr);
       if (ec_recovery_endpoint_is_dead(config.map_remote_addr(source).first))
@@ -309,14 +309,14 @@ inline bool ConcurrentArrayCache::read_converted_replica(
                                 client_idx, scratch.slot.lkey))
         continue;
       fetched |= static_cast<uint8_t>(1u << shard);
-      if (++count == ec_split::kDataSlots)
+      if (++count == ::starfish::ec_geometry::kData)
         return ec_split::reconstruct(fetched, scratch.slot, buffer, bytes);
     }
     return false;
   }
 
   const uint8_t own_shard = layout.data_shard_idx;
-  if (own_shard >= ec_split::kDataSlots ||
+  if (own_shard >= ::starfish::ec_geometry::kData ||
       (layout.packed_object_size != 0 && layout.packed_object_size != bytes))
     return false;
   const auto &own_segment = group.segments[own_shard];
@@ -359,12 +359,12 @@ inline bool ConcurrentArrayCache::read_converted_replica(
 
   while (generation &&
          std::chrono::steady_clock::now() < scratch_deadline) {
-    std::array<uint8_t, ec_split::kDataSlots> survivor_idx{};
-    std::array<const void *, ec_split::kDataSlots> survivors{};
+    std::array<uint8_t, ::starfish::ec_geometry::kData> survivor_idx{};
+    std::array<const void *, ::starfish::ec_geometry::kData> survivors{};
     size_t survivor_count = 0;
     for (uint8_t shard = 0;
-         shard < ec_split::kSegments &&
-         survivor_count < ec_split::kDataSlots;
+         shard < ::starfish::ec_geometry::kTotal &&
+         survivor_count < ::starfish::ec_geometry::kData;
          ++shard) {
       const uint64_t physical = manager.resolve_rebuilt_addr(
           group.id.stripe_id, shard, group.segments[shard].addr);
@@ -381,7 +381,7 @@ inline bool ConcurrentArrayCache::read_converted_replica(
 
     const auto after = manager.stable_slot_group_generation(group.id);
     if (after && *after == *generation &&
-        survivor_count == ec_split::kDataSlots) {
+        survivor_count == ::starfish::ec_geometry::kData) {
       return ec_read_recovery::restore_object_slice(
           own_shard, survivor_idx.data(), survivors.data(), buffer, bytes);
     }
@@ -396,16 +396,16 @@ inline bool ConcurrentArrayCache::read_converted_replica(
         uthread::yield();
         generation = manager.stable_slot_group_generation(group.id);
       }
-    } else if (survivor_count < ec_split::kDataSlots) {
+    } else if (survivor_count < ::starfish::ec_geometry::kData) {
       size_t live_segments = 0;
-      for (uint8_t shard = 0; shard < ec_split::kSegments; ++shard) {
+      for (uint8_t shard = 0; shard < ::starfish::ec_geometry::kTotal; ++shard) {
         const uint64_t physical = manager.resolve_rebuilt_addr(
             group.id.stripe_id, shard, group.segments[shard].addr);
         if (!ec_recovery_endpoint_is_dead(
                 config.map_remote_addr(physical).first))
           ++live_segments;
       }
-      if (live_segments < ec_split::kDataSlots) return false;
+      if (live_segments < ::starfish::ec_geometry::kData) return false;
       (void)check_cq_idx_with_client_idx(qp_idx, client_idx);
       uthread::yield();
     }
@@ -447,6 +447,11 @@ inline void ConcurrentArrayCache::convert_temporary_replicas() {
   const auto &config = ::starfish::get_config();
   const auto stopping = [&] {
     return stop_temporary_replica_converter_.load(std::memory_order_acquire);
+  };
+
+  using Failure = Directory::ConversionFailure;
+  const auto conversion_failed = [&](Failure reason) {
+    directory.note_conversion_failure(stopping() ? Failure::Shutdown : reason);
   };
 
   // Conversion and repair use the shared message/byte rate budget in bounded
@@ -567,7 +572,7 @@ inline void ConcurrentArrayCache::convert_temporary_replicas() {
     };
 
     size_t repair_attempts = 0;
-    while (repair_attempts < endpoints * kTotalCopiesForEc42) {
+    while (repair_attempts < endpoints * kTotalCopies) {
       size_t missing = replacement.size();
       for (size_t i = 0; i < replacement.size(); ++i) {
         if (ec_recovery_endpoint_is_dead(replacement[i].domain)) {
@@ -674,7 +679,7 @@ inline void ConcurrentArrayCache::convert_temporary_replicas() {
     SmallObjectStripeManager::SlotGroupHandle group;
     if (fragment_bytes == 0 ||
         !manager.allocate_slot_group(fragment_bytes, &group)) {
-      directory.note_conversion_failure();
+      conversion_failed(Failure::Capacity);
       return false;
     }
 
@@ -682,10 +687,10 @@ inline void ConcurrentArrayCache::convert_temporary_replicas() {
     if (!scratch.pool.acquire(group.slot_size, client_idx, &scratch.slot) ||
         !scratch.slot.valid() || scratch.slot.slot_size < group.slot_size) {
       (void)manager.mark_dead_group(group.id);
-      directory.note_conversion_failure();
+      conversion_failed(Failure::Scratch);
       return false;
     }
-    for (size_t shard = 0; shard < ec_split::kDataSlots; ++shard)
+    for (size_t shard = 0; shard < ::starfish::ec_geometry::kData; ++shard)
       std::memset(scratch.slot.data[shard], 0, scratch.slot.slot_size);
 
     bool readable = false;
@@ -694,7 +699,7 @@ inline void ConcurrentArrayCache::convert_temporary_replicas() {
          ++copy_idx) {
       if (ec_recovery_endpoint_is_dead(copies[copy_idx].domain)) continue;
       bool copy_ok = true;
-      for (size_t shard = 0; shard < ec_split::kDataSlots; ++shard) {
+      for (size_t shard = 0; shard < ::starfish::ec_geometry::kData; ++shard) {
         const size_t offset = shard * fragment_bytes;
         if (offset >= bytes) break;
         const size_t length = std::min(fragment_bytes, bytes - offset);
@@ -712,12 +717,13 @@ inline void ConcurrentArrayCache::convert_temporary_replicas() {
     }
     if (!readable) {
       (void)manager.mark_dead_group(group.id);
-      directory.note_conversion_failure();
+      conversion_failed(Failure::Read);
       return false;
     }
 
-    const void *data[] = {scratch.slot.data[0], scratch.slot.data[1],
-                          scratch.slot.data[2], scratch.slot.data[3]};
+    std::array<const void *, ::starfish::ec_geometry::kData> data{};
+    for (size_t shard = 0; shard < ::starfish::ec_geometry::kData; ++shard)
+      data[shard] = scratch.slot.data[shard];
     bool encoded = false;
     // Admission already chose the layout. EncodeCharge waits for credit
     // if another worker spent the allowance during the source reads.
@@ -725,12 +731,12 @@ inline void ConcurrentArrayCache::convert_temporary_replicas() {
       design2::FineEcBudget::EncodeCharge charge(
           fine_encoding ? &fine_ec_budget_ : nullptr);
       encoded = small_object_stripe_encode_shards(
-          data, scratch.slot.parity, scratch.slot.slot_size);
+          data.data(), scratch.slot.parity, scratch.slot.slot_size);
     }
     if (!encoded || !manager.seal_split_slot_group(
                         group.id, static_cast<uint32_t>(bytes))) {
       (void)manager.mark_dead_group(group.id);
-      directory.note_conversion_failure();
+      conversion_failed(Failure::Encode);
       return false;
     }
 
@@ -739,7 +745,7 @@ inline void ConcurrentArrayCache::convert_temporary_replicas() {
                        scratch.segment(shard), group.slot_size, client_idx,
                        scratch.slot.lkey)) {
         (void)manager.mark_dead_group(group.id);
-        directory.note_conversion_failure();
+        conversion_failed(Failure::Write);
         return false;
       }
     }
@@ -750,7 +756,7 @@ inline void ConcurrentArrayCache::convert_temporary_replicas() {
               allocator->deallocate(address);
             })) {
       (void)manager.mark_dead_group(group.id);
-      directory.note_conversion_failure();
+      conversion_failed(Failure::Publication);
       return false;
     }
     directory.note_conversion_split_objects(1);
@@ -776,7 +782,7 @@ inline void ConcurrentArrayCache::convert_temporary_replicas() {
             ? static_cast<uint32_t>(candidates[indices.front()].group_id())
             : std::numeric_limits<uint32_t>::max();
     if (behavior_group >= ec_batch::kEcBatchBehaviorGroupCount) {
-      directory.note_conversion_failure();
+      conversion_failed(Failure::Layout);
       return 0;
     }
 
@@ -788,14 +794,14 @@ inline void ConcurrentArrayCache::convert_temporary_replicas() {
                      &group)
                : manager.allocate_slot_group(member_stride, &group);
     if (!allocated) {
-      directory.note_conversion_failure();
+      conversion_failed(Failure::Capacity);
       return 0;
     }
     const size_t expected_stride = packed ? fragment_stride : member_stride;
     if (group.slot_size != expected_stride ||
         group.slot_size > ec_batch::kEcSizeClassMaxSlotSize) {
       (void)manager.mark_dead_group(group.id);
-      directory.note_conversion_failure();
+      conversion_failed(Failure::Layout);
       return 0;
     }
 
@@ -803,19 +809,19 @@ inline void ConcurrentArrayCache::convert_temporary_replicas() {
     if (!scratch.pool.acquire(group.slot_size, client_idx, &scratch.slot) ||
         !scratch.slot.valid() || scratch.slot.slot_size < group.slot_size) {
       (void)manager.mark_dead_group(group.id);
-      directory.note_conversion_failure();
+      conversion_failed(Failure::Scratch);
       return 0;
     }
-    for (size_t shard = 0; shard < ec_split::kDataSlots; ++shard)
+    for (size_t shard = 0; shard < ::starfish::ec_geometry::kData; ++shard)
       std::memset(scratch.slot.data[shard], 0, scratch.slot.slot_size);
 
     const size_t packed_per_shard =
         packed ? group.slot_size / member_stride : 1;
     const size_t packed_capacity =
-        packed ? ec_split::kDataSlots * packed_per_shard
-               : ec_split::kDataSlots;
+        packed ? ::starfish::ec_geometry::kData * packed_per_shard
+               : ::starfish::ec_geometry::kData;
     const size_t take = std::min(indices.size(), packed_capacity);
-    std::array<uint32_t, ec_split::kDataSlots> object_sizes{};
+    std::array<uint32_t, ::starfish::ec_geometry::kData> object_sizes{};
     uint8_t live_mask = 0;
     std::array<ConvertedMember, 32> members{};
     size_t staged = 0;
@@ -824,7 +830,7 @@ inline void ConcurrentArrayCache::convert_temporary_replicas() {
       const auto &lease = candidates[candidate_index];
       const size_t bytes = lease.object_bytes();
       if (bytes == 0 || bytes > member_stride) {
-        directory.note_conversion_failure();
+        conversion_failed(Failure::Layout);
         continue;
       }
 
@@ -835,13 +841,13 @@ inline void ConcurrentArrayCache::convert_temporary_replicas() {
         // overwritten by the encoder after every readable member is copied.
         if (!read_replica(lease, scratch.slot.parity[0], client_idx,
                           scratch.slot.lkey)) {
-          directory.note_conversion_failure();
+          conversion_failed(Failure::Read);
           continue;
         }
         if (!manager.reserve_packed_slot(
                 group.id, static_cast<uint32_t>(staged),
                 static_cast<uint32_t>(bytes), &address)) {
-          directory.note_conversion_failure();
+          conversion_failed(Failure::Layout);
           continue;
         }
         shard = static_cast<uint8_t>(staged / packed_per_shard);
@@ -853,7 +859,7 @@ inline void ConcurrentArrayCache::convert_temporary_replicas() {
         shard = static_cast<uint8_t>(staged);
         if (!read_replica(lease, scratch.slot.data[shard], client_idx,
                           scratch.slot.lkey)) {
-          directory.note_conversion_failure();
+          conversion_failed(Failure::Read);
           continue;
         }
         address = group.segments[shard].addr;
@@ -869,14 +875,15 @@ inline void ConcurrentArrayCache::convert_temporary_replicas() {
     }
 
 
-    const void *data[] = {scratch.slot.data[0], scratch.slot.data[1],
-                          scratch.slot.data[2], scratch.slot.data[3]};
+    std::array<const void *, ::starfish::ec_geometry::kData> data{};
+    for (size_t shard = 0; shard < ::starfish::ec_geometry::kData; ++shard)
+      data[shard] = scratch.slot.data[shard];
     bool encoded = false;
     {
       design2::FineEcBudget::EncodeCharge charge(
           fine ? &fine_ec_budget_ : nullptr);
       encoded = small_object_stripe_encode_shards(
-          data, scratch.slot.parity, scratch.slot.slot_size);
+          data.data(), scratch.slot.parity, scratch.slot.slot_size);
     }
     const bool sealed =
         encoded && (packed ? manager.seal_packed_group(group.id)
@@ -885,7 +892,7 @@ inline void ConcurrentArrayCache::convert_temporary_replicas() {
                                  behavior_group));
     if (!sealed) {
       (void)manager.mark_dead_group(group.id);
-      directory.note_conversion_failure();
+      conversion_failed(Failure::Encode);
       return 0;
     }
 
@@ -894,7 +901,7 @@ inline void ConcurrentArrayCache::convert_temporary_replicas() {
                        scratch.segment(shard), group.slot_size, client_idx,
                        scratch.slot.lkey)) {
         (void)manager.mark_dead_group(group.id);
-        directory.note_conversion_failure();
+        conversion_failed(Failure::Write);
         return 0;
       }
     }
@@ -932,7 +939,7 @@ inline void ConcurrentArrayCache::convert_temporary_replicas() {
     std::array<bool, 32> live_backing{};
     std::array<bool, 32> processed{};
     const bool replication_slack =
-        directory.budget_slack(kTotalCopiesForEc42);
+        directory.budget_slack(kTotalCopies);
     const bool fine_available = fine_ec_budget_.allows_fine();
     for (size_t i = 0; i < count; ++i) {
       const auto &lease = candidates[i];
@@ -999,7 +1006,7 @@ inline void ConcurrentArrayCache::convert_temporary_replicas() {
           ::starfish::allocator::get_bin_size(bin);
       if (member_stride == 0 ||
           member_stride > ec_batch::kEcSizeClassMaxSlotSize) {
-        directory.note_conversion_failure();
+        conversion_failed(Failure::Layout);
         directory.defer_candidate(lease, std::chrono::milliseconds(100));
         processed[i] = true;
         continue;
@@ -1011,7 +1018,7 @@ inline void ConcurrentArrayCache::convert_temporary_replicas() {
           decisions[i].ec_granularity != EcGranularity::Fine &&
           member_stride <= ec_batch::kEcSizeClassMaxSlotSize / 2;
       size_t fragment_stride = member_stride;
-      size_t take = std::min(matches.size(), ec_split::kDataSlots);
+      size_t take = std::min(matches.size(), ::starfish::ec_geometry::kData);
       if (packed) {
         const size_t minimum_members_per_shard =
             coarse && member_stride <=
@@ -1019,7 +1026,9 @@ inline void ConcurrentArrayCache::convert_temporary_replicas() {
                 ? 4
                 : 2;
         const size_t per_shard_needed = std::max(
-            minimum_members_per_shard, (matches.size() + 3) / 4);
+            minimum_members_per_shard,
+            (matches.size() + ::starfish::ec_geometry::kData - 1) /
+                ::starfish::ec_geometry::kData);
         const size_t requested = per_shard_needed * member_stride;
         fragment_stride = 64;
         while (fragment_stride < requested &&
@@ -1028,7 +1037,7 @@ inline void ConcurrentArrayCache::convert_temporary_replicas() {
         fragment_stride =
             std::min(fragment_stride, ec_batch::kEcSizeClassMaxSlotSize);
         const size_t capacity =
-            ec_split::kDataSlots * (fragment_stride / member_stride);
+            ::starfish::ec_geometry::kData * (fragment_stride / member_stride);
         take = std::min(matches.size(), capacity);
       }
 

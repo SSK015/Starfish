@@ -1,9 +1,8 @@
 #pragma once
 
-// CPU-side layout and codec helpers for one large object represented as a
-// 4+2 EC group.  Small objects continue to use the ec_batch path unchanged;
-// this header only handles a caller-provided large-object byte string and a
-// six-segment EcStagingGroupSlot.
+// CPU-side layout and codec helpers for one large object represented as the
+// build-selected EC group. Small objects continue to use the ec_batch path;
+// this header handles a large-object byte string and its configured segments.
 
 #include <algorithm>
 #include <array>
@@ -14,21 +13,23 @@
 #include <limits>
 
 #include "ft/ec/ec_batch_staging.hpp"
+#include "ft/ec/ec_geometry.hpp"
 #include "ft/ec/small_object_stripe_codec.hpp"
 #include "ft/policy/fine_ec_budget.hpp"
 #include "profiling/evict_breakdown.hpp"
 
 namespace starfish::cache::ec_split {
 
-inline constexpr size_t kDataSlots = ec_batch::kEcBatchDataSlots;
-inline constexpr size_t kParitySlots = ec_batch::kEcBatchParitySlots;
-inline constexpr size_t kSegments = ec_batch::kEcBatchSegmentsPerGroup;
+inline constexpr size_t kDataSlots = ::starfish::ec_geometry::kData;
+inline constexpr size_t kParitySlots = ::starfish::ec_geometry::kParity;
+inline constexpr size_t kSegments = ::starfish::ec_geometry::kTotal;
 inline constexpr size_t kSplitObjectCutoff = 4096;
 inline constexpr size_t kMaxObjectBytes = 256 * 1024;
-inline constexpr size_t kMaxFragmentBytes = kMaxObjectBytes / kDataSlots;
+inline constexpr size_t kMaxFragmentBytes =
+    (kMaxObjectBytes + kDataSlots - 1) / kDataSlots;
 
-// The four logical fragments have equal length.  The last fragment is
-// zero-padded by encode(); expressing the calculation without bytes + 3 also
+// The configured logical fragments have equal length. The last fragment is
+// zero-padded by encode(); expressing the calculation without bytes + data-1 also
 // keeps size_t overflow from turning an invalid request into a small one.
 inline constexpr size_t fragment_size(size_t object_bytes) noexcept {
   return object_bytes / kDataSlots + (object_bytes % kDataSlots == 0 ? 0 : 1);
@@ -45,7 +46,7 @@ inline bool direct_read_enabled() noexcept {
 
 // Direct split WRITE is deliberately narrower than the general split layout:
 // every data fragment must have the same logical length, so the original object
-// can be used as four RDMA sources without reading beyond its end.
+// can be used as data-shard RDMA sources without reading beyond its end.
 inline bool direct_write_enabled() noexcept {
   static const bool enabled = [] {
     const char *value = std::getenv("FARLIB_EC_SPLIT_DIRECT_WRITE");
@@ -66,7 +67,7 @@ struct DirectReadFragment {
 };
 
 // Return the exact logical byte range for one direct healthy-split READ.
-// The final data fragment is short for non-multiple-of-four objects; callers
+// The final data fragment is short when bytes are not divisible by kDataSlots;
 // must use this range rather than the padded fragment extent.  Keeping the
 // validation here makes the RDMA path and CPU canary tests share the same
 // overflow-safe boundary rules.
@@ -139,7 +140,7 @@ inline void *data_segment(const ec_batch::EcStagingGroupSlot &scratch,
 
 }  // namespace detail
 
-// Copy and zero-pad one object into four equal logical data fragments, then
+// Copy and zero-pad one object into kData equal logical data fragments, then
 // encode both parity fragments over the complete allocator slot.  `scratch`
 // must be a live registered lease; ownership/registration validation remains
 // the responsibility of the pool that issued it.
@@ -165,14 +166,15 @@ inline bool encode(const void *object, size_t bytes,
     if (count != 0) std::memcpy(dst, source + offset, count);
   }
 
-  const void *data[kDataSlots] = {scratch.data[0], scratch.data[1],
-                                  scratch.data[2], scratch.data[3]};
-  void *parity[kParitySlots] = {scratch.parity[0], scratch.parity[1]};
+  const void *data[kDataSlots]{};
+  void *parity[kParitySlots]{};
+  for (size_t i = 0; i < kDataSlots; ++i) data[i] = scratch.data[i];
+  for (size_t i = 0; i < kParitySlots; ++i) parity[i] = scratch.parity[i];
   design2::FineEcBudget::EncodeCharge charge(fine_budget);
   return small_object_stripe_encode_shards(data, parity, scratch.slot_size);
 }
 
-// Encode parity directly from four equal-length slices of the original
+// Encode parity directly from equal-length slices for all data shards of the original
 // object.  The data slices stay in the client MR; only parity is materialized
 // in the registered split lease.  This is valid only for direct_write_shape()
 // objects, where no short final fragment needs a source-side zero pad.
@@ -188,18 +190,19 @@ inline bool encode_direct(
   for (size_t i = 0; i < kDataSlots; ++i) {
     if (data[i] == nullptr) return false;
   }
-  void *parity[kParitySlots] = {scratch.parity[0], scratch.parity[1]};
+  void *parity[kParitySlots]{};
+  for (size_t i = 0; i < kParitySlots; ++i) parity[i] = scratch.parity[i];
   profile::evict_breakdown::Scope encode_scope(
       breakdown, profile::evict_breakdown::Stage::Encode);
   design2::FineEcBudget::EncodeCharge charge(fine_budget);
   return small_object_stripe_encode_shards(data, parity, bytes);
 }
 
-// Reconstruct an object from exactly four selected survivors.  Bits set in
-// `selected_mask` identify the four readable data/parity segments (bits 0..3
-// are data, bits 4..5 are parity).  Missing data segments are rebuilt in place
-// in their existing scratch.data[i] buffers using only those four survivors;
-// no newly rebuilt segment is used as a fifth survivor and parity holes are
+// Reconstruct an object from exactly kData selected survivors. Bits set in
+// `selected_mask` identify the readable data/parity segments (data-mask bits first
+// are data, following bits are parity). Missing data segments are rebuilt in place
+// in their existing scratch.data[i] buffers using only those survivors;
+// no newly rebuilt segment is reused as a survivor and parity holes are
 // never fetched or rebuilt.  Only the original `bytes` are copied to `out`.
 inline bool reconstruct(uint8_t selected_mask,
                         const ec_batch::EcStagingGroupSlot &scratch, void *out,
@@ -207,7 +210,7 @@ inline bool reconstruct(uint8_t selected_mask,
   if (!detail::valid_scratch(scratch)) return false;
   if (bytes > kMaxObjectBytes) return false;
   if (bytes != 0 && out == nullptr) return false;
-  const uint8_t all_mask = static_cast<uint8_t>((1u << kSegments) - 1u);
+  const uint8_t all_mask = ::starfish::ec_geometry::kAllMask;
   if ((selected_mask & static_cast<uint8_t>(~all_mask)) != 0 ||
       __builtin_popcount(static_cast<unsigned>(selected_mask)) != kDataSlots) {
     return false;
@@ -216,6 +219,8 @@ inline bool reconstruct(uint8_t selected_mask,
   const size_t logical = fragment_size(bytes);
   if (logical > scratch.slot_size) return false;
 
+  const uint8_t selected_data_mask = static_cast<uint8_t>(
+      selected_mask & ::starfish::ec_geometry::kDataMask);
   std::array<uint8_t, kDataSlots> survivor_idx{};
   std::array<const void *, kDataSlots> survivor_ptrs{};
   size_t survivor_count = 0;
@@ -230,10 +235,10 @@ inline bool reconstruct(uint8_t selected_mask,
   if (survivor_count != kDataSlots) return false;
 
   // Rebuild every missing data segment independently from the four original
-  // survivors.  For a double data failure, the first reconstruction is not
-  // added to survivor_ptrs, preserving the exact-four-read contract.
+  // survivors.  For a multiple data failures, the first reconstruction is not
+  // added to survivor_ptrs, preserving the exact-kData-read contract.
   for (uint8_t data = 0; data < kDataSlots; ++data) {
-    if ((selected_mask & static_cast<uint8_t>(1u << data)) != 0) {
+    if ((selected_data_mask & static_cast<uint8_t>(1u << data)) != 0) {
       continue;
     }
     if (!small_object_stripe_rebuild_one(

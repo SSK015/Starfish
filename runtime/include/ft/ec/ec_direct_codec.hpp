@@ -1,6 +1,6 @@
 #pragma once
 
-// Direct encoder for one four-object small-object EC group.
+// Direct encoder for one configured small-object EC group.
 //
 // Unlike EcGroupBuilder, this API does not copy objects into a staging group.
 // Each non-zero object prefix is passed directly to ISA-L; bytes after an
@@ -15,21 +15,20 @@
 
 namespace starfish::cache {
 
-inline constexpr size_t kEcDirectDataShards = 4;
-inline constexpr size_t kEcDirectParityShards = 2;
+inline constexpr size_t kEcDirectDataShards = ::starfish::ec_geometry::kData;
+inline constexpr size_t kEcDirectParityShards = ::starfish::ec_geometry::kParity;
 inline constexpr size_t kEcDirectMaxSlotSize = 4096;
 
-// Encode four variable-length objects into two parity slots without creating a
+// Encode the configured data objects into parity slots without creating a
 // data staging buffer.  Each data object occupies the prefix [0, sizes[i]) of
 // a slot of slot_size bytes.  A null data[i] is valid only when sizes[i] == 0;
 // such a slot is a hole.  All bytes outside an object's prefix are zero and
 // are read from zero_pad, which must provide slot_size readable zero bytes when
-// any object is short.  parity[0] and parity[1] each require slot_size writable
-// bytes.
+// any object is short. Each parity buffer requires slot_size writable bytes.
 //
 // The function returns false without touching parity when the arguments are
-// invalid.  A non-zero slot_size is required; an all-zero four-object group is
-// valid and is handled by clearing both parity slots.  The only data copied by
+// invalid. A non-zero slot_size is required; an all-zero group is valid and is
+// handled by clearing all parity slots.  The only data copied by
 // this function is the stack-resident pointer arrays passed to ISA-L; object
 // bytes are never copied to a staging buffer.
 inline bool encode_direct_shards(const void *const data[kEcDirectDataShards],

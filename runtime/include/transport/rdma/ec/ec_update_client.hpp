@@ -62,7 +62,7 @@ class ClientTransport {
   }
   void init(ibv_pd *pd, size_t owners, const std::vector<ibv_qp *> &qps) {
     owners_ = owners;
-    exchange_count_ = owners * kSlots * 3;
+    exchange_count_ = owners * kSlots * kParticipantCount;
     receive_count_ = qps.size() * kReceiveDepth;
     exchanges_.reset(new Exchange[exchange_count_]);
     receives_.reset(new Receive[receive_count_]);
@@ -81,8 +81,10 @@ class ClientTransport {
       }
   }
   Exchange &get(size_t owner, size_t slot, size_t participant) {
-    ASSERT(owner < owners_ && slot < kSlots && participant < 3);
-    return exchanges_[(owner * kSlots + slot) * 3 + participant];
+    ASSERT(owner < owners_ && slot < kSlots &&
+           participant < kParticipantCount);
+    return exchanges_[(owner * kSlots + slot) * kParticipantCount +
+                      participant];
   }
   void begin(Exchange &x) {
     ASSERT(x.send_done.load(std::memory_order_acquire));

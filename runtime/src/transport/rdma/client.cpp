@@ -157,7 +157,7 @@ ClientControl::ClientControl(const Configure &config)
              .c_str());
 
     // Prepare client info with this endpoint's QP numbers
-    client_info->psn = psn;
+    client_info->psn = psn | protocol_tag(config);
     client_info->lid = port_attr.lid;
     client_info->max_rd_atomic = config.qp_max_rd_atomic;
     client_info->mtu = config.qp_mtu;
@@ -189,6 +189,9 @@ ClientControl::ClientControl(const Configure &config)
     }
     close(conn_fd);
     ASSERT(server_info->qp_count == used_qp_count);
+    if (!matching_protocol(server_info->psn, config))
+      Configure::config_error("server and client EC layout or update protocol mismatch");
+    server_info->psn &= kPsnMask;
 
     // Store endpoint info
     endpoints[ep_idx].remote_base_addr = server_info->addr;

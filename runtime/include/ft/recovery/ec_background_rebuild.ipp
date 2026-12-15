@@ -76,9 +76,9 @@ inline void ConcurrentArrayCache::background_rebuild_work() {
         << " tid=" << syscall(SYS_gettid) << " cpu=" << sched_getcpu()
         << " workers=" << kWorkers << " pipeline_depth=" << kPipelineDepth
         << " io_slots_per_job=" << kOpsPerJob << " scratch_bytes="
-        << kWorkers * kPipelineDepth * 5 * SmallObjectStripeShardSize
+        << kWorkers * kPipelineDepth * kOpsPerJob * SmallObjectStripeShardSize
         << " pacing_burst_bytes=" << kBurstBytes
-        << " verification=rdma_write_completion read_policy=four_survivors";
+        << " verification=rdma_write_completion read_policy=minimum_survivors";
     std::cout << (out.str() + "\n") << std::flush;
     shared.ready.store(true, std::memory_order_release);
   } else
@@ -91,7 +91,7 @@ inline void ConcurrentArrayCache::background_rebuild_work() {
   }
   if (standby == failed_endpoint || ec_recovery_endpoint_is_dead(standby))
     ERROR("ec_background_rebuild: no healthy standby");
-  constexpr size_t parts_per_job = 5;  // four survivors and one output
+  constexpr size_t parts_per_job = kOpsPerJob;
   const size_t bytes = SmallObjectStripeShardSize;
   const size_t scratch_bytes = kPipelineDepth * parts_per_job * bytes;
   void *storage = nullptr;
@@ -124,7 +124,7 @@ inline void ConcurrentArrayCache::background_rebuild_work() {
     Manager::BackgroundRebuildStripe view;
     std::array<Io, kOpsPerJob> io;
     std::array<void *, parts_per_job> parts{};
-    std::array<uint8_t, 4> selected{};
+    std::array<uint8_t, ec_geometry::kData> selected{};
     uint64_t stripe_id = 0;
     uint64_t target = ::starfish::allocator::remote::InvalidRemoteAddr;
     Stage stage = Stage::Empty;
@@ -316,9 +316,9 @@ inline void ConcurrentArrayCache::background_rebuild_work() {
           break;
         }
         size_t selected = 0;
-        for (uint8_t s = 0; s < 6 && selected < 4; ++s)
+        for (uint8_t s = 0; s < ec_geometry::kTotal && selected < ec_geometry::kData; ++s)
           if (s != job.view.failed_shard) job.selected[selected++] = s;
-        if (selected != 4) {
+        if (selected != ec_geometry::kData) {
           shared.failed.store(true);
           break;
         }
@@ -334,7 +334,7 @@ inline void ConcurrentArrayCache::background_rebuild_work() {
         progressed = true;
       }
       if (job.stage == Stage::ReadPost) {
-        while (job.posted_reads < 4) {
+        while (job.posted_reads < ec_geometry::kData) {
           const size_t i = job.posted_reads;
           if (!try_post(job.io[i], job.view.original_base[job.selected[i]],
                         job.parts[i], false))
@@ -342,18 +342,18 @@ inline void ConcurrentArrayCache::background_rebuild_work() {
           ++job.posted_reads;
           progressed = true;
         }
-        if (job.posted_reads == 4) job.stage = Stage::ReadWait;
+        if (job.posted_reads == ec_geometry::kData) job.stage = Stage::ReadWait;
       }
       if (job.stage == Stage::ReadWait) {
         bool ready = true;
-        for (size_t i = 0; i < 4; ++i) ready = ready && job.io[i].result == 1;
+        for (size_t i = 0; i < ec_geometry::kData; ++i) ready = ready && job.io[i].result == 1;
         if (ready) {
-          const void *survivors[4]{job.parts[0], job.parts[1], job.parts[2],
-                                   job.parts[3]};
+          const void *survivors[ec_geometry::kData]{};
+          std::copy_n(job.parts.begin(), ec_geometry::kData, survivors);
           const auto begin = ec_recovery_profile_now_ns();
           const bool ok = SmallObjectStripeEncoder::rebuild_one(
               job.view.failed_shard, job.selected.data(), survivors,
-              job.parts[4], bytes);
+              job.parts[ec_geometry::kData], bytes);
           decode_ns += ec_recovery_profile_now_ns() - begin;
           if (!ok) {
             shared.failed.store(true);
@@ -371,12 +371,12 @@ inline void ConcurrentArrayCache::background_rebuild_work() {
           shared.failed.store(true);
           break;
         }
-        if (try_post(job.io[4], job.target, job.parts[4], true)) {
+        if (try_post(job.io[ec_geometry::kData], job.target, job.parts[ec_geometry::kData], true)) {
           job.stage = Stage::WriteWait;
           progressed = true;
         }
       }
-      if (job.stage == Stage::WriteWait && job.io[4].result == 1) {
+      if (job.stage == Stage::WriteWait && job.io[ec_geometry::kData].result == 1) {
         if (stopping()) break;
         // Publish only after a successful WRITE CQE. No extra fifth
         // survivor read, parity re-encode, or target readback.

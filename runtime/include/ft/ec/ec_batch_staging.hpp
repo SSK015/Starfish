@@ -1,15 +1,13 @@
 // ---------------------------------------------------------------------------
 // ec_batch write path, stage A2a - client-side staging pool.
 //
-// Under ft_method=ec_batch an object is never written on its own.  Eviction
-// collects four small objects into one *slot group* of the EC stripe allocator
-// (include/cache/alloc/small_object_stripe.hpp: allocate_slot_group /
-// seal_slot_group / mark_dead_group); the client then encodes RS(4,2) locally
-// with the ported GF(2^8) codec (small_object_stripe_codec.hpp) and writes the
-// six segments - four data slots plus two parity slots - to six distinct
-// endpoints with single-sided RDMA WRITE.
+// Under ft_method=ec_batch an object is never written on its own. Eviction
+// collects up to kData objects into one slot group of the EC stripe allocator
+// (allocate_slot_group / seal_slot_group / mark_dead_group), encodes the
+// configured RS geometry locally, and writes its kTotal data/parity segments
+// to distinct endpoints with single-sided RDMA WRITE.
 //
-// The six source buffers must live in *registered* memory and must stay alive
+// Configured source buffers must live in registered memory and stay alive
 // until the last CQE of the group has been reaped: a stack buffer or a
 // per-call allocation is a use-after-free waiting to happen.  This header owns
 // that memory.  The pool is resident (built once, at initialization), covers a
@@ -20,16 +18,16 @@
 //   EcStagingPool pool;
 //   pool.init(mr_base, mr_bytes, slot_size, depth);   // once, at init
 //   EcStagingGroupSlot slot;
-//   pool.acquire(&slot);              // slot.data[0..3], slot.parity[0..1]
-//   ...  stage the objects, encode the two parity slots  ...
-//   ...  post the six RDMA WRITEs; keep `slot` alive until the last CQE  ...
+//   pool.acquire(&slot);              // data[0..kData-1], parity[0..kParity-1]
+//   ...  stage objects and encode all parity slots  ...
+//   ...  post kTotal RDMA WRITEs; keep the slot through the last CQE  ...
 //   pool.release(slot);               // only after the last CQE of the group
 //
-// Layout: depth group slots of six contiguous slot_size segments each, so one
+// Layout: depth group slots of kTotal contiguous slot_size segments each, so one
 // group is a single contiguous MR range and the offset of every segment is
 // fixed:
-//   group g, segment s  ->  mr_base + (g * 6 + s) * slot_size
-// Segment 0..3 are the data shards, 4..5 the parity shards - the same order as
+//   group g, segment s  ->  mr_base + (g * kTotal + s) * slot_size
+// Segment 0..kData-1 are data shards; parity follows, matching the order of
 // SlotGroupHandle::segments[].
 //
 // Concurrency: one mutex covers the pool, so several groups (and several
@@ -49,13 +47,20 @@
 #include <utility>
 #include <vector>
 
+#include "ft/ec/ec_geometry.hpp"
+
 namespace starfish::cache::ec_batch {
 
-// One ec_batch group is 4 data + 2 parity segments, one slot size for all six.
-inline constexpr size_t kEcBatchDataSlots = 4;
-inline constexpr size_t kEcBatchParitySlots = 2;
+// Preserve the legacy names used by the builders while sourcing every
+// physical shape and bitmap from the build-selected RS geometry.
+inline constexpr size_t kEcBatchDataSlots = ::starfish::ec_geometry::kData;
+inline constexpr size_t kEcBatchParitySlots = ::starfish::ec_geometry::kParity;
 inline constexpr size_t kEcBatchSegmentsPerGroup =
-    kEcBatchDataSlots + kEcBatchParitySlots;  // 6
+    ::starfish::ec_geometry::kTotal;
+inline constexpr uint8_t kEcBatchDataMask =
+    ::starfish::ec_geometry::kDataMask;
+inline constexpr uint8_t kEcBatchAllMask =
+    ::starfish::ec_geometry::kAllMask;
 
 // Resident depth of the pool: how many groups may be staged (encoded, not yet
 // sent and released) at the same time.  Deliberately small and fixed: a slot
@@ -69,11 +74,11 @@ inline constexpr size_t kEcBatchStagingMaxDepth = 64;
 // stage a bigger object - bigger objects are not group-allocated.
 inline constexpr size_t kEcBatchStagingMaxSlotSize = 4096;
 
-// Borrowed staging group slot.  All six pointers lie inside the registered MR
+// Borrowed staging group slot. All configured shard pointers lie in the MR
 // the pool was initialized with.
 struct EcStagingGroupSlot {
-  void *data[kEcBatchDataSlots]{};      // 4 data slots, slot_size each
-  void *parity[kEcBatchParitySlots]{};  // 2 parity slots, slot_size each
+  void *data[kEcBatchDataSlots]{};
+  void *parity[kEcBatchParitySlots]{};
   uint32_t slot_size = 0;
   uint32_t index = 0;      // group index inside the pool
   uint64_t mr_offset = 0;  // byte offset of data[0] in the MR
@@ -244,7 +249,7 @@ class EcStagingPool {
     return depth_;
   }
 
-  // Borrows one group slot (4 data + 2 parity pointers inside the MR).
+  // Borrows one group slot (configured data and parity pointers inside the MR).
   // Returns false when the pool is invalid or all `depth` slots are in use;
   // it never hands out a slot twice.
   bool acquire(EcStagingGroupSlot *out) {

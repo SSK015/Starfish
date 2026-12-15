@@ -1,14 +1,14 @@
 // ---------------------------------------------------------------------------
-// ec_batch write path, stage B2 - the six-segment single-sided write round and
+// ec_batch write path, stage B2 - the configured-segment single-sided write round and
 // the group-token completion path of ConcurrentArrayCache.
 //
 // Included at the end of concurrent_cache.hpp (like rdma_completion.ipp), so
 // the class is complete here and every member access resolves.
 //
 // Flow:
-//   post_ec_batch_group(record)      acquire a token, post six RDMA WRITEs
-//                                    (4 data + 2 parity, one per endpoint)
-//   ... six CQEs, possibly on six different completion threads ...
+//   post_ec_batch_group(record)      acquire a token, post kTotal RDMA WRITEs
+//                                    (data and parity shards to endpoints)
+//   ... segment CQEs, possibly on different completion threads ...
 //   handle_ec_batch_write_complete() complete every live object of the group
 //                                    through complete_evict_writeback(),
 //                                    then return staging slot + token
@@ -53,16 +53,21 @@ inline bool ec_batch_record_source_uses_staging(
          shared_staging_bound;
 }
 
-// A record is postable only when all six segments carry a usable remote target
-// and a local source inside the resident staging MR.  Checked before the first
+// A record is postable only when all configured segments carry a usable
+// remote target and a local source inside the resident staging MR. Checked before the first
 // post so a rejected group cannot leave part of its segments on the wire.
 template <class Pool>
 inline bool ec_batch_record_is_postable(const EcGroupSendRecord &record,
                                         const Pool &pool, size_t server_count) {
-  if (record.slot_size == 0) return false;
+  if (record.slot_size == 0 ||
+      (record.live_mask & static_cast<uint8_t>(~kEcBatchDataMask)) != 0 ||
+      __builtin_popcount(static_cast<unsigned>(record.live_mask)) !=
+          record.live_count) {
+    return false;
+  }
   if (record.staging.slot_size < record.slot_size) return false;
   // The shared provider validates the immutable pool/node cookie, lease
-  // generation, active state, and all six source pointers.  The fixed-MR
+  // generation, active state, and every configured source pointer. The fixed-MR
   // fallback performs the equivalent range/free-list checks.
   if (!pool.owns_slot(record.staging)) return false;
   if (record.group.segments.size() != kEcBatchSegmentsPerGroup) return false;
@@ -116,7 +121,7 @@ inline bool ec_batch_record_is_postable(const EcGroupSendRecord &record,
     // owns_slot above already validates every source pointer and the
     // active lease. Sources are exactly those segment bases, and the
     // length was bounded by staging.slot_size before that validation.
-    // Repeating owns_buffer six times revalidated the same lease 7x.
+    // Repeating owns_buffer for every segment would revalidate one lease.
   }
   return true;
 }
@@ -240,12 +245,12 @@ inline void ConcurrentArrayCache::ec_batch_diag_step(const char *step) {
 // ---------------------------------------------------------------------------
 // ft_method=ec_batch teardown of a stuck write round.
 //
-// A group's six segment CQEs are reaped by whichever thread happens to poll
+// A group's configured segment CQEs are reaped by whichever thread polls
 // the (client, QP, endpoint) CQ they land in, and every one of them is reaped
 // by handle_rdma_write_complete() -> handle_ec_batch_write_complete().  A
 // group whose CQEs nobody polls any more (the worker that posted it stopped
 // polling, or the CQ is not the one of QP index 0 that full_checker() walks)
-// stays in the token table forever: its four objects keep the write reference
+// stays in the token table forever: its data objects keep the write reference
 // taken at eviction time, and deallocate() of such an object spins on
 // ref_cnt != 0 without any completion to come.
 //
@@ -277,7 +282,7 @@ inline size_t ConcurrentArrayCache::ec_batch_in_flight_group_count() {
 
 // One pass over every CQ this client set owns: all clients, every QP index of
 // every endpoint.  Unlike full_checker() (QP index 0 only) this reaches the
-// CQ of the QP a worker actually posted the six writes on.
+// CQ of the QP a worker actually posted the configured segment writes on.
 inline size_t ConcurrentArrayCache::ec_batch_poll_all_cqs_once() {
   size_t completions = 0;
   const size_t client_count = rdma::get_client_count();
@@ -486,8 +491,8 @@ inline void ConcurrentArrayCache::ec_batch_diag_report(const char *where) {
 // of the registered buffer (rounded up to whole allocator regions) and is *not*
 // handed to ::starfish::allocator::global_heap::register_heap(), so the cache can
 // never distribute it as object memory.  The lkey of that memory is the client
-// MR's lkey, i.e. exactly what build_send_wr() puts into the sge of the six
-// writes.  Returns local_buf_size unchanged (staging disabled) unless
+// MR's lkey used by each configured segment write. Returns local_buf_size
+// unchanged (staging disabled) unless
 // ft_method=ec_batch.
 inline size_t ConcurrentArrayCache::init_ec_batch_staging(
     void *local_buf, size_t local_buf_size) {
@@ -550,9 +555,8 @@ inline size_t ConcurrentArrayCache::init_ec_batch_staging(
   return local_buf_size - reserve;
 }
 
-// Posts the six single-sided RDMA WRITEs of one sealed group: four data slots
-// and the two parity slots, each segment to its own endpoint, each with an
-// ec_batch wr_id that carries (token, segment).  Either all six are posted and
+// Posts all configured data/parity RDMA WRITEs of one sealed group, each to
+// its endpoint and tagged with (token, segment). Either every shard is posted and
 // the group is registered in the token table, or nothing is posted at all (no
 // token acquired, no WR built) - never a half-posted group reported as success.
 inline bool ConcurrentArrayCache::post_ec_batch_group(
@@ -643,7 +647,7 @@ inline bool ConcurrentArrayCache::post_ec_batch_group(
 
 // Only the owning eviction invocation consumes this builder. A whole batch is
 // prepared before posting: every record already contains published addresses,
-// and every token owns its staging lease until six real completions arrive.
+// and every token owns its staging lease until all segment completions arrive.
 inline void ConcurrentArrayCache::account_ec_worker_builder(
     EvictBufferSet &buffers) {
   if (buffers.direct_builder) {
@@ -854,7 +858,7 @@ inline size_t ConcurrentArrayCache::post_ec_split_pending(
   return groups;
 }
 
-// One segment of a group completed.  The last of the six completions completes
+// One segment of a group completed. The last configured completion completes
 // the group: every live object of the group is handed back through the ordinary
 // EVICTING -> REMOTE release, then the staging slot and the token are returned.
 // Runs on whatever thread reaped the CQE (the eviction threads or
@@ -884,7 +888,7 @@ inline void ConcurrentArrayCache::handle_ec_batch_write_complete(uint64_t wr_id,
   const unsigned completed_ok = token->durable_segment_count();
   if (!token->recoverable()) {
     ERROR(
-        "ec_batch: fewer than four durable segments; refusing false write completion");
+        "ec_batch: fewer than configured data-shard durable segments");
   }
   const int standby = ::starfish::get_config().ft_standby_endpoint;
   if (standby >= 0) {
@@ -945,7 +949,7 @@ inline void ConcurrentArrayCache::handle_ec_batch_write_complete(uint64_t wr_id,
 //
 // A small object that is evicted is placed into a slot group and gets the
 // address of its own data segment as the remote location; the group is encoded
-// (RS(4,2)) and posted in endpoint chains by its private EvictBufferSet.
+// (configured RS geometry) and posted in endpoint chains by its private EvictBufferSet.
 // Only the owning worker can consume its queue, and it publishes each object's
 // remote address before calling the sender for the group that contains it:
 // a completion (or a fetch of the object once it is REMOTE) can never observe a
@@ -1255,7 +1259,7 @@ inline bool ConcurrentArrayCache::stage_ec_batch_object(
 }
 
 // Whole objects are grouped only with the same size class and behavior key.
-// The caller owns an EVICTING reference until all six writes complete; the
+// The caller owns an EVICTING reference until all configured writes complete; the
 // registered payload lease is copied into the completion token, not freed at
 // submission. Dirty/no-backup versions also use this safe fresh-group path.
 inline bool ConcurrentArrayCache::stage_ec_size_class_object(
@@ -1497,7 +1501,7 @@ inline bool ConcurrentArrayCache::stage_ec_split_object(
                              : ec_batch::EcGroupSourceMode::kStaging;
     record.behavior_group = behavior_group;
     record.live_mask =
-        1;  // One application object; all four data fragments valid.
+        1;  // One application object anchored at the first data shard.
     record.live_count = 1;
     record.objects[0] = local_addr;
     record.object_sizes[0] = static_cast<uint32_t>(size);

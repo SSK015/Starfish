@@ -5,6 +5,7 @@
 #pragma once
 #include <infiniband/verbs.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -20,6 +21,22 @@ namespace rdma {
 enum RequestType {
   RQ_STOP = 0,
 };
+
+// PSNs use the low 24 bits. Exchange the layout and update protocol in
+// the spare high byte and strip it before giving the PSN to libibverbs.
+// The original one-sided RS(4,2) connection keeps its all-zero tag.
+inline constexpr uint32_t kPsnMask = 0x00ffffffu;
+inline uint32_t protocol_tag(const Configure &config) {
+  constexpr uint32_t geometry = ec_geometry::kDefault
+      ? 0 : (ec_geometry::kData << 4) | ec_geometry::kParity;
+  const bool two_phase = config.ft_incremental_update &&
+                         !config.ft_incremental_one_sided;
+  return (geometry | (two_phase ? 0x80u : 0u)) << 24;
+}
+
+inline bool matching_protocol(uint32_t remote_psn, const Configure &config) {
+  return (remote_psn & ~kPsnMask) == protocol_tag(config);
+}
 
 struct __attribute__((packed)) ClientConnectionInfo {
   size_t server_buffer_size;  // in byte
@@ -60,6 +77,7 @@ static_assert(offsetof(ServerPeerConnectionInfo, qpn) ==
 // use RAII to manage resources
 struct Context {
   ibv_context *context;
+  uint32_t max_sge = 0;
 
   Context(const Configure &config) {
     int num_devices;
@@ -105,6 +123,13 @@ struct Context {
               << ibv_get_device_name(device) << std::endl;
     ibv_free_device_list(dev_list);
     ASSERT(context);
+    ibv_device_attr limits{};
+    CHECK_ERR(ibv_query_device(context, &limits));
+    ASSERT(limits.max_sge > 0);
+    max_sge = static_cast<uint32_t>(limits.max_sge);
+    if (config.qp_max_send_sge > max_sge || config.qp_max_recv_sge > max_sge)
+      std::cout << "INFO: capping QP scatter/gather entries at device limit "
+                << max_sge << std::endl;
   }
 
   Context(const Context &) = delete;
@@ -234,8 +259,8 @@ struct QueuePair {
     ibv_qp_cap qp_cap = {
         .max_send_wr = config.qp_send_cap,
         .max_recv_wr = config.qp_recv_cap,
-        .max_send_sge = config.qp_max_send_sge,
-        .max_recv_sge = config.qp_max_recv_sge,
+        .max_send_sge = std::min(config.qp_max_send_sge, ctx.max_sge),
+        .max_recv_sge = std::min(config.qp_max_recv_sge, ctx.max_sge),
         .max_inline_data = 0,
     };
     ibv_qp_init_attr qp_init_attr = {
@@ -248,6 +273,10 @@ struct QueuePair {
         .sq_sig_all = 0,  // will NOT submit work completion for all requests
     };
     queue_pair = ibv_create_qp(pd.protection_domain, &qp_init_attr);
+    if (!queue_pair) {
+      std::perror("ibv_create_qp");
+      ERROR("failed to create RDMA queue pair");
+    }
     int attr_mask =
         IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS;
     ibv_qp_attr qp_attr = {

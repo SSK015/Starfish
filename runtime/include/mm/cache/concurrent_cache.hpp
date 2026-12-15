@@ -5064,7 +5064,7 @@ class ConcurrentArrayCache {
                 << " capacity_data_limit_bytes="
                 << stripes.backup_growth_data_limit_bytes()
                 << " allocation_unit_data_bytes="
-                << 4 * stripes.shard_table().shard_size()
+                << ec_geometry::kData * stripes.shard_table().shard_size()
                 << " policy=dead_slot_first_bounded_full_stripe" << std::endl;
     }
     const uint64_t max_transient_local_bytes =

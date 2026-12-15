@@ -11,25 +11,33 @@
 #include <memory>
 #include <stdexcept>
 
+#include "ft/ec/ec_geometry.hpp"
 #include "ft/ec/small_object_stripe.hpp"
 
 namespace starfish::cache::ec_batch {
 
-// Persistent owner-local storage for a direct EC write round.  The bank owns
-// only parity and a read-only zero page; the four data pointers in Record are
+// Persistent owner-local storage for a direct EC write round. The bank owns
+// only parity and a read-only zero page; the data pointers in Record are
 // the caller's original object addresses.  No object payload is copied here.
 class EcDirectWriteBank final {
  public:
   static constexpr size_t kMaxOwners = 64;
   static constexpr size_t kSlotsPerOwner = 128;
-  static constexpr size_t kDataSlots = 4;
-  static constexpr size_t kParitySlots = 2;
-  static constexpr size_t kSegmentsPerGroup = kDataSlots + kParitySlots;
+  static constexpr size_t kDataSlots = ::starfish::ec_geometry::kData;
+  static constexpr size_t kParitySlots = ::starfish::ec_geometry::kParity;
+  static constexpr size_t kSegmentsPerGroup =
+      ::starfish::ec_geometry::kTotal;
+  static constexpr uint8_t kDataMask = ::starfish::ec_geometry::kDataMask;
+  static constexpr uint8_t kAllSegmentsMask =
+      ::starfish::ec_geometry::kAllMask;
   static constexpr size_t kSlotBytes = 4096;
   static constexpr size_t kParityBytesPerSlot = kParitySlots * kSlotBytes;
   static constexpr size_t kZeroPadBytes = kSlotBytes;
   static constexpr size_t kBankBytes =
       kSlotsPerOwner * kParityBytesPerSlot + kZeroPadBytes;
+  static_assert(kDataSlots == kSmallObjectStripeDataShards);
+  static_assert(kParitySlots == kSmallObjectStripeParityShards);
+  static_assert(kSegmentsPerGroup == kSmallObjectStripeShardCount);
 
   // The direct token occupies the low 56-bit EC token namespace.  The old
   // EC table must route this bit-55 namespace here before decoding its own
@@ -107,9 +115,9 @@ class EcDirectWriteBank final {
     }
 
    private:
-    // [0,38] generation; [39] active; [40,45] completed; [46,51]
-    // failed; [52] finalizer claimed; [53] reserved; [54] retired;
-    // [55] publication in progress.
+    // Generation occupies bits [0,38], followed by the active bit, one
+    // completion bitmap and one failure bitmap sized for the configured shards,
+    // then claimed/reserved/retired/preparing state bits.
     std::atomic<uint64_t> state{0};
     friend class EcDirectWriteBank;
   };
@@ -250,7 +258,7 @@ class EcDirectWriteBank final {
     return matches_active(state, decoded.generation) ? &entry : nullptr;
   }
 
-  // The unique CAS winner of the sixth terminal segment receives the Entry.
+  // The unique CAS winner of the last terminal segment receives the Entry.
   // Earlier callers and duplicate/stale completions receive nullptr.
   Entry *complete_segment(uint64_t token, uint8_t segment,
                           bool success = true) noexcept {
@@ -287,7 +295,7 @@ class EcDirectWriteBank final {
     }
   }
 
-  // Only a finalizer after all six terminal outcomes may release a slot.
+  // Only a finalizer after all configured terminal outcomes may release a slot.
   bool release(uint64_t token) noexcept {
     DecodedToken decoded;
     if (!decode_token(token, &decoded)) return false;
@@ -358,11 +366,14 @@ class EcDirectWriteBank final {
 
  private:
   static constexpr unsigned kStateActiveShift = 39;
-  static constexpr unsigned kStateCompletedShift = 40;
-  static constexpr unsigned kStateFailedShift = 46;
-  static constexpr unsigned kStateClaimedShift = 52;
-  static constexpr unsigned kStateReservedShift = 53;
-  static constexpr unsigned kStateRetiredShift = 54;
+  static constexpr unsigned kStateCompletedShift = kStateActiveShift + 1;
+  static constexpr unsigned kStateFailedShift =
+      kStateCompletedShift + kSegmentsPerGroup;
+  static constexpr unsigned kStateClaimedShift =
+      kStateFailedShift + kSegmentsPerGroup;
+  static constexpr unsigned kStateReservedShift = kStateClaimedShift + 1;
+  static constexpr unsigned kStateRetiredShift = kStateReservedShift + 1;
+  static constexpr unsigned kStatePreparingShift = kStateRetiredShift + 1;
   static constexpr uint64_t kStateActiveBit = uint64_t{1} << kStateActiveShift;
   static constexpr uint64_t kStateClaimedBit = uint64_t{1}
                                                << kStateClaimedShift;
@@ -370,9 +381,11 @@ class EcDirectWriteBank final {
                                                 << kStateReservedShift;
   static constexpr uint64_t kStateRetiredBit = uint64_t{1}
                                                << kStateRetiredShift;
-  static constexpr uint64_t kStatePreparingBit = uint64_t{1} << 55;
-  static constexpr uint8_t kAllSegmentsMask =
-      static_cast<uint8_t>((uint8_t{1} << kSegmentsPerGroup) - uint8_t{1});
+  static constexpr uint64_t kStatePreparingBit =
+      uint64_t{1} << kStatePreparingShift;
+  static_assert(kStatePreparingShift < 64);
+  static_assert(kStateCompletedShift + kSegmentsPerGroup == kStateFailedShift);
+  static_assert(kStateFailedShift + kSegmentsPerGroup == kStateClaimedShift);
 
   struct DecodedToken {
     size_t owner = 0;
@@ -492,8 +505,9 @@ class EcDirectWriteBank final {
     Lease lease{};
     auto *base = static_cast<uint8_t *>(banks_[owner].base);
     const size_t offset = slot * kParityBytesPerSlot;
-    lease.parity[0] = base + offset;
-    lease.parity[1] = base + offset + kSlotBytes;
+    for (size_t parity = 0; parity < kParitySlots; ++parity) {
+      lease.parity[parity] = base + offset + parity * kSlotBytes;
+    }
     lease.zero_pad = base + kSlotsPerOwner * kParityBytesPerSlot;
     lease.lkey = banks_[owner].lkey;
     lease.owner = owner;
@@ -505,16 +519,23 @@ class EcDirectWriteBank final {
   bool record_belongs_to_lease(const Record &record,
                                const DecodedToken &decoded) const noexcept {
     if (record.owner != decoded.owner || record.slot != decoded.slot ||
-        record.generation != decoded.generation || record.slot_size == 0 ||
+        record.generation != decoded.generation ||
+        (record.live_mask & static_cast<uint8_t>(~kDataMask)) != 0 ||
+        record.live_count == 0 || record.live_count > kDataSlots ||
+        __builtin_popcount(static_cast<unsigned>(record.live_mask)) !=
+            record.live_count ||
+        record.group.segments.size() != kSegmentsPerGroup ||
+        record.slot_size == 0 ||
         record.slot_size > kSlotBytes ||
         record.parity_lkey != banks_[decoded.owner].lkey) {
       return false;
     }
     const Lease expected =
         make_lease(decoded.owner, decoded.slot, decoded.generation);
-    return record.parity[0] == expected.parity[0] &&
-           record.parity[1] == expected.parity[1] &&
-           record.zero_pad == expected.zero_pad;
+    for (size_t parity = 0; parity < kParitySlots; ++parity) {
+      if (record.parity[parity] != expected.parity[parity]) return false;
+    }
+    return record.zero_pad == expected.zero_pad;
   }
 
   bool reserve_slot(size_t owner, size_t *slot_out, uint64_t *token_out,

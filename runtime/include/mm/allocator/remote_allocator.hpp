@@ -93,8 +93,10 @@ class RemoteAllocator {
     if (config.is_ec_batch_mode()) {
       profile::evict_breakdown::prepare();
       small_object_stripe_initialize_encoder();
-      std::cout << "ec_codec backend=isa-l data_shards=4 parity_shards=2"
-                   " table_setup=process_once table_bytes=256"
+      std::cout << "ec_codec backend=isa-l data_shards=" << ec_geometry::kData
+                << " parity_shards=" << ec_geometry::kParity
+                << " table_setup=process_once table_bytes="
+                << 32 * ec_geometry::kData * ec_geometry::kParity
                 << std::endl;
       remote_global_heap.set_ec_group_usage_reader(
           &small_object_stripes, +[](const void *context) {
