@@ -1,6 +1,7 @@
 #include "ft/policy/behavior_group_policy.hpp"
 #include "ft/replication/temporary_replica.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -39,6 +40,68 @@ using starfish::cache::design2::temporary_replica::ReplicaCopy;
 CopyList copies_for(std::uint64_t base, std::uint32_t domain_base = 10) {
   return {{{domain_base, base}, {domain_base + 1, base + 1},
            {domain_base + 2, base + 2}}};
+}
+
+bool test_published_budget_slack() {
+  using starfish::cache::design2::temporary_replica::Clock;
+  using starfish::cache::design2::temporary_replica::kTotalCopies;
+  Directory directory;
+  CHECK(!directory.budget_slack() && !directory.replica_writes_paused());
+  CHECK(directory.initialize(1001, 1001, kTotalCopies + 2, 1s));
+  CHECK(!directory.initialize(100, 100, 1s));
+  {
+    auto half = directory.reserve(500, 500, 2);
+    CHECK(half && directory.budget_slack());
+    CHECK(!directory.budget_slack(kTotalCopies + 1));
+    {
+      auto more = directory.reserve(1, 1, 1);
+      CHECK(more && !directory.budget_slack());
+      CHECK(!directory.budget_slack(Clock::now() + 2s));
+      CHECK(!directory.reserve(1, 1, 1));
+    }
+    CHECK(directory.budget_slack());
+  }
+  {
+    auto over = directory.reserve(1, 750, 3);
+    CHECK(over && !directory.budget_slack());
+    CHECK(over.note_transfer_posted(100, 1) && over.finish_transfer());
+    CHECK(directory.budget_slack());
+    CHECK(directory.budget_snapshot(Clock::now() + 2s).messages_used == 0);
+    auto messages = directory.reserve(1, 1, 3);
+    CHECK(messages && !directory.budget_slack());
+    CHECK(directory.budget_slack(1));
+  }
+  CHECK(directory.budget_slack());
+  {
+    auto first = directory.enter_maintenance();
+    auto second = directory.enter_maintenance();
+    CHECK(first && second && directory.replica_writes_paused());
+    CHECK(directory.budget_slack() && !directory.reserve(1, 1, 1));
+    first.reset();
+    CHECK(directory.replica_writes_paused());
+    auto traffic = directory.reserve_traffic(600, 1);
+    CHECK(traffic && traffic.note_transfer_posted(600, 1));
+    CHECK(!directory.budget_slack());
+    const auto before_finish = Clock::now();
+    CHECK(traffic.finish_transfer() && !directory.budget_slack(before_finish));
+  }
+  CHECK(!directory.replica_writes_paused() && !directory.reserve_traffic(1, 1));
+  CHECK(directory.budget_slack(Clock::now() + 2s));
+  CHECK(directory.budget_slack() && directory.budget_snapshot().messages_used == 0);
+  // Cross-thread receipt and return of a memory-only half-budget violation.
+  std::atomic<bool> reached{false}, done{false};
+  std::thread writer([&] {
+    auto credit = directory.reserve(501, 1, 1);
+    reached.store(true, std::memory_order_release);
+    while (!done.load(std::memory_order_acquire)) std::this_thread::yield();
+  });
+  while (!reached.load(std::memory_order_acquire)) std::this_thread::yield();
+  const bool tight = !directory.budget_slack();
+  done.store(true, std::memory_order_release);
+  writer.join();
+  CHECK(tight && directory.budget_slack());
+  CHECK(directory.budget_snapshot().memory_used_bytes == 0);
+  return true;
 }
 
 bool test_quota_gate_drives_policy_at_half_free_boundary() {
@@ -330,6 +393,146 @@ bool test_maintenance_traffic_progresses_without_rep_admission_slack() {
   return true;
 }
 
+bool test_unpublished_repair_targets_are_returned_exactly_once() {
+  using starfish::cache::design2::temporary_replica::PendingRepair;
+  struct Pool {
+    std::vector<std::uint64_t> freed;
+    void release(std::uint64_t address) { freed.push_back(address); }
+  };
+  for (bool published : {false, true}) {
+    Pool pool;
+    {
+      PendingRepair pending(pool, copies_for(100, 20));
+      pending.replace(0, {23, 500});
+      pending.replace(2, {24, 600});
+      CHECK(pool.freed.empty());
+      // The new endpoint fails again before the whole repair is published.
+      pending.replace(0, {25, 700});
+      CHECK(pool.freed.size() == 1 && pool.freed[0] == 500);
+      CHECK(pending.copies()[0].address == 700);
+      CHECK(pending.copies()[1].address == 101);
+      if (published) pending.published();
+    }
+    std::sort(pool.freed.begin(), pool.freed.end());
+    const std::vector<std::uint64_t> expected =
+        published ? std::vector<std::uint64_t>{500}
+                  : std::vector<std::uint64_t>{500, 600, 700};
+    CHECK(pool.freed == expected);
+  }
+  return true;
+}
+
+bool test_only_the_winning_repair_owns_new_slots() {
+  std::vector<std::uint64_t> freed;
+  Directory directory;
+  CHECK(directory.initialize(4096, 4096, 100, 1s));
+  auto credit = directory.reserve(300, 300, 3);
+  CHECK(credit && credit.mark_transfer_started());
+  auto alias = directory.insert(
+      7, 100, copies_for(100, 20),
+      [&](std::uint64_t, const CopyList &retired) {
+        for (auto copy : retired)
+          if (copy.address !=
+              starfish::cache::design2::temporary_replica::kInvalidAddress)
+            freed.push_back(copy.address);
+      },
+      std::move(credit));
+  auto old = directory.find(alias);
+  CHECK(old);
+  auto invalid = old.copies();
+  invalid[0] = {25, invalid[1].address};
+  CHECK(!directory.publish_repaired_replicas(alias, old, invalid));
+  invalid[0] = {25, old.copies()[0].address};
+  CHECK(!directory.publish_repaired_replicas(alias, old, invalid));
+
+  std::array<bool, 2> won{};
+  std::array<std::thread, 2> workers;
+  std::atomic<int> ready{0};
+  for (int i = 0; i < 2; ++i) {
+    workers[i] = std::thread([&, i] {
+      auto copy = old.copies();
+      std::swap(copy[0], copy[2]);
+      copy[1] = {23, static_cast<std::uint64_t>(900 + i)};
+      ++ready;
+      while (ready.load() < 2) std::this_thread::yield();
+      won[i] = directory.publish_repaired_replicas(alias, old, copy);
+    });
+  }
+  for (auto &worker : workers) worker.join();
+  CHECK(won[0] != won[1]);
+  const std::uint64_t winner = won[0] ? 900 : 901;
+  CHECK(freed.empty());
+  auto current = directory.find(alias);
+  CHECK(current.copies()[1].address == winner);
+  // Even if every old slot is replaced the alias itself is still live.
+  CHECK(directory.publish_repaired_replicas(alias, current, copies_for(1000, 30)));
+  CHECK(directory.stats_snapshot().reclaimed_objects == 0);
+  current = Lease{};
+  CHECK(freed.size() == 1 && freed.front() == winner);
+  directory.clear();
+  CHECK(freed.size() == 4);
+  old = Lease{};
+  std::sort(freed.begin(), freed.end());
+  const std::vector<std::uint64_t> expected{100, 101, 102, winner, 1000, 1001, 1002};
+  CHECK(freed == expected);
+  CHECK(directory.stats_snapshot().reclaimed_objects == 1);
+  CHECK(directory.budget_snapshot().memory_used_bytes == 0);
+  return true;
+}
+
+bool test_repair_releases_shared_copies_after_the_last_generation() {
+  using starfish::cache::design2::temporary_replica::kInvalidAddress;
+  for (bool convert : {false, true}) {
+    std::vector<std::uint64_t> released;
+    std::size_t ec_freed = 0;
+    Directory directory;
+    CHECK(directory.initialize(4096, 4096, 100, 1s));
+    auto credit = directory.reserve(300, 300, 3);
+    CHECK(credit && credit.mark_transfer_started());
+    auto copies = copies_for(100, 20);
+    const Alias alias = directory.insert(
+        77, 100, copies,
+        [&](std::uint64_t, const CopyList &retired) {
+          for (const auto &copy : retired)
+            if (copy.address != kInvalidAddress) released.push_back(copy.address);
+        },
+        std::move(credit));
+    CHECK(alias);
+    auto a = directory.find(alias);
+    copies[0] = {23, 201};
+    CHECK(directory.publish_repaired_replicas(alias, a, copies));
+    auto b = directory.find(alias);
+    copies[1] = {24, 202};
+    CHECK(directory.publish_repaired_replicas(alias, b, copies));
+    auto c = directory.find(alias);
+    CHECK(c.generation() == 2 && c.copies() == copies);
+    // Losing a repair race must not release the caller's new slot.
+    auto stale = copies;
+    stale[0] = {25, 203};
+    CHECK(!directory.publish_repaired_replicas(alias, b, stale));
+    if (convert) {
+      CHECK(directory.publish_ec(alias, c, 9001, [&](auto) { ++ec_freed; }));
+    }
+    CHECK(directory.erase(alias));
+    CHECK(ec_freed == (convert ? 1u : 0u));
+    CHECK(released.empty());
+    // Both the latest and intermediate states retire before the oldest read.
+    c = Lease{};
+    CHECK(released.size() == 1 && released.front() == 202);
+    b = Lease{};
+    CHECK(released.size() == 2 && released.back() == 201);
+    CHECK(a.copies() == copies_for(100, 20));
+    CHECK(directory.budget_snapshot().memory_used_bytes == 300);
+    a = Lease{};
+    std::sort(released.begin(), released.end());
+    const std::vector<std::uint64_t> expected{100, 101, 102, 201, 202};
+    CHECK(released == expected);
+    CHECK(directory.budget_snapshot().memory_used_bytes == 0);
+    CHECK(directory.stats_snapshot().active_aliases == 0);
+  }
+  return true;
+}
+
 bool test_repair_publication_keeps_old_leases_safe() {
   Directory directory;
   CHECK(directory.initialize(4096, 4096, 100, 1s));
@@ -391,7 +594,8 @@ bool test_fine_ec_budget_exhaustion_selects_coarse_fallback() {
 }  // namespace
 
 int main() {
-  if (!test_quota_gate_drives_policy_at_half_free_boundary() ||
+  if (!test_published_budget_slack() ||
+      !test_quota_gate_drives_policy_at_half_free_boundary() ||
       !test_unpublished_credit_refunds_both_quotas() ||
       !test_started_bandwidth_stays_reserved_until_completion() ||
       !test_immutable_leases_and_rep_to_ec_swap() ||
@@ -400,6 +604,9 @@ int main() {
       !test_message_budget_tracks_inflight_and_rolling_events() ||
       !test_maintenance_traffic_progresses_without_rep_admission_slack() ||
       !test_repair_publication_keeps_old_leases_safe() ||
+      !test_repair_releases_shared_copies_after_the_last_generation() ||
+      !test_unpublished_repair_targets_are_returned_exactly_once() ||
+      !test_only_the_winning_repair_owns_new_slots() ||
       !test_fine_ec_budget_exhaustion_selects_coarse_fallback())
     return 1;
   std::cout << "TEMPORARY_REPLICA_TEST_OK\n";

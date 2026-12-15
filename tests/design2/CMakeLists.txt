@@ -37,6 +37,12 @@ target_link_libraries(test_temporary_replica PRIVATE Threads::Threads)
 add_test(NAME design2_temporary_replica COMMAND test_temporary_replica)
 set_tests_properties(design2_temporary_replica PROPERTIES TIMEOUT 30)
 
+add_executable(test_replica_conversion_drain test_replica_conversion_drain.cpp)
+target_compile_options(test_replica_conversion_drain PRIVATE -UNDEBUG)
+target_link_libraries(test_replica_conversion_drain PRIVATE Threads::Threads)
+add_test(NAME design2_replica_conversion_drain COMMAND test_replica_conversion_drain)
+set_tests_properties(design2_replica_conversion_drain PROPERTIES TIMEOUT 30)
+
 # Real memory servers and an external fail-stop controller are required.
 add_executable(test_design2_rdma test_design2_rdma.cpp)
 target_link_libraries(test_design2_rdma PRIVATE ${COMMON_LIBS})

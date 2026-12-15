@@ -73,6 +73,35 @@ bool read_any_replica(const CopyList &copies, Read &&read) {
   return false;
 }
 
+// Keep newly written repair slots provisional until publication. A target
+// can itself fail between two iterations of the same repair. Replacing that
+// target must release its uncommitted slot, never a reader's original slot.
+template <class SlotPool>
+class PendingRepair {
+ public:
+  PendingRepair(SlotPool &pool, const CopyList &original)
+      : pool_(pool), copies_(original) {}
+  PendingRepair(const PendingRepair &) = delete;
+  PendingRepair &operator=(const PendingRepair &) = delete;
+  ~PendingRepair() {
+    for (std::size_t i = 0; i < copies_.size(); ++i)
+      if (pending_[i]) pool_.release(copies_[i].address);
+  }
+
+  const CopyList &copies() const noexcept { return copies_; }
+  void replace(std::size_t index, ReplicaCopy copy) {
+    if (pending_[index]) pool_.release(copies_[index].address);
+    copies_[index] = copy;
+    pending_[index] = true;
+  }
+  void published() noexcept { pending_.fill(false); }
+
+ private:
+  SlotPool &pool_;
+  CopyList copies_;
+  std::array<bool, kTotalCopies> pending_{};
+};
+
 struct BudgetSnapshot {
   std::uint64_t memory_limit_bytes = 0;
   std::uint64_t memory_used_bytes = 0;
@@ -124,7 +153,9 @@ class Directory {
           rolling_window(window),
           bandwidth_window_limit_bytes(window_capacity(
               bandwidth_limit_per_sec, window)),
-          message_window_limit(window_capacity(message_limit_per_sec, window)) {}
+          message_window_limit(window_capacity(message_limit_per_sec, window)) {
+      publish_slack_locked();
+    }
 
     static std::uint64_t window_capacity(
         std::uint64_t per_sec, std::chrono::milliseconds window) noexcept {
@@ -141,13 +172,33 @@ class Directory {
       return capacity / 2 + capacity % 2;
     }
 
+    // The common probe asks for one complete set of copies. Expiration
+    // can only improve an already sufficient window, and it cannot free
+    // memory. Only rate-limited answers need to inspect the clock. A hint
+    // never grants a credit: reserve() still rechecks all quotas together.
+    enum class Slack : std::uint8_t { Available, MemoryTight, CheckWindow };
+    void publish_slack_locked() noexcept {
+      auto next = Slack::CheckWindow;
+      if (memory_used_bytes > memory_limit_bytes / 2) {
+        next = Slack::MemoryTight;
+      } else if (bandwidth_used_bytes <= bandwidth_window_limit_bytes / 2 &&
+                 messages_used <= message_window_limit &&
+                 message_window_limit - messages_used >= kTotalCopies) {
+        next = Slack::Available;
+      }
+      if (slack.load(std::memory_order_relaxed) != next)
+        slack.store(next, std::memory_order_release);
+    }
+
     void prune_locked(Clock::time_point now) {
+      const auto before = rolling_events.size();
       while (!rolling_events.empty() && now >= rolling_events.front().finished &&
              now - rolling_events.front().finished >= rolling_window) {
         bandwidth_used_bytes -= rolling_events.front().bytes;
         messages_used -= rolling_events.front().messages;
         rolling_events.pop_front();
       }
+      if (rolling_events.size() != before) publish_slack_locked();
     }
 
     void update_peaks_locked() {
@@ -165,7 +216,7 @@ class Directory {
       if (!event_id_out || bandwidth_bytes == 0 || messages == 0) return false;
       std::lock_guard lock(mutex);
       prune_locked(now);
-      if (maintenance_active != 0 && !maintenance_traffic) return false;
+      if ((maintenance_active != 0) != maintenance_traffic) return false;
 
       const auto memory_free =
           memory_limit_bytes - std::min(memory_limit_bytes, memory_used_bytes);
@@ -203,6 +254,7 @@ class Directory {
       bandwidth_inflight_bytes += bandwidth_bytes;
       messages_inflight += messages;
       update_peaks_locked();
+      publish_slack_locked();
       *event_id_out = id;
       return true;
     }
@@ -211,18 +263,15 @@ class Directory {
       std::lock_guard lock(mutex);
       if (maintenance_active == std::numeric_limits<std::size_t>::max())
         return false;
-      ++maintenance_active;
+      if (++maintenance_active == 1)
+        paused.store(true, std::memory_order_release);
       return true;
     }
 
     void end_maintenance() noexcept {
       std::lock_guard lock(mutex);
-      if (maintenance_active != 0) --maintenance_active;
-    }
-
-    bool maintenance_is_active() {
-      std::lock_guard lock(mutex);
-      return maintenance_active != 0;
+      if (maintenance_active && --maintenance_active == 0)
+        paused.store(false, std::memory_order_release);
     }
 
     bool mark_started(std::uint64_t id) {
@@ -247,6 +296,7 @@ class Directory {
       messages_inflight -= std::min(messages_inflight, messages);
       pending_events.erase(it->second);
       pending_index.erase(it);
+      publish_slack_locked();
     }
 
     bool finish_transfer(std::uint64_t id, bool require_started,
@@ -270,6 +320,7 @@ class Directory {
           bandwidth_used_bytes, reserved_bytes - actual_bytes);
       messages_used -= std::min(
           messages_used, reserved_messages - actual_messages);
+      publish_slack_locked();
       if (actual_bytes == 0 && actual_messages == 0) {
         pending_events.erase(it->second);
         pending_index.erase(it);
@@ -287,6 +338,7 @@ class Directory {
     void release_memory(std::uint64_t bytes) noexcept {
       std::lock_guard lock(mutex);
       memory_used_bytes -= std::min(memory_used_bytes, bytes);
+      publish_slack_locked();
     }
 
     BudgetSnapshot snapshot(Clock::time_point now) {
@@ -332,6 +384,8 @@ class Directory {
     std::unordered_map<std::uint64_t,
                        std::list<BandwidthEvent>::iterator> pending_index;
     std::list<BandwidthEvent> rolling_events;
+    alignas(64) std::atomic<Slack> slack{Slack::CheckWindow};
+    std::atomic<bool> paused{false};
   };
 
   struct MemoryCharge {
@@ -344,6 +398,27 @@ class Directory {
     std::uint64_t bytes;
   };
 
+  // The common path owns all slots as one list. Only repair needs individual
+  // owners: a reader of any retained generation may still use the survivors.
+  struct SlotOwner {
+    SlotOwner(GroupId group, const Cleanup &release)
+        : group_id(group), cleanup(release) {}
+    ~SlotOwner() {
+      if (copy.address == kInvalidAddress) return;
+      CopyList retired{};
+      retired[0] = copy;
+      try {
+        cleanup(group_id, retired);
+      } catch (...) {
+      }
+    }
+
+    GroupId group_id;
+    Cleanup cleanup;
+    ReplicaCopy copy{};  // Armed only by a successful publication.
+  };
+  using SlotOwners = std::array<std::shared_ptr<SlotOwner>, kTotalCopies>;
+
   struct State {
     Kind kind = Kind::Retired;
     Alias alias = kInvalidAlias;
@@ -355,13 +430,14 @@ class Directory {
     std::uint64_t generation = 0;
     std::shared_ptr<MemoryCharge> memory_charge;
     Cleanup replica_cleanup;
+    std::unique_ptr<SlotOwners> slot_owners;
     EcCleanup ec_cleanup;
     bool owns_replica_resources = false;
     bool owns_ec_resource = false;
 
     ~State() {
       try {
-        if (owns_replica_resources && replica_cleanup)
+        if (owns_replica_resources && !slot_owners && replica_cleanup)
           replica_cleanup(group_id, copies);
       } catch (...) {
       }
@@ -373,7 +449,7 @@ class Directory {
   };
 
   struct Entry {
-    std::shared_ptr<const State> current;
+    std::shared_ptr<State> current;
     std::list<Alias>::iterator candidate_position{};
     Clock::time_point retry_after{};
     bool in_candidates = false;
@@ -726,7 +802,9 @@ class Directory {
     } catch (...) {
       return false;
     }
-    initialized_ = true;
+    // budget_ is immutable after the only successful initialization.
+    // Credits keep shared ownership even when they outlive this directory.
+    initialized_.store(true, std::memory_order_release);
     return true;
   }
 
@@ -760,7 +838,7 @@ class Directory {
                                 std::uint64_t messages,
                                 Clock::time_point now = Clock::now()) {
     const auto budget = budget_state();
-    if (!budget || !budget->maintenance_is_active()) return {};
+    if (!budget) return {};
     std::uint64_t event_id = 0;
     if (!budget->reserve(0, bandwidth_bytes, messages, now, &event_id, false,
                          true))
@@ -781,9 +859,26 @@ class Directory {
 
   // Rep admission follows the paper's current-slack rule for memory and
   // bandwidth. Message slack only has to cover this request's RDMA posts.
-  bool budget_slack(
-      std::uint64_t messages_needed = kTotalCopies,
-      Clock::time_point now = Clock::now()) const {
+  bool budget_slack(std::uint64_t messages_needed = kTotalCopies) const {
+    if (!initialized_.load(std::memory_order_acquire)) return false;
+    if (messages_needed == kTotalCopies) {
+      switch (budget_->slack.load(std::memory_order_acquire)) {
+        case BudgetState::Slack::Available: return true;
+        case BudgetState::Slack::MemoryTight: return false;
+        case BudgetState::Slack::CheckWindow: break;
+      }
+    }
+    return budget_slack(messages_needed, Clock::now());
+  }
+
+  // Maintenance can block a reservation without changing the behavior
+  // group's budget signal or forcing additional Rep-to-EC conversions.
+  bool replica_writes_paused() const {
+    return initialized_.load(std::memory_order_acquire) &&
+           budget_->paused.load(std::memory_order_acquire);
+  }
+
+  bool budget_slack(std::uint64_t messages_needed, Clock::time_point now) const {
     const auto snapshot = budget_snapshot(now);
     return snapshot.memory_limit_bytes != 0 &&
            snapshot.bandwidth_limit_bytes_per_sec != 0 &&
@@ -919,32 +1014,31 @@ class Directory {
     return false;
   }
 
-  // Replace only failed copies after a complete write to each new endpoint.
-  // Old leases keep their immutable locations; the old state owns only copies
-  // omitted from the replacement and releases those after its final reader.
+  // Install a new generation only after every replacement write completes.
+  // Ownership follows each address, independently of lease release order.
   bool publish_repaired_replicas(Alias alias, const Lease &expected,
                                  const CopyList &copies) {
     if (!expected || expected.alias() != alias ||
         expected.kind() != Kind::Replicated || !valid_copy_list(copies))
       return false;
-    CopyList retired{};
-    std::size_t retired_count = 0;
-    for (const auto &old_copy : expected.copies()) {
-      bool retained = false;
-      for (const auto &new_copy : copies) {
-        if (new_copy.address == old_copy.address) {
-          retained = true;
-          break;
-        }
-      }
-      if (!retained) {
-        retired[retired_count++] = old_copy;
+    std::array<std::size_t, kTotalCopies> inherited{};
+    inherited.fill(kTotalCopies);
+    for (std::size_t i = 0; i < copies.size(); ++i) {
+      for (std::size_t j = 0; j < copies.size(); ++j) {
+        if (copies[i].address != expected.copies()[j].address) continue;
+        if (copies[i].domain != expected.copies()[j].domain) return false;
+        inherited[i] = j;
+        break;
       }
     }
-    if (retired_count == 0) return false;
+    const std::size_t replaced =
+        std::count(inherited.begin(), inherited.end(), kTotalCopies);
+    if (!replaced) return false;
 
+    // Allocate before locking. Unarmed owners never release the caller's
+    // slots if an allocation fails or another publisher wins the race.
     std::shared_ptr<State> next;
-    Cleanup retired_cleanup;
+    std::unique_ptr<SlotOwners> initial;
     try {
       next = std::make_shared<State>();
       next->kind = Kind::Replicated;
@@ -957,17 +1051,20 @@ class Directory {
       next->memory_charge = expected.state_->memory_charge;
       next->replica_cleanup = expected.state_->replica_cleanup;
 
-      const auto cleanup = expected.state_->replica_cleanup;
-      const auto group = expected.group_id();
-      retired_cleanup = [cleanup, group, retired](GroupId,
-                                                   const CopyList &) {
-        if (cleanup) cleanup(group, retired);
+      const auto owner = [&] {
+        return std::make_shared<SlotOwner>(next->group_id, next->replica_cleanup);
       };
+      if (expected.generation() == 0) {
+        initial = std::make_unique<SlotOwners>();
+        for (auto &slot : *initial) slot = owner();
+      }
+      next->slot_owners = std::make_unique<SlotOwners>();
+      for (std::size_t i = 0; i < copies.size(); ++i)
+        if (inherited[i] == kTotalCopies) (*next->slot_owners)[i] = owner();
     } catch (...) {
       return false;
     }
 
-    std::shared_ptr<const State> previous;
     {
       std::unique_lock lock(mutex_);
       const auto it = entries_.find(alias);
@@ -977,16 +1074,26 @@ class Directory {
         stale_publications_.fetch_add(1, std::memory_order_relaxed);
         return false;
       }
-      auto old_mutable = std::const_pointer_cast<State>(it->second.current);
-      old_mutable->replica_cleanup = std::move(retired_cleanup);
-      old_mutable->owns_replica_resources = true;
-      next->owns_replica_resources = true;
-      previous = std::move(it->second.current);
-      it->second.current = next;
+      // Readers only inspect the immutable copy list. The expected lease
+      // retains the previous state until after the directory lock is released.
+      auto &current = it->second.current;
+      if (initial) {
+        for (std::size_t i = 0; i < copies.size(); ++i)
+          (*initial)[i]->copy = current->copies[i];
+        current->slot_owners = std::move(initial);
+      }
+      for (std::size_t i = 0; i < copies.size(); ++i) {
+        auto &owner = (*next->slot_owners)[i];
+        if (inherited[i] == kTotalCopies)
+          owner->copy = copies[i];
+        else
+          owner = (*current->slot_owners)[inherited[i]];
+      }
+      current = std::move(next);
       it->second.retry_after = Clock::now() + std::chrono::milliseconds(50);
     }
     repairs_succeeded_.fetch_add(1, std::memory_order_relaxed);
-    note_reclaimed(expected.object_bytes(), retired_count);
+    note_reclaimed(expected.object_bytes(), replaced, false);
     return true;
   }
 
@@ -1098,8 +1205,8 @@ class Directory {
   void note_conversion_split_objects(std::size_t count) noexcept {
     conversions_split_objects_.fetch_add(count, std::memory_order_relaxed);
   }
-  void note_reclaimed(std::uint64_t object_bytes,
-                      std::size_t copies) noexcept {
+  void note_reclaimed(std::uint64_t object_bytes, std::size_t copies,
+                      bool retired_object = true) noexcept {
     if (copies == 0) return;
     reclaimed_copies_.fetch_add(copies, std::memory_order_relaxed);
     const auto max = std::numeric_limits<std::uint64_t>::max();
@@ -1107,7 +1214,7 @@ class Directory {
                            ? max
                            : object_bytes * static_cast<std::uint64_t>(copies);
     reclaimed_bytes_.fetch_add(bytes, std::memory_order_relaxed);
-    if (copies == kTotalCopies)
+    if (retired_object && copies == kTotalCopies)
       reclaimed_objects_.fetch_add(1, std::memory_order_relaxed);
   }
 
@@ -1202,6 +1309,11 @@ class Directory {
       bytes += entries_.size() *
                (sizeof(Alias) + sizeof(Entry) + sizeof(State) +
                 sizeof(MemoryCharge));
+      if (repairs_succeeded_.load(std::memory_order_relaxed) != 0) {
+        for (const auto &[alias, entry] : entries_)
+          if (entry.current->slot_owners)
+            bytes += sizeof(SlotOwners) + kTotalCopies * sizeof(SlotOwner);
+      }
       bytes += candidate_order_.size() * sizeof(Alias);
       bytes += entries_.bucket_count() * sizeof(void *);
     }
@@ -1221,8 +1333,7 @@ class Directory {
 
  private:
   std::shared_ptr<BudgetState> budget_state() const {
-    std::shared_lock lock(mutex_);
-    return budget_;
+    return initialized_.load(std::memory_order_acquire) ? budget_ : nullptr;
   }
 
   static bool valid_copy_list(const CopyList &copies) {
@@ -1231,7 +1342,8 @@ class Directory {
           is_alias_reserved_range(copies[i].address))
         return false;
       for (std::size_t j = 0; j < i; ++j)
-        if (copies[i].domain == copies[j].domain) return false;
+        if (copies[i].domain == copies[j].domain ||
+            copies[i].address == copies[j].address) return false;
     }
     return true;
   }
@@ -1255,7 +1367,7 @@ class Directory {
   }
 
   mutable std::shared_mutex mutex_;
-  bool initialized_ = false;
+  std::atomic<bool> initialized_{false};
   std::shared_ptr<BudgetState> budget_;
   std::unordered_map<Alias, Entry> entries_;
   std::list<Alias> candidate_order_;

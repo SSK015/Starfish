@@ -1,7 +1,9 @@
 #pragma once
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <list>
 #include <map>
 #include <mutex>
@@ -22,23 +24,36 @@ class SlotPool {
   static constexpr size_t kShardBytes = ::starfish::allocator::RegionSize;
   using Key = std::pair<size_t, size_t>;  // endpoint, rounded slot size
 
+  using SlotIndex = uint16_t;
+  static constexpr size_t kMinSlotBytes = 64;
+  static constexpr SlotIndex kLive = std::numeric_limits<SlotIndex>::max();
+  static_assert(kShardBytes / kMinSlotBytes < kLive);
+
   struct Slab {
     uint64_t base = ::starfish::allocator::remote::InvalidRemoteAddr;
-    std::vector<size_t> free_slots;
-    size_t in_use = 0;
+    // Each slot is live or links to the next free slot. links.size() ends
+    // the chain. Initial order is ascending, recycled slots are LIFO.
+    std::vector<SlotIndex> links;
+    SlotIndex first_free = 0;
+    SlotIndex in_use = 0;
+
+    bool full() const { return first_free == links.size(); }
   };
 
   using SlabList = std::list<Slab>;
 
   struct ClassPool {
+    // Partially free slabs precede full slabs. Splicing a node within
+    // this list preserves every outstanding slab iterator.
     SlabList slabs;
   };
 
-  struct LiveSlot {
-    Key key{};
+  using Classes = std::map<Key, ClassPool>;
+  struct SlabRef {
+    Classes::iterator pool;
     SlabList::iterator slab;
-    size_t slot_index = 0;
   };
+  using SlabIndex = std::unordered_map<uint64_t, SlabRef>;
 
  public:
   SlotPool() = default;
@@ -61,7 +76,7 @@ class SlotPool {
   // the request cannot be represented by one shard-sized slab.
   static size_t slot_size(size_t requested_bytes) noexcept {
     if (requested_bytes == 0 || requested_bytes > kShardBytes) return 0;
-    size_t rounded = 64;
+    size_t rounded = kMinSlotBytes;
     while (rounded < requested_bytes) rounded <<= 1;
     return rounded;
   }
@@ -88,11 +103,9 @@ class SlotPool {
     const Key key{endpoint, rounded};
     auto existing_pool = classes_.find(key);
     if (existing_pool != classes_.end()) {
-      for (auto slab = existing_pool->second.slabs.begin();
-           slab != existing_pool->second.slabs.end(); ++slab) {
-        if (slab->free_slots.empty()) continue;
-        return claim_slot_locked(key, existing_pool->second, slab);
-      }
+      auto &pool = existing_pool->second;
+      if (!pool.slabs.empty() && !pool.slabs.front().full())
+        return claim_slot_locked(key, pool, pool.slabs.begin());
     }
 
     if (!can_reserve_shard_locked()) {
@@ -101,21 +114,26 @@ class SlotPool {
     }
 
     const size_t slot_count = kShardBytes / rounded;
-    std::vector<size_t> free_slots;
+    std::vector<SlotIndex> links;
     try {
-      free_slots.reserve(slot_count);
-      for (size_t i = slot_count; i != 0; --i) {
-        free_slots.push_back(i - 1);
-      }
+      links.reserve(slot_count);
+      for (size_t i = 1; i <= slot_count; ++i)
+        links.push_back(static_cast<SlotIndex>(i));
     } catch (const std::bad_alloc &) {
       return invalid_addr();
     }
 
     auto pool = classes_.end();
     SlabList::iterator slab;
+    SlabIndex::node_type index;
     try {
       pool = classes_.try_emplace(key).first;
-      slab = pool->second.slabs.emplace(pool->second.slabs.end());
+      // Reserve the index node and buckets before acquiring remote space.
+      // The sentinel is outside the shard-number range. Under the pool
+      // lock, reinserting this node at the same size needs no growth.
+      auto pending = slab_index_.try_emplace(invalid_addr(), SlabRef{});
+      index = slab_index_.extract(pending.first);
+      slab = pool->second.slabs.emplace(pool->second.slabs.begin());
     } catch (const std::bad_alloc &) {
       if (pool != classes_.end() && pool->second.slabs.empty())
         classes_.erase(pool);
@@ -135,69 +153,81 @@ class SlotPool {
       return invalid_addr();
     }
 
-    slab->base = base;
-    slab->free_slots = std::move(free_slots);
-    reserved_bytes_ += kShardBytes;
-    const uint64_t addr = claim_slot_locked(key, pool->second, slab);
-    if (addr == invalid_addr() && slab->in_use == 0 &&
-        ::starfish::allocator::remote::remote_global_heap
-            .release_whole_region(slab->base)) {
-      reserved_bytes_ -= kShardBytes;
+    // The allocator leases aligned, disjoint shard units. Both halves of
+    // one remote region may be in use by separate pools or size classes.
+    index.key() = base / kShardBytes;
+    index.mapped() = SlabRef{pool, slab};
+    if (!slab_index_.insert(std::move(index)).inserted) {
+      // Never return a duplicate lease that is still owned by another slab.
       pool->second.slabs.erase(slab);
       if (pool->second.slabs.empty()) classes_.erase(pool);
+      return invalid_addr();
     }
-    return addr;
+    slab->base = base;
+    slab->links = std::move(links);
+    reserved_bytes_ += kShardBytes;
+    return claim_slot_locked(key, pool->second, slab);
   }
 
-  // Approximate heap metadata retained by the pool. This includes free-slot
-  // vectors and hash-table buckets, so shutdown reports account for both live
-  // objects and allocator overhead.
+  // The heap accounts for whole shard reservations separately. For a
+  // sampled active allocation count include only live, rounded slots.
+  void add_endpoint_usage(std::vector<uint64_t> &bytes) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto &[key, pool] : classes_) {
+      const auto [endpoint, width] = key;
+      uint64_t count = 0;
+      for (const auto &slab : pool.slabs) count += slab.in_use;
+      bytes.at(endpoint) += count * width;
+    }
+  }
+
+  // Count retained link capacity and hash buckets even when unused. The
+  // container node overhead follows the same estimate as the other tables.
   size_t metadata_bytes() const {
     std::lock_guard<std::mutex> lock(mutex_);
     size_t bytes = sizeof(*this);
     bytes += classes_.size() *
-             (sizeof(std::map<Key, ClassPool>::value_type) +
+             (sizeof(Classes::value_type) +
               3 * sizeof(void *));
     for (const auto &entry : classes_) {
       for (const auto &slab : entry.second.slabs) {
         bytes += sizeof(Slab) + 3 * sizeof(void *);
-        bytes += slab.free_slots.capacity() * sizeof(size_t);
+        bytes += slab.links.capacity() * sizeof(SlotIndex);
       }
     }
-    bytes += live_slots_.bucket_count() * sizeof(void *);
-    bytes += live_slots_.size() *
-             (sizeof(std::unordered_map<uint64_t, LiveSlot>::value_type) +
+    bytes += slab_index_.bucket_count() * sizeof(void *);
+    bytes += slab_index_.size() *
+             (sizeof(SlabIndex::value_type) +
               2 * sizeof(void *));
     return bytes;
   }
 
-  // The allocation contract requires one release per successful allocate.
-  // Unknown/stale addresses are ignored rather than freeing another slab.
+  // Exactly one release per lease. Reject unknown, misaligned and already
+  // free slots. As before, a reused address alone cannot identify a prior lease.
   void release(uint64_t addr) {
     if (addr == invalid_addr()) return;
     std::lock_guard<std::mutex> lock(mutex_);
-    const auto live = live_slots_.find(addr);
-    if (live == live_slots_.end()) return;
+    const auto found = slab_index_.find(addr / kShardBytes);
+    if (found == slab_index_.end()) return;
+    auto pool = found->second.pool;
+    auto slab = found->second.slab;
+    const size_t width = pool->first.second;
+    const uint64_t offset = addr - slab->base;
+    if (offset >= kShardBytes || (offset & (width - 1)) != 0) return;
+    const size_t slot = offset >> std::countr_zero(width);
+    if (slot >= slab->links.size() || slab->links[slot] != kLive) return;
 
-    const LiveSlot slot = live->second;
-    auto pool = classes_.find(slot.key);
-    if (pool == classes_.end()) {
-      live_slots_.erase(live);
-      return;
+    if (slab->full()) {
+      auto &slabs = pool->second.slabs;
+      slabs.splice(slabs.begin(), slabs, slab);
     }
-    auto slab = slot.slab;
-    if (slab == pool->second.slabs.end() || slab->in_use == 0 ||
-        slab->base + slot.slot_index * slot.key.second != addr) {
-      live_slots_.erase(live);
-      return;
-    }
-
-    live_slots_.erase(live);
-    slab->free_slots.push_back(slot.slot_index);
+    slab->links[slot] = slab->first_free;
+    slab->first_free = static_cast<SlotIndex>(slot);
     --slab->in_use;
     if (slab->in_use == 0 &&
         ::starfish::allocator::remote::remote_global_heap
             .release_whole_region(slab->base)) {
+      slab_index_.erase(found);
       reserved_bytes_ -= kShardBytes;
       pool->second.slabs.erase(slab);
       if (pool->second.slabs.empty()) classes_.erase(pool);
@@ -221,6 +251,7 @@ class SlotPool {
         if (slab->in_use == 0 &&
             ::starfish::allocator::remote::remote_global_heap
                 .release_whole_region(slab->base)) {
+          slab_index_.erase(slab->base / kShardBytes);
           reserved_bytes_ -= kShardBytes;
           slab = slabs.erase(slab);
           if (can_reserve_shard_locked()) break;
@@ -239,29 +270,19 @@ class SlotPool {
 
   uint64_t claim_slot_locked(const Key &key, ClassPool &pool,
                              SlabList::iterator slab) {
-    if (slab == pool.slabs.end() || slab->free_slots.empty())
-      return invalid_addr();
-    const size_t slot_index = slab->free_slots.back();
-    slab->free_slots.pop_back();
-    const uint64_t addr = slab->base + slot_index * key.second;
-    try {
-      const auto inserted =
-          live_slots_.emplace(addr, LiveSlot{key, slab, slot_index});
-      if (!inserted.second) {
-        slab->free_slots.push_back(slot_index);
-        return invalid_addr();
-      }
-    } catch (const std::bad_alloc &) {
-      slab->free_slots.push_back(slot_index);
-      return invalid_addr();
-    }
+    if (slab == pool.slabs.end() || slab->full()) return invalid_addr();
+    const SlotIndex slot = slab->first_free;
+    slab->first_free = slab->links[slot];
+    slab->links[slot] = kLive;
     ++slab->in_use;
-    return addr;
+    if (slab->full())
+      pool.slabs.splice(pool.slabs.end(), pool.slabs, slab);
+    return slab->base + static_cast<uint64_t>(slot) * key.second;
   }
 
   mutable std::mutex mutex_;
-  std::map<Key, ClassPool> classes_;
-  std::unordered_map<uint64_t, LiveSlot> live_slots_;
+  Classes classes_;
+  SlabIndex slab_index_;  // indexed by aligned shard number, not remote region
   size_t capacity_bytes_ = 0;
   size_t reserved_bytes_ = 0;
   bool capacity_configured_ = false;
