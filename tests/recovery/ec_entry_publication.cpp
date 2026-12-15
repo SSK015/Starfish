@@ -10,6 +10,69 @@
 using namespace starfish::cache;
 
 namespace {
+void test_fast_demand_hit() {
+  FarObjectEntry entry;
+  constexpr uint64_t remote = 0x123400002000ULL;
+  entry.reset<true>(reinterpret_cast<void *>(0x8000), remote, 512);
+  entry.set_remote_backup_reservation(true);
+  auto clean = entry.load_state();
+  assert(clean.hotness == EntryStateBits::INITIAL_HOTNESS);
+  assert(clean.is_deref_fast_path<false>() && !clean.is_deref_fast_path<true>());
+  entry.refresh_demand_hotness(clean);
+  clean = entry.load_state();
+  assert(clean.hotness == EntryStateBits::HOTNESS_MAX && !clean.dirty);
+  assert(entry.remote_addr() == remote && entry.has_remote_backup_reservation());
+  entry.set_remote_backup_reservation(false);
+
+  EntryStateBits local{};
+  local.state = LOCAL;
+  local.dirty = 1;
+  local.hotness = EntryStateBits::INITIAL_HOTNESS;
+  local.size_low = 512;
+  auto cold = local;
+  cold.dec_hotness();
+  assert(cold.can_evict() && cold.dirty);
+  entry.set_state(local);
+  const auto &view = entry;
+  view.refresh_demand_hotness(local);
+  auto refreshed = entry.load_state();
+  assert(refreshed.hotness == EntryStateBits::HOTNESS_MAX);
+  assert(refreshed.state == LOCAL && refreshed.dirty && refreshed.size_low == 512);
+  auto untouched = [&](EntryStateBits current) {
+    entry.set_state(current);
+    view.refresh_demand_hotness(local);  // losing a race cannot resurrect it
+    view.refresh_demand_hotness(current);
+    const auto after = entry.load_state();
+    assert(after.state == current.state && after.hotness == current.hotness);
+    assert(after.invalid == current.invalid && after.dirty == current.dirty);
+    assert(after.ec_write_pending == current.ec_write_pending &&
+           after.ref_cnt == current.ref_cnt);
+  };
+  for (const auto kind : {MARKED, EVICTING, FETCHING, PINNED, REMOTE, FREE, BUSY}) {
+    auto other = local;
+    other.state = kind;
+    untouched(other);
+  }
+  auto before = local;
+  before.invalid = true;
+  untouched(before);
+  before = local;
+  before.ec_write_pending = true;
+  untouched(before);
+  before = local;
+  before.ref_cnt = 1;
+  untouched(before);
+  before = local;
+  before.hotness = 2;
+  untouched(before);
+  before.hotness = 0;
+  untouched(before);
+  entry.set_resident_local(true);
+  untouched(local);
+  entry.set_resident_local(false);
+  entry.set_free();
+}
+
 void test_prefetch_demand_accounting() {
   for (const auto kind : {LOCAL, PINNED, FETCHING, REMOTE, MARKED, EVICTING}) {
     EntryStateBits state{};
@@ -166,6 +229,7 @@ void test_publication(bool rescue) {
 int main() {
   static_assert(sizeof(EntryStateBits) == 4);
   static_assert(sizeof(FarObjectEntry) == 48);
+  test_fast_demand_hit();
   test_prefetch_demand_accounting();
   test_free_during_publication(MARKED);
   test_free_during_publication(REMOTE);

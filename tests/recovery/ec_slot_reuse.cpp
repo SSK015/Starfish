@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <vector>
 
 #if __has_include(<infiniband/verbs.h>)
 
@@ -95,6 +96,179 @@ bool seal_partial(Manager &manager, size_t size, uint32_t behavior,
   }
   if (durable) manager.mark_slot_group_durable(group->id);
   return true;
+}
+
+template <uint32_t width>
+void test_update_scan(Manager &manager, Checks &checks) {
+  constexpr uint32_t count = starfish::cache::SmallObjectStripeShardSize / width;
+  static_assert(count >= 5 && count <= 128);
+  constexpr uint32_t last = count - 1;
+  std::array<Manager::SlotGroupHandle, count> groups;
+  // Only slots 0, last-1 and last have key 5. Initially hide slot 0.
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t key = i == 0 || i >= last - 1 ? 5 : i == 1 ? 17 : 1;
+    if (!seal_partial(manager, width, key, i == 1 ? 0x0f : 0x0e,
+                      &groups[i], i != 0) ||
+        groups[i].id.slot_id != i ||
+        groups[i].id.stripe_id != groups[0].id.stripe_id) {
+      checks.check(false, "populate one stripe in slot order");
+      return;
+    }
+  }
+  Manager::EcUpdateReservation high, tail, low, retry, other;
+  bool busy = false;
+  checks.check(manager.begin_ec_update_reuse(width, 5, &high) &&
+                   high.group.id.slot_id == last - 1,
+               "skip non-durable first slot");
+  manager.mark_slot_group_durable(groups[0].id);
+  checks.check(manager.begin_ec_update_reuse(width, 5, &tail) &&
+                   tail.group.id.slot_id == last &&
+                   manager.begin_ec_update_reuse(width, 5, &low) &&
+                   low.group.id.slot_id == 0,
+               "visit last slot before wrapping to the newly durable slot");
+  checks.check(!manager.begin_ec_update_reuse(width, 5, &other, &busy) && busy &&
+                   !manager.begin_ec_update_reuse(width, 4, &other, &busy) && !busy,
+               "only pending slots of the requested key report busy");
+  checks.check(manager.abort_ec_update_reuse(tail) &&
+                   manager.begin_ec_update_reuse(width, 5, &retry, &busy) &&
+                   busy && retry.group.id.slot_id == last &&
+                   manager.commit_ec_update_reuse(retry) &&
+                   manager.commit_ec_update_reuse(high) &&
+                   manager.commit_ec_update_reuse(low),
+               "miss keeps cursor, pending predecessor precedes aborted hole");
+  checks.check(manager.release_group_object(groups[1].segments[0].addr) ==
+                   Release::kGroupReleaseObjectReleased &&
+                   manager.begin_ec_update_reuse(width, 17, &other) &&
+                   other.group.id.slot_id == 1 &&
+                   manager.abort_ec_update_reuse(other),
+               "non-indexed keys keep the ordinary scan");
+
+  // Reassign the sole available slot to packed key 2 and then back to key 5.
+  auto &g = groups[last];
+  uint64_t addr = 0;
+  if (!manager.mark_dead_group(g.id) ||
+      !manager.allocate_packed_group(width, width / 2, 2, &g, 2) ||
+      g.id.slot_id != last || g.id.stripe_id != groups[0].id.stripe_id ||
+      !manager.reserve_packed_slot(g.id, 0, width / 2, &addr) ||
+      !manager.seal_packed_group(g.id)) {
+    checks.check(false, "recycle last slot for packed members");
+    return;
+  }
+  manager.mark_slot_group_durable(g.id);
+  checks.check(manager.begin_ec_update_reuse(width / 2, 2, &other) &&
+                   other.packed_member() && other.member_ordinal == 1 &&
+                   !manager.begin_ec_update_reuse(width, 2, &low, &busy) && busy &&
+                   manager.abort_ec_update_reuse(other),
+               "packed update preserves pending check before stride check");
+  checks.check(manager.mark_dead_group(g.id) &&
+                   seal_partial(manager, width, 5, 0x0e, &g, true) &&
+                   manager.begin_ec_update_reuse(width, 5, &low) &&
+                   low.group.id.slot_id == last &&
+                   !manager.commit_ec_update_reuse(tail) &&
+                   !manager.abort_ec_update_reuse(retry) &&
+                   manager.abort_ec_update_reuse(low),
+               "stale callbacks cannot touch a reassigned same-key slot");
+  for (uint32_t i = 0; i < count; ++i)
+    if (!manager.mark_dead_group(groups[i].id))
+      checks.check(false, "retire scan test groups");
+}
+
+void test_wide_update_scan(Manager &manager, Checks &checks) {
+  // 512 B -> 512 slots in one stripe. Exercise both word boundaries
+  // and the cyclic 128-slot range following the final physical word.
+  constexpr uint32_t width = 512;
+  constexpr uint32_t count =
+      starfish::cache::SmallObjectStripeShardSize / width;
+  static_assert(count == 512);
+  std::array<Manager::SlotGroupHandle, count> groups;
+  for (uint32_t i = 0; i < count; ++i) {
+    const bool selected = i == 63 || i == 64 || i == 191 || i == 320 ||
+                          i == 447 || i == 511 || i == 0;
+    const uint32_t behavior = selected ? 4 : 1;
+    if (!seal_partial(manager, width, behavior, 0x0e, &groups[i], i != 0 && i != 511) ||
+        groups[i].id.slot_id != i ||
+        groups[i].id.stripe_id != groups.front().id.stripe_id) {
+      checks.check(false, "populate one 512-slot stripe");
+      return;
+    }
+  }
+  Manager::EcUpdateReservation at63{}, at64{}, end{}, tail{}, wrapped{};
+  bool busy = false;
+  auto reserve = [&](uint32_t slot, auto &update) {
+    return manager.begin_ec_update_reuse(width, 4, &update, &busy) &&
+           update.group.id.slot_id == slot;
+  };
+  checks.check(reserve(63, at63) && reserve(64, at64) && reserve(191, end),
+               "wide scan selects slots across 63/64 and partial words");
+  manager.mark_slot_group_durable(groups[0].id);
+  // Starting at 192, [192,320) must exclude 320. The next call
+  // starts at 320 and picks it up before the key in slot 447.
+  Manager::EcUpdateReservation at320{}, at447{}, probe{};
+  checks.check(!manager.begin_ec_update_reuse(width, 4, &at320, &busy) &&
+                   !busy && reserve(320, at320) && reserve(447, at447),
+               "wide scan bounds and advances by physical slots");
+  // From 448 the same scan must wrap over the non-durable tail to 0.
+  checks.check(reserve(0, wrapped), "single scan wraps across the last word");
+  manager.mark_slot_group_durable(groups[511].id);
+  for (int i = 0; i < 3; ++i)
+    checks.check(!manager.begin_ec_update_reuse(width, 4, &probe, &busy) && busy,
+                 "busy-only window advances without consuming a slot");
+  checks.check(reserve(511, tail) &&
+                   !manager.begin_ec_update_reuse(width, 4, &probe, &busy) && busy,
+               "late durability and pending groups remain visible");
+  for (const auto *reservation : {&at63, &at64, &end, &at320, &at447, &tail, &wrapped})
+    checks.check(manager.abort_ec_update_reuse(*reservation),
+                 "abort long-stripe update");
+  for (auto &g : groups)
+    if (!manager.mark_dead_group(g.id))
+      checks.check(false, "retire 512-slot scan groups");
+}
+
+void test_long_update_scan(Manager &manager, Checks &checks) {
+  std::array<Manager::SlotGroupHandle, 129> groups;
+  for (size_t i = 0; i < groups.size(); ++i) {
+    if (!seal_partial(manager, 1024, i == 128 ? 3 : 1, 0x0e, &groups[i], true)) {
+      checks.check(false, "populate stripe exceeding the scan budget");
+      return;
+    }
+  }
+  Manager::EcUpdateReservation update;
+  checks.check(!manager.begin_ec_update_reuse(1024, 3, &update) &&
+                   manager.begin_ec_update_reuse(1024, 3, &update) &&
+                   update.group.id.slot_id == 128 &&
+                   manager.abort_ec_update_reuse(update),
+               "long stripe advances by 128 slots after a bounded miss");
+  for (const auto &g : groups)
+    if (!manager.mark_dead_group(g.id))
+      checks.check(false, "retire long stripe test groups");
+}
+
+void test_sibling_retirement(Manager &manager, Checks &checks) {
+  Manager::SlotGroupHandle first, second;
+  constexpr uint32_t group = 3;
+  if (!seal_partial(manager, 4096, group, 0x0e, &first, true) ||
+      !seal_partial(manager, 4096, group, 0x0f, &second, true)) {
+    checks.check(false, "allocate sibling groups");
+    return;
+  }
+  checks.check(first.id.stripe_id == second.id.stripe_id,
+               "test groups occupy the same metadata stripe");
+  checks.check(manager.mark_dead_group(second.id),
+               "retire the sibling of a durable partial group");
+  Manager::EcUpdateReservation reservation{};
+  const bool reserved = manager.begin_ec_update_reuse(4072, group, &reservation);
+  checks.check(reserved, "retiring a sibling does not mask a live hole");
+  if (reserved) {
+    checks.check(reservation.group.id.stripe_id == first.id.stripe_id &&
+                     reservation.group.id.slot_id == first.id.slot_id &&
+                     reservation.data_shard == 0,
+                 "2PC reserves only the surviving group's empty slot");
+    checks.check(manager.commit_ec_update_reuse(reservation),
+                 "fill the final hole with a committed partial update");
+    checks.check(!manager.begin_ec_update_reuse(4072, group, &reservation),
+                 "full group no longer offers a hole");
+  }
+  checks.check(manager.mark_dead_group(first.id), "retire test group");
 }
 
 void test_packed_ec_update_reuse(Manager &manager, Checks &checks) {
@@ -263,8 +437,57 @@ void test_packed_ec_update_reuse(Manager &manager, Checks &checks) {
                "packed abort settles the empty group exactly once");
 }
 
+bool test_group_search() {
+  using starfish::cache::detail::find_available_group;
+  if (find_available_group({}, 0, 0, [](uint32_t) { return true; }) != 0)
+    return false;
+  for (uint32_t count : {1u, 31u, 32u, 33u, 63u, 64u, 65u, 512u}) {
+    for (unsigned pattern = 0; pattern < 7; ++pattern) {
+      std::vector<uint64_t> words((count + 31) / 32);
+      std::vector<unsigned> states(count);
+      for (uint32_t i = 0; i < count; ++i) {
+        unsigned state = Manager::kSlotGroupSealed;
+        if (pattern == 1) state = Manager::kSlotGroupInProgress;
+        if (pattern == 2) state = Manager::kSlotGroupFree;
+        if (pattern == 3 && i == 0) state = Manager::kSlotGroupDead;
+        if (pattern == 4 && i + 1 == count) state = Manager::kSlotGroupDead;
+        if (pattern == 5 && i % 11 == 0) state = Manager::kSlotGroupFree;
+        // Interleave Dead and Free offsets. Varying the cursor must let
+        // either win (e.g. Dead at zero, all-shards Free at five).
+        if (pattern == 6) state = (i + 3) % 4;
+        states[i] = state;
+        words[i / 32] |= uint64_t{state} << ((i % 32) * 2);
+      }
+      for (uint32_t start = 0; start < count; ++start) {
+        auto all_free = [&](uint32_t slot) {
+          return pattern != 2 && slot % 5 == 0;
+        };
+        uint32_t expected = count;
+        for (uint32_t i = 0; i < count; ++i) {
+          uint32_t slot = (start + i) % count;
+          if (states[slot] == Manager::kSlotGroupDead ||
+              (states[slot] == Manager::kSlotGroupFree && all_free(slot))) {
+            expected = slot;
+            break;
+          }
+        }
+        bool valid = true;
+        uint32_t actual = find_available_group(
+            words, count, start, [&](uint32_t slot) {
+              if (slot >= count || states[slot] != Manager::kSlotGroupFree)
+                valid = false;
+              return all_free(slot);
+            });
+        if (!valid || actual != expected) return false;
+      }
+    }
+  }
+  return true;
+}
+
 int run() {
   Checks checks;
+  checks.check(test_group_search(), "word search preserves cyclic group order");
   checks.check(configure_fixture(), "ec_batch fixture configured");
   const auto &config = starfish::g_ec_slot_reuse_config;
   Manager manager;
@@ -429,6 +652,12 @@ int run() {
       before_abort_release.occupied_group_bytes - 6ull * abort_group.slot_size,
       "ABORT releases physical group occupancy once");
 
+  test_update_scan<3072>(manager, checks);  // 85 slots, short final word
+  test_update_scan<4096>(manager, checks);
+  test_update_scan<8192>(manager, checks);
+  test_long_update_scan(manager, checks);
+  test_wide_update_scan(manager, checks);
+  test_sibling_retirement(manager, checks);
   test_packed_ec_update_reuse(manager, checks);
 
   // Failure is monotone: once one endpoint is fenced, no new independent

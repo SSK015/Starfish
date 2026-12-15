@@ -39,6 +39,7 @@ struct EntryStateBits {
   uint32_t size_low : 16;  // decode with FarObjectEntry::size_bytes
 
   static constexpr uint32_t HOTNESS_MAX = 3;
+  static constexpr uint32_t INITIAL_HOTNESS = 1;
   static constexpr uint32_t COLD = 0;
   static_assert(COLD < HOTNESS_MAX && HOTNESS_MAX < (1u << 2));
 
@@ -112,7 +113,7 @@ static_assert(std::atomic<EntryStateBits>::is_always_lock_free);
 
 class FarObjectEntry {
  private:
-  std::atomic<EntryStateBits> state;
+  mutable std::atomic<EntryStateBits> state;
   uint32_t local_addr_low;
   uint32_t remote_addr_low;
   uint16_t local_addr_high;
@@ -615,6 +616,19 @@ class FarObjectEntry {
     return state.load(order);
   }
 
+  // A synchronous hit can leave even a heavily reused object one
+  // sweep away from eviction. Refresh only that last chance, once. Never
+  // upgrade a stale snapshot or interfere with a move, pin or publication.
+  void refresh_demand_hotness(EntryStateBits snapshot) const {
+    if (snapshot.hotness != EntryStateBits::INITIAL_HOTNESS ||
+        snapshot.state != LOCAL || snapshot.invalid ||
+        snapshot.ec_write_pending || snapshot.ref_cnt || is_resident_local())
+      return;
+    auto refreshed = snapshot;
+    refreshed.inc_hotness();
+    state.compare_exchange_strong(snapshot, refreshed, std::memory_order_relaxed);
+  }
+
   // A successful move CAS must use the fresh snapshot. Checking just the
   // state or ref count would miss a rescued writer or wait on normal pins.
   template <class Progress>
@@ -681,7 +695,7 @@ class FarObjectEntry {
         .invalid = 0,
         .dirty = dirty ? 1u : 0u,
         .state = LOCAL,
-        .hotness = 1,
+        .hotness = EntryStateBits::INITIAL_HOTNESS,
         .ref_cnt = Lite ? 0 : 1,
         .size_low = static_cast<uint16_t>(size),
     };

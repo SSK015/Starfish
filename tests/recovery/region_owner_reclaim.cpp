@@ -74,6 +74,57 @@ void test_stale_free(bool marked) {
   after.set_free();
 }
 
+void test_sweep_order_and_owner_changes() {
+  RegionHead region{};
+  constexpr size_t count = 8;
+  BlockHead blocks[count]{};
+  cache::FarObjectEntry entries[count];
+  for (size_t i = 0; i < count; ++i) {
+    auto &b = blocks[i];
+    b.next = i + 1 < count ? &blocks[i + 1] : nullptr;
+    entries[i].reset<true>(b.get_object_ptr(), 0, 512, true);
+    b.obj_meta_data.store(cache::far_obj_t::for_entry(&entries[i], 512));
+  }
+  auto retire = [&](size_t i) {
+    blocks[i].obj_meta_data.store(cache::far_obj_t::null());
+    entries[i].set_free();
+  };
+  region.active_list = blocks;
+  region.used_count = count;
+  retire(7);
+  // A completion can clear a token after lookahead but before visiting it.
+  size_t visited = 0;
+  region.mark([&](BlockHead *b) {
+    assert(visited < count && b == &blocks[visited]);
+    if (visited == 0) retire(4);
+    const bool empty = b->obj_meta_data.load().is_null();
+    assert(empty == (visited == 4 || visited == 7));
+    ++visited;
+    return empty ? cache::FREE : cache::MARKED;
+  });
+  assert(visited == count && region.used_count == 6 && !region.active_list);
+  constexpr size_t order[] = {6, 5, 3, 2, 1, 0};
+  visited = 0;
+  region.evict([&](BlockHead *b) {
+    assert(visited < 6 && b == &blocks[order[visited]]);
+    if (visited == 0) retire(3);
+    const bool empty = b->obj_meta_data.load().is_null();
+    assert(empty == (order[visited] == 3));
+    ++visited;
+    return empty ? cache::FREE : cache::LOCAL;
+  });
+  assert(visited == 6 && region.used_count == 5 && !region.marked_list);
+  auto *active = region.active_list;
+  for (size_t i : {0u, 1u, 2u, 5u, 6u}) {
+    assert(active == &blocks[i]);
+    active = active->next;
+    retire(i);
+  }
+  assert(!active);
+  region.mark([](BlockHead *) { return cache::FREE; });
+  assert(!region.active_list && !region.used_count);
+}
+
 void test_pinned_retry() {
   RegionHead region{};
   BlockHead block{};
@@ -95,5 +146,6 @@ int main() {
   test_stale_free(true);
   assert(starfish::allocator::live_owner_reclaim_deferrals.load() == 4);
   test_pinned_retry();
+  test_sweep_order_and_owner_changes();
   std::puts("REGION_OWNER_RECLAIM_OK");
 }

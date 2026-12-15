@@ -15,7 +15,8 @@ bool ConcurrentArrayCache::stage_ec_incremental_object(EvictBufferSet &buffers,
                                                        void *source,
                                                        size_t size,
                                                        FarObjectEntry *entry,
-                                                       uint32_t behavior) {
+                                                       uint32_t behavior,
+                                                       bool fresh_rejected) {
   if (!::starfish::get_config().ft_incremental_update ||
       !ec_update_workers_ || !buffers.direct_builder ||
       ec_batch_uses_split(size))
@@ -42,8 +43,9 @@ bool ConcurrentArrayCache::stage_ec_incremental_object(EvictBufferSet &buffers,
       rdma::ec_update::reclaim_dead_ratio_met(
           reservation.dead_slots, reservation.capacity_slots,
           config.ft_reclaim_dead_ratio_bp);
-  const bool region_slot_pressure =
-      !manager.has_unallocated_group_slot(reservation.group.bin);
+  const bool region_slot_pressure = fresh_rejected ||
+      (!dead_ratio_triggered &&
+       !manager.has_unallocated_group_slot(reservation.group.bin));
   const bool update_fits_protocol =
       reservation.write_bytes <= rdma::ec_update::kMaxBytes;
   const bool update_is_cheaper =
@@ -81,6 +83,8 @@ void ConcurrentArrayCache::flush_ec_incremental_objects(EvictBufferSet &buffers,
   const size_t owner = buffers.direct_owner;
   auto &worker = ec_update_workers_[owner];
   if (!worker.count) return;
+  profile::evict_breakdown::Scope update_scope(
+      buffers.breakdown, profile::evict_breakdown::Stage::IncrementalUpdate);
   auto *control = rdma::ClientControl::get_default();
   auto *transport = control->ec_update_transport();
   auto *client = rdma::get_client(client_idx);
@@ -97,7 +101,10 @@ void ConcurrentArrayCache::flush_ec_incremental_objects(EvictBufferSet &buffers,
                : ::starfish::ec_geometry::kData + p - 1];
   };
   auto run_phase = [&](Op op, auto selected) {
-    bool active[kSlots][kParticipantCount]{};
+    bool active[kSlots][kParticipantCount]{};  // Preserve timeout fencing order.
+    auto &phase = worker.phase;
+    phase.reset();
+    auto dead = [&](size_t ep) { return ec_recovery_endpoint_is_dead(ep); };
     for (size_t i = 0; i < worker.count; ++i) {
       auto &t = worker.transactions[i];
       for (size_t p = 0; p < kParticipantCount; ++p) {
@@ -127,50 +134,29 @@ void ConcurrentArrayCache::flush_ec_incremental_objects(EvictBufferSet &buffers,
                       static_cast<size_t>(m.bytes) - t.reservation.size);
         }
         transport->arm(x);
+        phase.add(segment(i, p).endpoint_idx, x);
       }
     }
     ++worker.phases;
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     for (;;) {
-      for (size_t ep = 0; ep < static_cast<size_t>(config.server_count); ++ep) {
-        if (ec_recovery_endpoint_is_dead(ep)) continue;
-        ClientTransport::Exchange *pending[kSlots * kParticipantCount];
-        size_t count = 0;
-        for (size_t i = 0; i < worker.count; ++i)
-          for (size_t p = 0; p < kParticipantCount; ++p) {
-            auto &x = transport->get(owner, i, p);
-            if (active[i][p] && !x.posted && segment(i, p).endpoint_idx == ep)
-              pending[count++] = &x;
-          }
-        if (count) {
-          profile::evict_breakdown::Scope timer(
-              buffers.breakdown, profile::evict_breakdown::Stage::PostSend);
-          const size_t accepted = transport->post(
-              pending, count,
-              client->get_endpoint_data_qp_local(ep, qp_idx)->queue_pair);
-          for (size_t j = 0; j < accepted; ++j)
-            worker.request_bytes += wire_bytes(pending[j]->request);
-        }
-      }
+      phase.submit(dead, [&](size_t ep, ClientTransport::Exchange **pending,
+                             size_t count) {
+        profile::evict_breakdown::Scope timer(
+            buffers.breakdown, profile::evict_breakdown::Stage::PostSend);
+        const size_t accepted = transport->post(
+            pending, count,
+            client->get_endpoint_data_qp_local(ep, qp_idx)->queue_pair);
+        for (size_t j = 0; j < accepted; ++j)
+          worker.request_bytes += wire_bytes(pending[j]->request);
+        return accepted;
+      });
       {
         profile::evict_breakdown::Scope timer(
             buffers.breakdown, profile::evict_breakdown::Stage::CqProcess);
         (void)check_cq_idx_with_client_idx(qp_idx, client_idx);
       }
-      bool done = true;
-      for (size_t i = 0; i < worker.count; ++i)
-        for (size_t p = 0; p < kParticipantCount; ++p) {
-          if (!active[i][p]) continue;
-          auto &x = transport->get(owner, i, p);
-          const bool dead =
-              ec_recovery_endpoint_is_dead(segment(i, p).endpoint_idx);
-          if (dead && !x.posted)
-            x.send_done.store(true, std::memory_order_release);
-          if (!x.send_done.load(std::memory_order_acquire) ||
-              (!dead && x.response_state.load(std::memory_order_acquire) != 3))
-            done = false;
-        }
-      if (done) break;
+      if (phase.complete(dead)) break;
       if (std::chrono::steady_clock::now() >= deadline) {
         // A SEND CQE only proves transport delivery, not participant
         // execution. Fence an unresponsive endpoint before excluding
@@ -193,7 +179,12 @@ void ConcurrentArrayCache::flush_ec_incremental_objects(EvictBufferSet &buffers,
             note_ec_recovery_error_wc(failure);
             fenced = true;
           }
-        if (!fenced) ERROR("ec_update: fenced QP failed to drain");
+        if (!fenced) {
+          // A CQ poller can publish the last ACK between complete() and
+          // the deadline scan. A posted SEND still needs its own CQE.
+          if (phase.complete(dead)) break;
+          ERROR("ec_update: fenced QP failed to drain");
+        }
         deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
       }
     }

@@ -295,8 +295,15 @@ inline void ConcurrentArrayCache::run_streaming_evict_master(
 
   auto evict_start = get_cycles();
   auto evict_metrics = profile::evac_phase_enter(profile::EvacPhase::Evict);
+  const size_t capacity = args->assist ? args->cache->evacuate_thread_cnt
+                                       : args->worker_count;
   auto *breakdown_round =
-      profile::evict_breakdown::open_round(evict_start, args->worker_count);
+      profile::evict_breakdown::open_round(evict_start, capacity);
+  if (args->assist) {
+    if (breakdown_round) breakdown_round->count = args->worker_count;
+    args->assist->round = breakdown_round;
+    args->assist->window.offer();
+  }
   if (args->ready_tasks_in != nullptr) {
     std::vector<std::vector<::starfish::allocator::EvictTask>> worker_deferred(
         args->worker_count);
@@ -387,6 +394,13 @@ inline void ConcurrentArrayCache::run_streaming_evict_master(
     uthread::fork_join<true>(args->worker_count, fn_evict, "streaming_evict");
   }
 
+  // Helpers stop taking new batches here. Include their final posts, CQ
+  // progress, local GC and deferred tasks in this same epoch and timing.
+  if (args->assist && args->assist->window.close()) {
+    auto &assist = *args->assist;
+    uthread::wait_for(&assist.complete, &assist.mutex,
+                      [&] { return assist.done; });
+  }
   const auto evict_end = get_cycles();
   if (breakdown_round) breakdown_round->end = evict_end;
   auto elapsed = (int64_t)(evict_end - evict_start);
@@ -486,6 +500,7 @@ inline void ConcurrentArrayCache::evacuate_work() {
                static_cast<int>(exclusive_alignment));
   // Only the sequential evacuation master updates these counters.
   // Observe after worker join, never add per-object shared statistics.
+  uint64_t assisted_rounds = 0, assisted_regions = 0, empty_assists = 0;
   uint64_t alignment_rounds = 0, alignment_work_rounds = 0;
   uint64_t alignment_mark_regions = 0, alignment_mark_max = 0;
   uint64_t alignment_work_mark_regions = 0, alignment_work_scan_visits = 0;
@@ -508,6 +523,12 @@ inline void ConcurrentArrayCache::evacuate_work() {
   while (true) {
     if (!working.load()) {
       requeue_pending_pipeline_tasks();
+      if (assisted_rounds) {
+        std::fprintf(stdout, "evac_owned_assist primary=%zu helpers=%zu "
+                     "scope=work rounds=%lu empty=%lu regions=%lu\n",
+                     evict_workers, mark_workers, assisted_rounds, empty_assists,
+                     assisted_regions);
+      }
       if (exclusive_alignment) {
         std::cerr << "exclusive_alignment diag rounds=" << alignment_rounds
                   << " mark_regions=" << alignment_mark_regions
@@ -620,6 +641,22 @@ inline void ConcurrentArrayCache::evacuate_work() {
           evict_args.mark_stop_after_evict = &mark_stop_after_evict;
         }
 
+        // After marking, the same isolated background pool may drain
+        // more still-unclaimed batches. No new OS workers or EC owners.
+        std::optional<EvictionAssist> assist;
+        const auto &config = ::starfish::get_config();
+        if (background_cluster_ && legacy_scan_cursors_enabled() &&
+            exclusive_owned_batch_reclaim_enabled() && !resume_scan &&
+            !stop_evict_after_mark && !stop_mark_after_evict &&
+            mark_workers && evict_workers && config.behavior_group &&
+            ::starfish::behavior_group_runtime::enabled() &&
+            config.ft_incremental_update && !config.ft_incremental_one_sided &&
+            !::starfish::ec_benchmark_phase::enabled() &&
+            config.temporary_replication_enabled() &&
+            ec_persistent_owner_count_ == evacuate_thread_cnt) {
+          evict_args.assist = &assist.emplace();
+        }
+
         log_cache_progress("mark_dispatch", kAnyAllocBin, timestamp,
                            mark_workers);
         auto mark_master = uthread::create<true>(
@@ -631,6 +668,34 @@ inline void ConcurrentArrayCache::evacuate_work() {
         log_cache_progress("tail_join_mark_begin", kAnyAllocBin, timestamp);
         uthread::join(std::move(mark_master));
         log_cache_progress("tail_join_mark_end", kAnyAllocBin, timestamp);
+        if (assist && assist->window.claim()) {
+          // The primary workers use owners [mark_workers, total). The
+          // markers have joined and flipped before we reuse the low IDs.
+          auto *round = assist->round;
+          if (round) round->count += mark_workers;
+          std::atomic_size_t regions{0};
+          auto help = [&](size_t id) {
+            auto *bd = round ? &round->workers[evict_workers + id] : nullptr;
+            profile::evict_breakdown::WorkerRun run(bd);
+            size_t collected = 0;
+            evict_post_worker_logic(
+                timestamp, posted_wrs_total, true, id,
+                ::starfish::allocator::EvacuationEligibility::All, nullptr,
+                &assist->window.stop, bd, &collected);
+            regions.fetch_add(collected, std::memory_order_relaxed);
+          };
+          uthread::fork_join<true>(mark_workers, help, "owned_evict_assist");
+          if (profile::work_phase_active.load(std::memory_order_relaxed)) {
+            ++assisted_rounds;
+            const auto count = regions.load(std::memory_order_relaxed);
+            assisted_regions += count;
+            if (!count) ++empty_assists;
+          }
+          uthread::lock(&assist->mutex);
+          assist->done = true;
+          uthread::notify_locked(&assist->complete);
+          uthread::unlock(&assist->mutex);
+        }
         if (mark_round_limit != 0) {
           log_cache_progress(
               "mark_round_region_budget", kAnyAllocBin, mark_round_limit,
@@ -1298,7 +1363,7 @@ inline void ConcurrentArrayCache::evict_post_worker_logic(
     ::starfish::allocator::EvacuationEligibility eligibility,
     StreamingEvictMasterArgs::ResumeScanRound *resume_scan,
     std::atomic_bool *evict_stop_after_mark,
-    profile::evict_breakdown::Worker *breakdown) {
+    profile::evict_breakdown::Worker *breakdown, size_t *assisted_regions) {
   EcWorkerActivityGuard ec_worker_guard(this);
   if (ignore_safe_epoch && exclusive_owned_batch_reclaim_enabled()) {
     std::vector<::starfish::allocator::EvictTask> collected_tasks;
@@ -1321,15 +1386,9 @@ inline void ConcurrentArrayCache::evict_post_worker_logic(
             : persistent_evict_buffers(persistent_owner);
     EvictBufferSet &reusable_buffers =
         reusable_buffers_ptr != nullptr ? *reusable_buffers_ptr : local_buffers;
-    reusable_buffers.breakdown = breakdown;
+    reusable_buffers.set_breakdown(breakdown);
     if (reusable_buffers.server_count == 0) {
       reusable_buffers.init(::starfish::get_config().server_count);
-    }
-    if (reusable_buffers.ec_builder != nullptr) {
-      reusable_buffers.ec_builder->set_breakdown(breakdown);
-    }
-    if (reusable_buffers.direct_builder != nullptr) {
-      reusable_buffers.direct_builder->set_breakdown(breakdown);
     }
     constexpr size_t batch_limit = 64;
     while (true) {
@@ -1370,6 +1429,7 @@ inline void ConcurrentArrayCache::evict_post_worker_logic(
         }
       }
       if (owned_tasks.empty()) continue;
+      if (assisted_regions) *assisted_regions += owned_tasks.size();
 
       std::atomic_size_t next_task_idx{0};
       std::vector<::starfish::allocator::EvictTask> deferred_tasks;
@@ -1404,15 +1464,9 @@ inline void ConcurrentArrayCache::evict_post_worker_logic(
           : persistent_evict_buffers(persistent_owner);
   EvictBufferSet &buffer_set =
       reusable_buffers != nullptr ? *reusable_buffers : local_buffers;
-  buffer_set.breakdown = breakdown;
+  buffer_set.set_breakdown(breakdown);
   if (buffer_set.server_count == 0) {
     buffer_set.init(::starfish::get_config().server_count);
-  }
-  if (buffer_set.ec_builder != nullptr) {
-    buffer_set.ec_builder->set_breakdown(breakdown);
-  }
-  if (buffer_set.direct_builder != nullptr) {
-    buffer_set.direct_builder->set_breakdown(breakdown);
   }
 
   const bool epoch_release_enabled =
@@ -1503,19 +1557,7 @@ inline void ConcurrentArrayCache::evict_post_worker_logic(
       inclusive_reclaim_diag::clear_hold(diag_worker_slot);
     }
 
-    size_t pending = buffer_set.pending_count();
-    if (pending > 0) {
-      auto client_idx = rdma::thread_info.thread_id;
-      auto flush_start = get_cycles();
-      buffer_set.flush_all(client_idx, this);
-      if (::starfish::get_config().ft_incremental_one_sided &&
-          ec_rmw_workers_ && buffer_set.direct_builder) {
-        drain_ec_rmw_worker(buffer_set, client_idx);
-        flush_ec_direct_groups(buffer_set, client_idx);
-      }
-      profile::get_tlpd().evac_flush_cycles +=
-          (int64_t)(get_cycles() - flush_start);
-    }
+    finish_eviction_batch(buffer_set);
     ++processed_batches;
     if (evict_stop_after_mark != nullptr &&
         evict_stop_after_mark->load(std::memory_order_acquire)) {
@@ -1544,6 +1586,27 @@ inline void ConcurrentArrayCache::evict_post_worker_logic(
   }
 }
 
+inline void ConcurrentArrayCache::finish_eviction_batch(
+    EvictBufferSet &buffer_set) {
+  if (!buffer_set.pending_count()) {
+    // A full post or a complete 2PC window can leave no tail to flush.
+    // Persistent workers must not carry a dense estimate or a region
+    // cursor into a different batch, even on that empty-tail path.
+    if (buffer_set.direct_builder) buffer_set.reset_ec_batch_hints();
+    return;
+  }
+  const auto client_idx = rdma::thread_info.thread_id;
+  const auto flush_start = get_cycles();
+  buffer_set.flush_all(client_idx, this);
+  if (::starfish::get_config().ft_incremental_one_sided &&
+      ec_rmw_workers_ && buffer_set.direct_builder) {
+    drain_ec_rmw_worker(buffer_set, client_idx);
+    flush_ec_direct_groups(buffer_set, client_idx);
+  }
+  profile::get_tlpd().evac_flush_cycles +=
+      static_cast<int64_t>(get_cycles() - flush_start);
+}
+
 inline void ConcurrentArrayCache::evict_ready_worker_logic(
     const std::vector<::starfish::allocator::EvictTask> &ready_tasks,
     std::atomic_size_t &next_task_idx, uint32_t current_safe_epoch,
@@ -1565,15 +1628,9 @@ inline void ConcurrentArrayCache::evict_ready_worker_logic(
     EvictBufferSet local_buffers;
     EvictBufferSet &buffer_set =
         reusable_buffers ? *reusable_buffers : local_buffers;
-    buffer_set.breakdown = breakdown;
+    buffer_set.set_breakdown(breakdown);
     if (buffer_set.server_count == 0)
       buffer_set.init(::starfish::get_config().server_count);
-    if (buffer_set.ec_builder != nullptr) {
-      buffer_set.ec_builder->set_breakdown(breakdown);
-    }
-    if (buffer_set.direct_builder != nullptr) {
-      buffer_set.direct_builder->set_breakdown(breakdown);
-    }
 
     while (true) {
       size_t task_idx = next_task_idx.fetch_add(1, std::memory_order_relaxed);
@@ -1618,19 +1675,7 @@ inline void ConcurrentArrayCache::evict_ready_worker_logic(
       processed_tasks.push_back(task);
     }
 
-    size_t pending = buffer_set.pending_count();
-    if (pending > 0) {
-      auto client_idx = rdma::thread_info.thread_id;
-      auto flush_start = get_cycles();
-      buffer_set.flush_all(client_idx, this);
-      if (::starfish::get_config().ft_incremental_one_sided &&
-          ec_rmw_workers_ && buffer_set.direct_builder) {
-        drain_ec_rmw_worker(buffer_set, client_idx);
-        flush_ec_direct_groups(buffer_set, client_idx);
-      }
-      profile::get_tlpd().evac_flush_cycles +=
-          (int64_t)(get_cycles() - flush_start);
-    }
+    finish_eviction_batch(buffer_set);
     posted_wrs_total.fetch_add(tlpd.rdma_write_post_count - posted_start,
                                std::memory_order_relaxed);
     profile::get_tlpd().evac_evict_post_cycles +=

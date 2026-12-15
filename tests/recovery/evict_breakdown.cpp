@@ -44,6 +44,63 @@ uint64_t ticks(const Worker &worker, Stage stage) {
   return worker.ticks[static_cast<size_t>(stage)];
 }
 
+void test_long_load(Checks &checks) {
+  namespace bd = starfish::profile::evict_breakdown;
+  window(0, 0);
+  for (size_t i = 0; i < bd::MaxRounds + 2; ++i) {
+    const auto start = 4 * i + 1;
+    auto *r = bd::open_round(start, 1);
+    if (!r) {
+      checks.expect(false, "loading must not exhaust Work history");
+      return;
+    }
+    r->workers[0].start(start);
+    r->workers[0].finish(start + 1);
+    r->end = start + 2;
+  }
+  const auto now = (bd::MaxRounds + 3) * 4;
+  auto *crossing = bd::open_round(now, 1);
+  if (!crossing) {
+    checks.expect(false, "round crossing Work start is recorded");
+    return;
+  }
+  checks.equal(crossing->end, 0, "recycled header cleared");
+  checks.equal(crossing->workers[0].end, 0, "recycled worker cleared");
+  crossing->workers[0].start(now);
+  bd::begin_window(now + 2);
+  crossing->workers[0].finish(now + 5);
+  crossing->end = now + 6;
+  auto *next = bd::open_round(now + 7, 1);
+  checks.expect(next && next != crossing, "preserve the crossing round");
+  if (!next) return;
+  next->workers[0].start(now + 7);
+  bd::end_window(now + 11);
+  next->workers[0].finish(now + 13);
+  next->end = now + 14;
+  checks.equal(crossing->workers[0].total(), 3, "clip load at Work start");
+  checks.equal(next->workers[0].total(), 4, "clip teardown at Work end");
+  checks.expect(!bd::open_round(now + 15, 1), "ignore teardown");
+  checks.equal(bd::rounds, 2, "record both Work rounds");
+  checks.equal(bd::dropped, 0, "no dropped Work rounds");
+}
+
+void test_protection_stages(Checks &checks) {
+  window(100, 200);
+  Worker worker;
+  worker.start(100);
+  worker.transition(Stage::ProtectionPolicy, 100);
+  worker.transition(Stage::ReplicaWrite, 110);
+  worker.transition(Stage::IncrementalUpdate, 120);
+  const auto update = worker.transition(Stage::CqProcess, 130);
+  worker.transition(update, 150);
+  worker.finish(180);
+  checks.equal(ticks(worker, Stage::ProtectionPolicy), 10, "policy decisions");
+  checks.equal(ticks(worker, Stage::ReplicaWrite), 10, "temporary write");
+  checks.equal(ticks(worker, Stage::CqProcess), 20, "nested CQ work");
+  checks.equal(ticks(worker, Stage::IncrementalUpdate), 40, "update without CQ");
+  checks.equal(worker.total(), 80, "exclusive protection stages close");
+}
+
 void test_nested_exclusive(Checks &checks) {
   window(100, 200);
   Worker worker;
@@ -152,6 +209,8 @@ int main() {
   setenv("FARLIB_EVAC_BREAKDOWN", "1", 1);
   starfish::profile::evict_breakdown::prepare();
   Checks checks;
+  test_long_load(checks);
+  test_protection_stages(checks);
   test_nested_exclusive(checks);
   test_window_clipping(checks);
   test_sequential_handoff(checks);

@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "mm/cache/entry.hpp"
+#include "mm/evacuator/owned_batch_handoff.hpp"
 #include "profiling/simple_dirty_observer.hpp"
 #include "mm/cache/base/handler.hpp"
 #include "mm/cache/base/object.hpp"
@@ -157,7 +158,9 @@ inline bool resident_profile_phase_triggered_enabled() {
 }
 
 inline bool region_fetch_diagnostics_enabled() {
-  return env_flag_or_default("FARLIB_REGION_FETCH_DIAGNOSTICS", true);
+  static const bool enabled =
+      env_flag_or_default("FARLIB_REGION_FETCH_DIAGNOSTICS", true);
+  return enabled;
 }
 
 inline bool profiled_backup_nonblocking_on_full_enabled() {
@@ -566,10 +569,10 @@ class ConcurrentArrayCache {
   bool all_nonresident_backup_mode{false};
   std::atomic<uint64_t> nonresident_interrupted_keep_count{0};
   std::atomic<uint64_t> nonresident_interrupted_keep_bytes{0};
-  std::atomic<uint64_t> region_fetch_requested_resident_count{0};
-  std::atomic<uint64_t> region_fetch_requested_streaming_count{0};
-  std::atomic<uint64_t> region_fetch_actual_resident_count{0};
-  std::atomic<uint64_t> region_fetch_actual_streaming_count{0};
+  profile::ShardedDiagnosticCounter region_fetch_requested_resident_count{};
+  profile::ShardedDiagnosticCounter region_fetch_requested_streaming_count{};
+  profile::ShardedDiagnosticCounter region_fetch_actual_resident_count{};
+  profile::ShardedDiagnosticCounter region_fetch_actual_streaming_count{};
   std::atomic<uint64_t> region_fetch_resident_to_streaming_fallback_count{0};
   std::atomic<uint64_t> region_fetch_resident_to_streaming_fallback_bytes{0};
   std::atomic<uint64_t> region_fetch_window_resident_fallback_count
@@ -3973,6 +3976,7 @@ class ConcurrentArrayCache {
     const ::starfish::allocator::RegionHead *direct_scan_region = nullptr;
     const ::starfish::allocator::BlockHead *direct_scan_next = nullptr;
     size_t direct_scan_remaining = 0;
+    ec_update_runtime::BatchCost update_cost;
     std::unique_ptr<EcEndpointWrites[]> ec_writes;
     ConcurrentArrayCache *ec_cache = nullptr;
     profile::evict_breakdown::Worker *breakdown = nullptr;
@@ -4041,6 +4045,23 @@ class ConcurrentArrayCache {
       auto &config = ::starfish::get_config();
       auto [endpoint, _] = config.map_remote_addr(remote_addr);
       return buffers[endpoint];
+    }
+
+    // Builders can outlive a round. Rebind all of them together, including
+    // on shutdown when no profiling worker owns the remaining drain.
+    void set_breakdown(profile::evict_breakdown::Worker *worker) {
+      breakdown = worker;
+      if (ec_builder) ec_builder->set_breakdown(worker);
+      if (direct_builder) direct_builder->set_breakdown(worker);
+      if (size_class_builder) size_class_builder->set_breakdown(worker);
+    }
+
+    void reset_ec_batch_hints() {
+      direct_scan_region = nullptr;
+      direct_scan_next = nullptr;
+      direct_scan_remaining = 0;
+      ec_objects_since_post = 0;
+      update_cost.reset();
     }
 
     void flush_all(size_t client_idx, ConcurrentArrayCache *cache) {
@@ -4484,6 +4505,14 @@ class ConcurrentArrayCache {
     std::atomic_bool *mark_stop_after_evict = nullptr;
   };
 
+  struct EvictionAssist {
+    detail::OwnedBatchHandoff window;
+    profile::evict_breakdown::Round *round = nullptr;
+    uthread::Mutex mutex;
+    uthread::Condition complete;
+    bool done = false;
+  };
+
   struct StreamingEvictMasterArgs {
     struct ResumeScanRound {
       uint64_t evict_generation;
@@ -4505,6 +4534,7 @@ class ConcurrentArrayCache {
     std::atomic_bool *evict_stop_after_mark = nullptr;
     std::atomic_size_t *remaining_evict_post_workers = nullptr;
     std::atomic_bool *mark_stop_after_evict = nullptr;
+    EvictionAssist *assist = nullptr;
   };
 
   static void run_streaming_mark_master(StreamingMarkMasterArgs *args);
@@ -4534,7 +4564,9 @@ class ConcurrentArrayCache {
           ::starfish::allocator::EvacuationEligibility::All,
       StreamingEvictMasterArgs::ResumeScanRound *resume_scan = nullptr,
       std::atomic_bool *evict_stop_after_mark = nullptr,
-      profile::evict_breakdown::Worker *breakdown = nullptr);
+      profile::evict_breakdown::Worker *breakdown = nullptr,
+      size_t *assisted_regions = nullptr);
+  void finish_eviction_batch(EvictBufferSet &buffer_set);
   void evict_ready_worker_logic(
       const std::vector<::starfish::allocator::EvictTask> &ready_tasks,
       std::atomic_size_t &next_task_idx, uint32_t current_safe_epoch,
@@ -5333,6 +5365,7 @@ class ConcurrentArrayCache {
     profile::evict_breakdown::report();
     if (ec_update_workers_) {
       uint64_t commits = 0, aborts = 0, bytes = 0, wire = 0;
+      uint64_t batched_fresh = 0, pressure_probes = 0;
       for (size_t owner = 0; owner < ec_persistent_owner_count_; ++owner) {
         const auto &worker = ec_update_workers_[owner];
         ASSERT(worker.count == 0);
@@ -5340,10 +5373,14 @@ class ConcurrentArrayCache {
         aborts += worker.aborted;
         bytes += worker.payload_bytes;
         wire += worker.request_bytes;
+        batched_fresh += worker.batched_fresh;
+        pressure_probes += worker.pressure_probes;
       }
       std::cout << "INFO: ec_update committed=" << commits
                 << " aborted=" << aborts << " payload_bytes=" << bytes
-                << " request_wire_bytes=" << wire << std::endl;
+                << " request_wire_bytes=" << wire
+                << " batched_fresh=" << batched_fresh
+                << " pressure_probes=" << pressure_probes << std::endl;
     }
     if (ec_rmw_workers_) {
       uint64_t attempted = 0, committed = 0, aborted = 0;
@@ -5461,7 +5498,7 @@ class ConcurrentArrayCache {
       for (size_t owner = 0; owner < ec_persistent_owner_count_; ++owner) {
         if (ec_rmw_workers_[owner].pending_count() == 0) continue;
         auto &buffers = *persistent_evict_buffers(owner);
-        buffers.breakdown = nullptr;
+        buffers.set_breakdown(nullptr);
         drain_ec_rmw_worker(buffers, rdma::thread_info.thread_id);
         flush_ec_direct_groups(buffers, rdma::thread_info.thread_id);
       }
@@ -6081,7 +6118,8 @@ class ConcurrentArrayCache {
   // refuses to post anything otherwise, and no ec_batch wr_id can exist.
   size_t init_ec_batch_staging(void *local_buf, size_t local_buf_size);
   bool stage_ec_incremental_object(EvictBufferSet &, void *, size_t,
-                                   FarObjectEntry *, uint32_t);
+                                   FarObjectEntry *, uint32_t,
+                                   bool fresh_rejected = false);
   void flush_ec_incremental_objects(EvictBufferSet &, size_t client_idx);
   bool handle_ec_incremental_complete(const ibv_wc &);
   bool stage_ec_rmw_object(EvictBufferSet &, void *, size_t, FarObjectEntry *,
@@ -6111,14 +6149,15 @@ class ConcurrentArrayCache {
   // completion tokens retain posted leases after the invocation returns.
   bool ec_batch_staging_ready();
   struct PolicyCounts {
-    std::atomic<uint64_t> fine{0}, regular{0}, coarse{0}, split{0}, scan{0};
-    std::atomic<uint64_t> update_attempts{0}, updates{0}, budget_fallbacks{0};
+    profile::ShardedDiagnosticCounter fine{}, regular{}, coarse{}, split{}, scan{};
+    profile::ShardedDiagnosticCounter update_attempts{}, updates{}, budget_fallbacks{};
   } policy_counts_;
   design2::behavior_group::ProtectionProfiles protection_profiles_;
   design2::FineEcBudget fine_ec_budget_{::starfish::get_config().max_thread_cnt};
   std::optional<design2::behavior_group::ProtectionDecision>
   choose_eviction_ec(EvictBufferSet &, ::starfish::allocator::BlockHead *,
-                     size_t, uint32_t, bool region_walk = true);
+                     size_t, uint32_t, const FarObjectEntry &, bool &replica_wanted,
+                     bool region_walk = true);
   bool stage_ec_batch_object(EvictBufferSet &buffers, void *local_addr,
                              size_t size, FarObjectEntry *entry,
                              uint32_t behavior_group,
@@ -6154,7 +6193,8 @@ class ConcurrentArrayCache {
   bool stage_ec_size_class_object(
       EvictBufferSet &, void *, size_t, FarObjectEntry *, uint32_t,
       design2::behavior_group::EcGranularity =
-          design2::behavior_group::EcGranularity::SizeClassPacked);
+          design2::behavior_group::EcGranularity::SizeClassPacked,
+      bool borrowed = false, bool allow_no_capacity = false);
   // Flush point of the group path: seals the partly filled group (holes zero
   // filled) and posts every sealed group.  Called from
   // EvictBufferSet::flush_all().

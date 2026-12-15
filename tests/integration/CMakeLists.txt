@@ -21,3 +21,9 @@ add_test(NAME integration_far_vector_iterator_boundaries
          COMMAND test_far_vector_iterator_boundaries)
 set_tests_properties(integration_far_vector_iterator_boundaries PROPERTIES
                      TIMEOUT 30)
+
+add_executable(test_worker_label test_worker_label.cpp)
+target_compile_options(test_worker_label PRIVATE -UNDEBUG)
+target_link_libraries(test_worker_label PRIVATE Threads::Threads)
+add_test(NAME integration_worker_label COMMAND test_worker_label)
+set_tests_properties(integration_worker_label PROPERTIES TIMEOUT 15)

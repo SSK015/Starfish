@@ -69,11 +69,13 @@ struct UniqueFarPtrBase {
   template <bool Mut = false, typename Scope>
   __attribute__((always_inline)) LiteAccessor<T, Mut> access(
       Scope &&scope) const {
-    bool fast = entry.load_state().is_deref_fast_path<Mut>();
+    const auto snapshot = entry.load_state();
+    bool fast = snapshot.is_deref_fast_path<Mut>();
     if constexpr (Mut) {
       if (entry.has_recompute_recipe()) fast = false;
     }
     if (fast) [[likely]] {
+      entry.refresh_demand_hotness(snapshot);
       Cache::get_default()->record_local_fast_path_access(
           entry,
           Mut ? profile::ReferenceKind::Write : profile::ReferenceKind::Read);
@@ -89,11 +91,13 @@ struct UniqueFarPtrBase {
   template <bool Mut = false, typename Scope>
   __attribute__((always_inline)) LiteAccessor<T, Mut> access(
       __DMH__, Scope &&scope) const {
-    bool fast = entry.load_state().is_deref_fast_path<Mut>();
+    const auto snapshot = entry.load_state();
+    bool fast = snapshot.is_deref_fast_path<Mut>();
     if constexpr (Mut) {
       if (entry.has_recompute_recipe()) fast = false;
     }
     if (fast) [[likely]] {
+      entry.refresh_demand_hotness(snapshot);
       Cache::get_default()->record_local_fast_path_access(
           entry,
           Mut ? profile::ReferenceKind::Write : profile::ReferenceKind::Read);

@@ -132,9 +132,14 @@ class ShardedRemoteUsage {
   std::vector<uint64_t> snapshot_observer() const {
     // Cross-thread frees use modular deltas. All shard values must coexist
     // at one instant: independent per-shard snapshots can wrap the sum.
-    constexpr unsigned kMaxAttempts = 4096;
+    // The observer shares a CPU with a worker. Yielding after *every*
+    // conflict can spend the entire retry window waiting for a timeslice.
+    // Retry briefly in place before yielding to a preempted writer; never
+    // lock writers, mix epochs, or substitute a late end-of-work reading.
+    constexpr unsigned kMaxAttempts = 65536;
+    constexpr unsigned kProbeBurst = 32;
     const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
     std::vector<uint64_t> result(endpoints, 0);
     std::vector<uint64_t> versions;
     std::vector<uint64_t> values;
@@ -186,7 +191,13 @@ class ShardedRemoteUsage {
         return result;
       }
       if (std::chrono::steady_clock::now() >= deadline) break;
-      std::this_thread::yield();  // observer only; never lock a writer
+      if ((attempt + 1) % kProbeBurst == 0) {
+        std::this_thread::yield();
+      } else {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
+      }
     }
     throw std::runtime_error(
         "sharded remote observer snapshot retry exhausted");

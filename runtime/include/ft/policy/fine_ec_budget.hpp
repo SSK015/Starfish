@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -28,9 +29,8 @@ class FineEcBudget {
         max_concurrent_encoders_(std::max<std::size_t>(1, workers_ / 10)) {}
 
   bool allows_fine(Clock::time_point now = Clock::now()) const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return in_flight_encoders_ < max_concurrent_encoders_ &&
-           now >= resume_after_ && now > charged_until_;
+    return now.time_since_epoch().count() >
+           blocked_through_.load(std::memory_order_acquire);
   }
 
   // Direct accounting hook retained for deterministic budget tests and
@@ -40,6 +40,7 @@ class FineEcBudget {
     {
       std::lock_guard<std::mutex> lock(mutex_);
       charge_locked(cpu_time, now);
+      publish_admission_locked();
     }
     condition_.notify_all();
   }
@@ -77,13 +78,28 @@ class FineEcBudget {
   };
 
  private:
+  // Publish one coherent answer to the read-only policy probe. A full set
+  // of encoders blocks every time point. Otherwise now must be strictly past
+  // the CPU debt and at or beyond the recovery deadline. Actual reservations
+  // and CPU charges still take the mutex and use the original clock.
+  void publish_admission_locked() {
+    const auto minimum = Clock::time_point::min();
+    const auto before_resume = resume_after_ == minimum
+        ? minimum : resume_after_ - Clock::duration{1};
+    const auto cutoff = in_flight_encoders_ >= max_concurrent_encoders_
+        ? Clock::time_point::max() : std::max(charged_until_, before_resume);
+    blocked_through_.store(cutoff.time_since_epoch().count(),
+                           std::memory_order_release);
+  }
+
   void begin_encoding() {
     std::unique_lock<std::mutex> lock(mutex_);
     for (;;) {
       const auto now = Clock::now();
       if (in_flight_encoders_ < max_concurrent_encoders_ &&
           now >= resume_after_ && now > charged_until_) {
-        ++in_flight_encoders_;
+        if (++in_flight_encoders_ == max_concurrent_encoders_)
+          publish_admission_locked();
         return;
       }
       if (in_flight_encoders_ >= max_concurrent_encoders_) {
@@ -107,6 +123,7 @@ class FineEcBudget {
       std::lock_guard<std::mutex> lock(mutex_);
       if (cpu_time > Duration::zero()) charge_locked(cpu_time, Clock::now());
       if (in_flight_encoders_ != 0) --in_flight_encoders_;
+      publish_admission_locked();
     }
     condition_.notify_all();
   }
@@ -145,11 +162,13 @@ class FineEcBudget {
 
   const std::size_t workers_;
   const std::size_t max_concurrent_encoders_;
-  mutable std::mutex mutex_;
+  std::mutex mutex_;
   std::condition_variable condition_;
   std::size_t in_flight_encoders_ = 0;
   Clock::time_point charged_until_ = Clock::time_point::min();
   Clock::time_point resume_after_ = Clock::time_point::min();
+  alignas(64) std::atomic<Clock::duration::rep> blocked_through_{
+      Clock::duration::min().count()};
 };
 
 }  // namespace starfish::cache::design2

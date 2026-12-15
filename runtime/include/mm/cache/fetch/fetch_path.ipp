@@ -290,6 +290,16 @@ retry:
         record_profiled_backup_decision(entry, obj.size,
                                         placement.backup_reserved);
       }
+      // Under allocation pressure, treat a synchronous Streaming write
+      // like a new allocation. A subsequent hit earns full heat. Keep the
+      // normal interval for reads and whenever the release target is met.
+      if constexpr (Mut) {
+        if (sync_batch_eligible &&
+            actual_fetch_placement ==
+                ::starfish::allocator::RegionPlacement::Streaming &&
+            !::starfish::allocator::global_heap.mutator_release_ready())
+          new_state.hotness = EntryStateBits::INITIAL_HOTNESS;
+      }
       if (claim_state.invalid) {
         ASSERT(entry.cas_state_strong(claim_state, new_state));
       }
@@ -510,6 +520,7 @@ inline void *ConcurrentArrayCache::fetch_lite(far_obj_t obj,
     if (entry->has_recompute_recipe()) fast_path = false;
   }
   if (fast_path) [[likely]] {
+    entry->refresh_demand_hotness(state);
     record_local_fast_path_access(*entry, Mut ? profile::ReferenceKind::Write
                                               : profile::ReferenceKind::Read);
     void *local_ptr = entry->local_addr();
@@ -538,6 +549,7 @@ inline void *ConcurrentArrayCache::fetch_lite_no_profile(
     if (entry->has_recompute_recipe()) fast_path = false;
   }
   if (fast_path) [[likely]] {
+    entry->refresh_demand_hotness(state);
     record_local_fast_path_reference(
         *entry,
         Mut ? profile::ReferenceKind::Write : profile::ReferenceKind::Read);

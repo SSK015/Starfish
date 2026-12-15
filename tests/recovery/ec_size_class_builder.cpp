@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <utility>
@@ -25,6 +26,7 @@
 #if __has_include(<infiniband/verbs.h>)
 
 #include "ft/ec/ec_size_class_builder.hpp"
+#include "ft/ec/ec_update_worker.hpp"
 #include "ft/ec/small_object_stripe.hpp"
 #include "ft/ec/small_object_stripe_codec.hpp"
 #include "transport/rdma/config.hpp"
@@ -310,6 +312,238 @@ void run_hole_case(Checks &checks, SmallObjectStripeManager &manager,
 using EcGranularity =
     starfish::cache::design2::behavior_group::EcGranularity;
 
+void test_batch_cost(Checks &checks) {
+  using starfish::cache::ec_update_runtime::BatchCost;
+  using Kind = EcGranularity;
+  BatchCost cost;
+  auto fine = [&](uint32_t group, bool scan = false, size_t bytes = 512) {
+    return cost.prefer_fresh(group, Kind::Fine, bytes, bytes, 1, scan);
+  };
+  checks.check(!fine(1) && !fine(2) && fine(1) && fine(2),
+               "interleaved behaviors amortize only their own deltas");
+  checks.check(!fine(1, true) && fine(1) && fine(1, true),
+               "region scans preserve but do not share copy evidence");
+  cost.reset_scan();
+  checks.check(!fine(1, true) && fine(1) && fine(1, true),
+               "new region restarts only the scan estimate");
+  cost.reset_copy();
+  checks.check(!fine(1) && fine(1, true),
+               "copy backpressure forgets only the copied groups");
+  checks.check(!fine(1, false, 4096) && fine(1, false, 4096),
+               "two 4K deltas exceed one RS(4,2) write");
+  for (unsigned i = 0; i < 20; ++i)
+    checks.check(fine(1, false, 4096), "dense run remains amortized");
+  checks.check(!fine(1), "different bins cannot share estimates");
+  checks.check(!fine(3) && fine(3), "first slot considers 2PC");
+  auto packed = [&](Kind kind) {
+    const size_t count = kind == Kind::CoarsePacked ? 8 : 2;
+    return cost.prefer_fresh(3, kind, 512, 512 * count, count);
+  };
+  for (int i = 1; i <= 10; ++i) {
+    checks.check(packed(Kind::SizeClassPacked) == (i >= 3),
+                 "regular occupancy follows two members per shard");
+    checks.check(packed(Kind::CoarsePacked) == (i >= 10),
+                 "coarse occupancy includes all eight members per shard");
+    checks.check(fine(3), "fine copy estimate survives packed traffic");
+  }
+  // Even a long run cannot amortize more members than a stripe holds.
+  // Model a padded 4K shard with room for just one 512B change.
+  for (int i = 0; i < 20; ++i)
+    checks.check(!cost.prefer_fresh(4, Kind::SizeClassPacked, 512, 4096, 1),
+                 "occupancy saturates at the physical stripe capacity");
+  BatchCost other;
+  checks.check(!other.prefer_fresh(3, Kind::Fine, 512, 512, 1),
+               "independent workers never borrow occupancy");
+  constexpr size_t window = starfish::rdma::ec_update::kSlots;
+  cost.reset();
+  (void)fine(3);
+  for (size_t i = 1; i < window; ++i) (void)fine(2);
+  checks.check(fine(3), "last matching candidate still within one window");
+  for (size_t i = 0; i < window; ++i) (void)fine(2);
+  checks.check(!fine(3), "sparse streams age out after a transaction window");
+  cost.reset();
+  for (size_t i = 0; i < window; ++i) (void)fine(1, true);
+  cost.reset();
+  checks.check(!fine(1, true), "full window with no tail restarts sparse");
+  (void)fine(2);
+  (void)fine(3);
+  for (int i = 0; i < 10; ++i) (void)packed(Kind::CoarsePacked);
+  cost.reset();
+  checks.check(!fine(2) && !fine(3) && !fine(1, true) &&
+                   !packed(Kind::CoarsePacked),
+               "flush forgets all streams");
+  checks.check(!fine(6) &&
+                   !cost.prefer_fresh(0, Kind::NotApplicable, 512, 512, 1) &&
+                   !cost.prefer_fresh(0, Kind::CoarsePacked, 512, 4096, 8, true),
+               "invalid stream identities cannot alias active estimates");
+}
+
+void test_phase_batches() {
+  using namespace starfish::rdma::ec_update;
+  using Exchange = ClientTransport::Exchange;
+  constexpr size_t last = kSlots + 3;  // Sparse endpoint IDs beyond one word.
+  starfish::cache::ec_update_runtime::PhaseBatches phase(last + 1);
+  auto items = std::make_unique<Exchange[]>(kSlots + 1);
+  auto arm = [](Exchange &x) {
+    x.posted = false;
+    x.send_done.store(false);
+    x.response_state.store(1);
+  };
+  auto live = [](size_t) { return false; };
+  auto unexpected = [](size_t, Exchange **, size_t) -> size_t {
+    assert(false);
+    return 0;
+  };
+  phase.reset();
+  phase.submit(live, unexpected);
+  assert(phase.complete(live));
+  auto &other = items[kSlots];
+  arm(other);
+  for (size_t i = 0; i < kSlots; ++i) {
+    arm(items[i]);
+    phase.add(last, items[i]);
+    if (i == 1) phase.add(1, other);
+  }
+  // Interleaved slots are grouped in endpoint order. Accept a prefix,
+  // experience backpressure, and finally accept exactly the same suffix.
+  size_t calls = 0;
+  auto post = [&](size_t ep, Exchange **list, size_t count) -> size_t {
+    ++calls;
+    if (calls == 1) {
+      assert(ep == 1 && count == 1 && list[0] == &other);
+      other.posted = true;
+      return 1;
+    }
+    const size_t begin = calls == 2 ? 0 : 3;
+    assert(ep == last && count == kSlots - begin);
+    for (size_t i = 0; i < count; ++i)
+      assert(list[i] == &items[begin + i] && !list[i]->posted);
+    const size_t accepted = calls == 2 ? 3 : calls == 3 ? 0 : count;
+    for (size_t i = 0; i < accepted; ++i) list[i]->posted = true;
+    return accepted;
+  };
+  phase.submit(live, post);
+  assert(calls == 2 && !phase.complete(live));
+  other.send_done.store(true);
+  other.response_state.store(3);
+  for (size_t i = 0; i < 3; ++i) {
+    items[i].send_done.store(true);
+    items[i].response_state.store(3);
+  }
+  phase.submit(live, post);
+  assert(calls == 3 && !phase.complete(live));  // Unsent suffix remains.
+  phase.submit(live, post);
+  assert(calls == 4);
+  phase.submit(live, unexpected);
+  for (size_t i = kSlots; i-- > 3;) {
+    items[i].send_done.store(i != 3);
+    items[i].response_state.store(i == 4 ? 2 : 3);
+  }
+  assert(!phase.complete(live));  // Reply without SEND completion.
+  items[3].send_done.store(true);
+  assert(!phase.complete(live));  // CQ poller still copying the reply.
+  items[4].response_state.store(1);
+  assert(!phase.complete(live));  // An unmatched reply is not an ACK.
+  items[4].response_state.store(3);
+  assert(phase.complete(live));
+
+  // Reuse the same exchange addresses for a new phase. One endpoint dies
+  // before posting, one after a partial post. A survivor still needs an ACK.
+  phase.reset();
+  for (size_t i = 0; i < 4; ++i) arm(items[i]);
+  phase.add(0, items[0]);
+  phase.add(1, items[1]);
+  phase.add(1, items[2]);
+  phase.add(last, items[3]);
+  auto failed = [](size_t ep) { return ep <= 1; };
+  phase.submit([](size_t ep) { return ep == 0; },
+               [&](size_t ep, Exchange **list, size_t n) -> size_t {
+                 assert((ep == 1 && n == 2) || (ep == last && n == 1));
+                 list[0]->posted = true;
+                 return 1;
+               });
+  phase.submit(failed, unexpected);
+  assert(!phase.complete(failed));
+  assert(items[0].send_done && items[2].send_done && !items[1].send_done);
+  items[3].send_done.store(true);
+  assert(!phase.complete(failed));
+  items[3].response_state.store(3);
+  assert(!phase.complete(failed));  // Failed endpoint retains its posted SEND.
+  items[1].send_done.store(true);
+  assert(phase.complete(failed));
+
+  // Last ACK arrives after the initial completion check, before the
+  // deadline scan finds a participant to fence.
+  phase.reset();
+  arm(other);
+  phase.add(1, other);
+  phase.submit(live, [&](size_t ep, Exchange **list, size_t count) {
+    assert(ep == 1 && count == 1 && list[0] == &other);
+    other.posted = true;
+    return size_t{1};
+  });
+  other.send_done.store(true);
+  assert(!phase.complete(live));
+  other.response_state.store(3);
+  assert(phase.complete(live));
+
+  // An endpoint lost before any post has no outstanding transport owner.
+  phase.reset();
+  arm(other);
+  phase.add(1, other);
+  assert(!phase.complete(live));
+  assert(phase.complete([](size_t ep) { return ep == 1; }));
+  assert(other.send_done.load() && !other.posted);
+  phase.reset();
+  phase.submit(live, unexpected);
+  assert(phase.complete(live));
+}
+
+void test_batch_capacity_retry(Checks &checks, BufferPools &pools) {
+  starfish::cache::ec_update_runtime::Worker worker;
+  // A real builder without a manager cannot allocate. Its refusal must
+  // leave the source and output address available to the alternate path.
+  EcSizeClassBuilder unavailable(nullptr, &pools, 0);
+  std::array<uint8_t, 4072> data{};
+  for (int mode = 0; mode < 3; ++mode) {
+    int probes = 0, updates = 0, blocking = 0, consumed = 0;
+    auto fresh = [&](bool probe) {
+      checks.check(consumed == 0, "fresh writer sees an unconsumed source");
+      if (!probe) {
+        ++blocking;
+        ++consumed;
+        return true;
+      }
+      ++probes;
+      if (mode == 0) {
+        ++consumed;
+        return true;
+      }
+      uint64_t address = starfish::allocator::remote::InvalidRemoteAddr;
+      const auto status = unavailable.add_object(
+          data.data(), data.size(), &address, 1, EcGranularity::SizeClassPacked);
+      checks.check(status == EcBatchStatus::kManagerRejected &&
+                       address == starfish::allocator::remote::InvalidRemoteAddr,
+                   "capacity refusal leaves no published address");
+      return false;
+    };
+    auto hole = [&](bool pressure) {
+      checks.check(pressure && consumed == 0 && probes == 1,
+                   "pressure reuse retains sole ownership of the source");
+      ++updates;
+      if (mode != 1) return false;
+      ++consumed;
+      return true;
+    };
+    checks.check(worker.stage_batched(fresh, hole) && consumed == 1 &&
+                     probes == 1 && updates == (mode != 0) &&
+                     blocking == (mode == 2),
+                 "exactly one writer accepts every batch outcome");
+  }
+  checks.check(worker.batched_fresh == 1 && worker.pressure_probes == 2,
+               "successful writes and capacity refusals counted separately");
+}
+
 void run_granularity_case(Checks &checks, SmallObjectStripeManager &manager,
                           BufferPools &pools, size_t requested,
                           uint32_t behavior, size_t owner,
@@ -338,6 +572,14 @@ void run_granularity_case(Checks &checks, SmallObjectStripeManager &manager,
   const size_t expected_slot_size =
       ::starfish::allocator::get_bin_size(
           bin_for_size(requested_fragment));
+  EcSizeClassBuilder::Layout layout;
+  checks.check(EcSizeClassBuilder::describe_layout(requested, granularity,
+                                                   &layout) &&
+                   layout.member_stride == member_stride &&
+                   layout.slot_size == expected_slot_size &&
+                   layout.slot_bin == bin_for_size(requested_fragment) &&
+                   layout.members_per_shard == members_per_shard,
+               "update cost uses the encoder's rounded fragment geometry");
   std::array<std::vector<uint8_t>, 3> objects;
   for (size_t i = 0; i < objects.size(); ++i) {
     objects[i].resize(requested);
@@ -683,6 +925,8 @@ void run_open_limit_case(Checks &checks, SmallObjectStripeManager &manager,
 
 int run() {
   Checks checks;
+  test_batch_cost(checks);
+  test_phase_batches();
   checks.check(configure_fixture(), "size-class EC fixture configured");
   const auto &config = starfish::g_ec_size_class_config;
   SmallObjectStripeManager manager;
@@ -695,6 +939,7 @@ int run() {
   checks.check(pools.init(&registration, allocate_chunk, release_chunk),
                "fake registered BufferPools initialized");
   checks.check(pools.valid(), "fake registered BufferPools valid");
+  test_batch_capacity_retry(checks, pools);
 
   for (const auto requested :
        {size_t{64}, size_t{128}, size_t{512}, size_t{4080}, size_t{4096}}) {

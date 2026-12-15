@@ -2,6 +2,8 @@
 
 #include <infiniband/verbs.h>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <thread>
 #include <chrono>
 #include <mutex>
@@ -15,6 +17,7 @@
 
 #include "transport/rdma/exchange_msg.hpp"
 #include "transport/rdma/rdma.hpp"
+#include "transport/rdma/worker_label.hpp"
 #include "transport/rdma/shutdown_completion.hpp"
 #include "lib/debug.hpp"
 #include "lib/defer.hpp"
@@ -725,6 +728,22 @@ void seal_thread_id_registry() {
   std::lock_guard<std::mutex> lock(thread_id_registry_mutex);
   if (thread_id_registry.size() != clients.size()) {
     ERROR("RDMA thread registry/client count mismatch");
+  }
+  // First-I/O diagnostics miss workers that only generate KV requests.
+  // Label the registered pthreads after both clusters and their pollers are
+  // created. The OS samples can then associate kernel TIDs and affinity
+  // with client IDs without running probes or issuing synthetic I/O.
+  const auto* diagnostics = std::getenv("FARLIB_RUNTIME_DIAGNOSTICS");
+  if (diagnostics && std::strcmp(diagnostics, "1") == 0) {
+    for (const auto& [tid, client] : thread_id_registry) {
+      const WorkerLabel label(client, registered_app_worker_count);
+      const bool labeled = label.apply(tid);
+      std::fprintf(stderr,
+                   "worker_registration role=%s index=%zu client_id=%zu "
+                   "comm=%s labeled=%d\n",
+                   label.application ? "app" : "background", label.index,
+                   client, label.name, static_cast<int>(labeled));
+    }
   }
   thread_id_registry_sealed.store(true, std::memory_order_release);
 }

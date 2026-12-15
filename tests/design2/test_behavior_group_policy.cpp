@@ -3,9 +3,16 @@
 #include "ft/policy/fine_ec_budget.hpp"
 
 #include <array>
+#include <atomic>
+#include <barrier>
+#include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <optional>
+#include <sstream>
+#include <string>
 #include <string_view>
+#include <thread>
 
 namespace {
 
@@ -253,6 +260,139 @@ bool test_region_policy_refinement() {
   return true;
 }
 
+bool test_profile_cache_identity() {
+  // Reuse the same address. A stale cache entry must never outlive its owner.
+  std::optional<policy::ProtectionProfiles> profiles;
+  for (int pass = 0; pass < 3; ++pass) {
+    auto &p = profiles.emplace();
+    (void)p.predicates(2, 4096, 0x800000, true, true);
+    p.note_fetch(2, 0, 4096, 0x800000);
+    std::ostringstream stats;
+    p.print_stats(stats);
+    CHECK(stats.str().find("region_profiles=1 ") != std::string::npos);
+  }
+  return true;
+}
+
+bool test_region_directory_saturation() {
+  using Profiles = policy::ProtectionProfiles;
+  std::optional<Profiles> storage(std::in_place);
+  auto &profiles = *storage;
+  constexpr auto limit = Profiles::kMaxRegionProfiles;
+  constexpr std::uintptr_t hot = 1;
+  for (std::uintptr_t i = 1; i < limit - 1; ++i)
+    profiles.note_fetch(0, 0, 128, i);
+  profiles.note_fetch(3, 0, 4096, hot);
+
+  // Four competing keys, one slot. The winner must retain all eight
+  // events, including those observed after publication.
+  std::array<std::thread, 4> workers;
+  std::barrier<> start(static_cast<std::ptrdiff_t>(workers.size()));
+  for (std::size_t i = 0; i < workers.size(); ++i) {
+    workers[i] = std::thread([&, i] {
+      start.arrive_and_wait();
+      for (int n = 0; n < 8; ++n) {
+        profiles.note_eviction(3, 0, 4096, true, 2 + i);
+        profiles.note_fetch(3, 0, 4096, hot);
+        profiles.note_fetch(3, 0, 4096, hot);
+      }
+    });
+  }
+  for (auto &worker : workers) worker.join();
+  profiles.advance_window_for_testing();
+  const auto all = profiles.metrics(3);
+  CHECK(all.fetches == 1 + 16 * workers.size());
+  CHECK(all.dirty_evictions == 8 * workers.size());
+  const auto frequent = profiles.predicates(3, 4096, hot);
+  CHECK(frequent.frequent_lifecycle && !frequent.transient);
+  std::size_t winners = 0;
+  for (std::size_t i = 0; i < workers.size(); ++i) {
+    const auto decision = profiles.predicates(3, 4096, 2 + i);
+    CHECK(decision.transient);
+    if (!decision.frequent_lifecycle) ++winners;
+  }
+  CHECK(winners == 1);
+  // A lookup alone must not count as a dropped update.
+  constexpr std::uintptr_t missing = 99;
+  const auto fallback = profiles.predicates(3, 4096, missing);
+  CHECK(fallback.transient && fallback.frequent_lifecycle);
+  std::ostringstream stats;
+  profiles.print_stats(stats);
+  CHECK(stats.str().find("protection_profiles.region_profiles=" +
+                         std::to_string(limit) + " ") == 0);
+  CHECK(stats.str().find("dropped_region_profiles=" +
+                         std::to_string(8 * (workers.size() - 1)) + " ") !=
+        std::string::npos);
+
+  // Repeated misses still count every update. A different size bucket
+  // must never shadow an existing key on this same thread.
+  for (int i = 0; i < 2; ++i) profiles.note_fetch(3, 0, 4096, missing);
+  profiles.note_fetch(3, 0, 512, hot);
+  profiles.note_fetch(3, 0, 4096, hot);
+  std::ostringstream updated;
+  profiles.print_stats(updated);
+  CHECK(updated.str().find("dropped_region_profiles=" +
+                           std::to_string(8 * (workers.size() - 1) + 3) + " ") !=
+        std::string::npos);
+  (void)profiles.predicates(3, 4096, missing);
+
+  // Same address, new instance: clear the published state, cache and shards.
+  auto &fresh = storage.emplace();
+  fresh.note_fetch(3, 0, 4096, missing);
+  fresh.note_fetch(3, 0, 4096, hot);
+  std::ostringstream reset;
+  fresh.print_stats(reset);
+  CHECK(reset.str().find("protection_profiles.region_profiles=2 ") == 0);
+  CHECK(reset.str().find("dropped_region_profiles=0 ") != std::string::npos);
+  return true;
+}
+
+bool test_eviction_profile_snapshot() {
+  policy::ProtectionProfiles profiles;
+  constexpr std::uintptr_t dirty = 0x700000;
+  constexpr std::uintptr_t busy = 0x740000;
+  // Looking up an absent Region must not suppress its later creation.
+  CHECK(!profiles.predicates(2, 4096, dirty).transient);
+  for (int i = 0; i < 8; ++i)
+    profiles.note_eviction(2, 0, 4096, true, dirty);
+  for (int i = 0; i < 50; ++i)
+    profiles.note_fetch(2, 0, 4096, busy);
+  profiles.advance_window_for_testing();
+
+  // Race the first refresh, then reuse the same Region profiles on each
+  // thread. EC still follows the block if the entry key differs.
+  std::atomic<bool> ok{true};
+  std::array<std::thread, 4> readers;
+  for (auto &reader : readers) {
+    reader = std::thread([&] {
+      for (int i = 0; i < 256; ++i) {
+        bool wanted = false;
+        const auto source = profiles.eviction_predicates(
+            2, 4096, dirty, i % 2 ? dirty : busy, true, true, wanted);
+        if (!source.transient || source.frequent_lifecycle ||
+            wanted != (i % 2 != 0))
+          ok.store(false);
+        profiles.note_fetch(2, 0, 4096, busy);
+      }
+    });
+  }
+  for (auto &reader : readers) reader.join();
+  CHECK(ok.load());
+
+  // Both Regions now prefer Fine EC. With tight replica budgets, the
+  // old conflict disappears and the aggregate includes the dirty Region.
+  for (int i = 0; i < 100; ++i)
+    profiles.note_fetch(2, 0, 4096, dirty);
+  profiles.advance_window_for_testing();
+  CHECK(profiles.metrics(2).fetches == 150 + 256 * readers.size());
+  bool wanted = true;
+  const auto common = profiles.eviction_predicates(
+      2, 4096, busy, busy, false, true, wanted);
+  CHECK(common.transient && common.frequent_lifecycle && !wanted);
+  CHECK(!profiles.predicates(2, 4096, busy, true, true).transient);
+  return true;
+}
+
 bool test_region_size_bucket_and_split_conflict() {
   policy::ProtectionProfiles profiles;
   constexpr std::uintptr_t low_fanout_region = 0x800000;
@@ -292,7 +432,8 @@ bool test_region_size_bucket_and_split_conflict() {
 bool test_profile_lifetime_follows_entry_move() {
   policy::ProtectionProfiles profiles;
   const auto old_key = sampled_profile_key(0x900000);
-  const auto new_key = old_key + 0x1000;
+  auto new_key = old_key + 0x1000;
+  while (sampled_profile_key(new_key) == new_key) new_key += 64;
   constexpr std::uintptr_t origin_region = 0x910000;
   constexpr std::uintptr_t moved_region = 0x920000;
 
@@ -323,6 +464,25 @@ bool test_shared_fine_ec_cpu_budget() {
   using namespace std::chrono_literals;
   using starfish::cache::design2::FineEcBudget;
 
+  using Time = FineEcBudget::Clock::time_point;
+  using Tick = FineEcBudget::Clock::duration;
+  FineEcBudget parallel(24);
+  CHECK(!parallel.allows_fine(Time::min()));
+  CHECK(parallel.allows_fine(Time::min() + Tick{1}));
+  {
+    FineEcBudget::EncodeCharge first(&parallel);
+    CHECK(parallel.allows_fine(Time::max()));
+    {
+      FineEcBudget::EncodeCharge second(&parallel);
+      CHECK(!parallel.allows_fine(Time::max()));
+    }
+    CHECK(parallel.allows_fine(Time::max()));
+  }
+  // Saturation is exclusive even for the largest representable timestamp.
+  FineEcBudget saturated(1);
+  saturated.charge(2s, Time::max() - 1ms);
+  CHECK(!saturated.allows_fine(Time::max()));
+
   // With four app workers, 8 ms CPU exhausts a 20 ms window at 10%.
   FineEcBudget budget(4);
   const auto now = FineEcBudget::Clock::time_point{} + 1s;
@@ -332,6 +492,7 @@ bool test_shared_fine_ec_cpu_budget() {
   budget.charge(4ms, now);
   CHECK(!budget.allows_fine(now));
   CHECK(!budget.allows_fine(now + 4ms));
+  CHECK(!budget.allows_fine(now + 5ms - Tick{1}));
   CHECK(budget.allows_fine(now + 5ms));
 
   // An encoding already admitted reserves the shared in-flight slot so a
@@ -358,6 +519,8 @@ int main() {
   if (!test_all_predicate_combinations() || !test_dense_behavior_classes() ||
       !test_invalid_decision_enums() || !test_eviction_protection_routes() ||
       !test_live_protection_profiles() || !test_region_policy_refinement() ||
+      !test_profile_cache_identity() || !test_region_directory_saturation() ||
+      !test_eviction_profile_snapshot() ||
       !test_region_size_bucket_and_split_conflict() ||
       !test_profile_lifetime_follows_entry_move() ||
       !test_shared_fine_ec_cpu_budget()) {

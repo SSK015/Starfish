@@ -14,6 +14,10 @@
 #include <unordered_set>
 #include <vector>
 
+
+#include <barrier>
+#include "mm/evacuator/owned_batch_handoff.hpp"
+
 #define private public
 #include "mm/allocator/region_based_allocator.hpp"
 #undef private
@@ -255,7 +259,123 @@ static void test_private_per_marker_cap_and_tail_refund() {
   CHECK(list.size() == 0);
 }
 
+static void test_owned_batch_handoff() {
+  using starfish::cache::detail::OwnedBatchHandoff;
+  OwnedBatchHandoff late;
+  CHECK(!late.claim());
+  late.offer();
+  CHECK(!late.close() && !late.claim());
+  // Either the helpers have to be joined or marking arrived too late.
+  for (int i = 0; i < 20; ++i) {
+    OwnedBatchHandoff gate;
+    gate.offer();
+    bool claim = false;
+    std::thread marker([&] { claim = gate.claim(); });
+    const bool needs_join = gate.close();
+    marker.join();
+    CHECK(claim == needs_join && gate.stop && !gate.claim());
+  }
+
+  // Four primary batches, then one full and one partial helper batch.
+  // Requeue after stop, as a slow completion would. The shared timestamp
+  // prevents a second claim, while the next sweep can still find them.
+  using namespace starfish::allocator;
+  disable_region_list_fibre_yield_for_current_thread();
+  GlobalHeap heap;
+  heap.region_placement_enabled = true;
+  RegionPool pool(4 * 64 + 64 + 17);
+  auto &list = streaming_full(heap);
+  constexpr uint32_t bin = 20;
+  constexpr size_t bytes = get_bin_size(bin);
+  auto init = [&](RegionHead *r) {
+    r->state.store(FULL);
+    r->placement.store(RegionPlacement::Streaming);
+    r->bin = bin;
+    r->unused_offset = RegionSize;
+    r->used_count = (RegionSize - sizeof(RegionHead)) / bytes;
+    // Only list presence is inspected during collect/adopt/requeue.
+    r->marked_list = reinterpret_cast<BlockHead *>(1);
+  };
+  for (auto *r : pool.nodes) init(r);
+  push_all(list, pool.nodes);
+  RegionHead in_use{}, resident{};
+  init(&in_use);
+  init(&resident);
+  in_use.state.store(IN_USE);
+  resident.placement.store(RegionPlacement::Resident);
+  list.push(&in_use);
+  list.push(&resident);
+  OwnedBatchHandoff gate;
+  gate.offer();
+  std::vector<EvictTask> owned[6];
+  auto collect = [&](unsigned id) {
+    disable_region_list_fibre_yield_for_current_thread();
+    heap.collect_evict_tasks_from_list(owned[id], list, 35, 64, 0, true,
+        EvacuationEligibility::All, nullptr, 35, nullptr, nullptr);
+    for (auto &task : owned[id]) CHECK(heap.adopt_collected_evict_task(task));
+  };
+  std::thread primary[4];
+  for (unsigned i = 0; i < 4; ++i) primary[i] = std::thread(collect, i);
+  for (auto &t : primary) t.join();
+  CHECK(gate.claim() && !gate.claim());
+  std::barrier held(3);
+  auto help = [&](unsigned id) {
+    collect(id);
+    held.arrive_and_wait();
+    held.arrive_and_wait();
+    CHECK(gate.stop.load(std::memory_order_acquire));
+    for (auto &task : owned[id]) {
+      heap.requeue_evict_task(task);
+      heap.requeue_evict_task(task);  // An already linked task stays unique.
+    }
+  };
+  std::thread first(help, 4), second(help, 5);
+  held.arrive_and_wait();
+  CHECK(gate.close());
+  held.arrive_and_wait();
+  first.join();
+  second.join();
+  std::unordered_set<RegionHead *> all;
+  for (const auto &batch : owned)
+    for (const auto &task : batch) CHECK(all.insert(task.region).second);
+  CHECK(!all.count(&in_use) && !all.count(&resident));
+  CHECK(all.size() == pool.nodes.size());
+  CHECK(owned[4].size() + owned[5].size() == 81);
+  std::vector<EvictTask> next;
+  heap.collect_evict_tasks_from_list(next, list, 35, 128, 0, true,
+      EvacuationEligibility::All, nullptr, 36, nullptr, nullptr);
+  CHECK(next.empty());  // New cursor generation, same timestamp.
+  heap.collect_evict_tasks_from_list(next, list, 36, 128, 0, true,
+      EvacuationEligibility::All, nullptr, 37, nullptr, nullptr);
+  CHECK(next.size() == 81);
+  for (const auto &task : next) CHECK(all.erase(task.region) == 1);
+  CHECK(list.pop() != nullptr && list.pop() != nullptr && list.pop() == nullptr);
+  CHECK(heap.get_free_size() == 0);
+
+  // A stale collector must not debit space. An adopted usable region
+  // returns its free bytes exactly once, even if requeue is retried.
+  RegionHead usable{};
+  init(&usable);
+  usable.state.store(USABLE);
+  usable.unused_offset -= bytes;
+  --usable.used_count;
+  auto &source =
+      heap.usable_region_list[static_cast<size_t>(RegionPlacement::Streaming)][bin];
+  heap.add_free_size(bytes);
+  EvictTask task(&usable, &source, 37);
+  usable.placement_epoch.fetch_add(1);
+  CHECK(!heap.adopt_collected_evict_task(task));
+  CHECK(heap.get_free_size() == bytes);
+  task = EvictTask(&usable, &source, 38);
+  CHECK(heap.adopt_collected_evict_task(task) && heap.get_free_size() == 0);
+  heap.requeue_evict_task(task);
+  heap.requeue_evict_task(task);
+  CHECK(heap.get_free_size() == bytes && source.pop() == &usable);
+  CHECK(source.pop() == nullptr);
+}
+
 int main() {
+  test_owned_batch_handoff();
   test_all_eligibility_is_not_legacy_concurrent();
   test_six_worker_evict_budget_resume_and_zero_guard();
   test_mark_budget_refund_and_next_sweep();

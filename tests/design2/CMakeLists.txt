@@ -1,4 +1,5 @@
 add_executable(test_behavior_group_policy test_behavior_group_policy.cpp)
+target_link_libraries(test_behavior_group_policy PRIVATE Threads::Threads)
 target_compile_options(test_behavior_group_policy PRIVATE -UNDEBUG)
 add_test(NAME design2_behavior_group_policy COMMAND test_behavior_group_policy)
 set_tests_properties(design2_behavior_group_policy PROPERTIES TIMEOUT 30)

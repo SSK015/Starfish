@@ -24,6 +24,7 @@
 
 #include "ft/ec/ec_geometry.hpp"
 #include "ft/policy/behavior_group_policy.hpp"
+#include "profiling/sharded_diagnostic_counter.hpp"
 
 namespace starfish::cache::design2::behavior_group {
 
@@ -175,7 +176,7 @@ class ProtectionProfiles {
       }
       // emplace may have rehashed the table and invalidated source.
       protected_lifetimes_.erase(from);
-      lifetime_moves_.fetch_add(1, std::memory_order_relaxed);
+      lifetime_moves_.fetch_add(1, std::memory_order_release);
     } catch (...) {
       // Profiling allocation failure never affects entry movement.
     }
@@ -216,6 +217,22 @@ class ProtectionProfiles {
     return result;
   }
 
+  // EC uses the source block. Only share its evidence with replication
+  // when the entry names that same Region, including the aggregate key 0.
+  ProtectionPredicates eviction_predicates(
+      std::uint32_t group, std::size_t bytes, std::uintptr_t block_region,
+      std::uintptr_t entry_region, bool rep_slack, bool fine_available,
+      bool &replica_wanted) {
+    const auto source =
+        predicates(group, bytes, block_region, rep_slack, fine_available);
+    const auto replica = !rep_slack || entry_region == block_region
+        ? source
+        : predicates(group, bytes, entry_region, rep_slack, fine_available);
+    replica_wanted = choose_protection(replica).method ==
+                     ProtectionMethod::Replication;
+    return source;
+  }
+
   // Regional predicates are selected only if eligible Regions in the same
   // route class and size bucket currently make different choose_protection()
   // decisions. A zero region requests the unchanged class aggregate.
@@ -225,7 +242,8 @@ class ProtectionProfiles {
                                   bool fine_available = true) {
     if (group >= kGroupCount) return {};
     auto &group_state = groups_[group];
-    refresh_predicates(group_state);
+    const auto now = monotonic_now_ns();
+    refresh_predicates(group_state, now);
     auto aggregate = unpack_predicates(
         group_state.published_predicate_bits.load(std::memory_order_relaxed));
     aggregate.large_object = bytes > 4096;
@@ -233,26 +251,17 @@ class ProtectionProfiles {
     if (region == 0) return aggregate;
 
     const auto bucket = size_bucket(bytes);
-    auto *specific = find_region_state(group, region, bucket);
+    auto *specific = region_state_for(group, region, bucket, false);
     if (specific == nullptr) return aggregate;
 
-    const auto now = monotonic_now_ns();
     refresh_conflicts(group, bucket, now);
-    if (!specific->published_evidence.load(std::memory_order_relaxed))
-      return aggregate;
-
     const auto context = context_index(aggregate.large_object, rep_slack,
-                                      fine_available);
-    std::uint64_t decision_mask = 0;
-    {
-      std::lock_guard<std::mutex> lock(conflict_mutex_);
-      decision_mask =
-          conflict_cache_[bucket_index(group, bucket)].decision_masks[context];
-    }
-    if (std::popcount(decision_mask) <= 1) return aggregate;
+                                       fine_available);
+    const auto refinement =
+        specific->refinement.load(std::memory_order_acquire);
+    if ((refinement & (kFirstContextBit << context)) == 0) return aggregate;
 
-    auto result = unpack_predicates(
-        specific->published_predicate_bits.load(std::memory_order_relaxed));
+    auto result = unpack_predicates(refinement);
     result.large_object = aggregate.large_object;
     result.replication_budget_slack = rep_slack;
     return result;
@@ -265,6 +274,7 @@ class ProtectionProfiles {
       std::lock_guard<std::mutex> lock(state.history_mutex);
       advance_one_window_for_testing(state, now);
     }
+    std::lock_guard<std::mutex> lock(conflict_mutex_);
     {
       std::shared_lock<std::shared_mutex> map_lock(region_map_mutex_);
       for (const auto &item : region_profiles_) {
@@ -273,8 +283,8 @@ class ProtectionProfiles {
         advance_one_window_for_testing(state, now);
       }
     }
-    std::lock_guard<std::mutex> lock(conflict_mutex_);
-    for (auto &cache : conflict_cache_) cache.last_refresh_ns = 0;
+    for (auto &cache : conflict_cache_)
+      cache.last_refresh_ns.store(0, std::memory_order_release);
   }
 
   std::size_t metadata_bytes() const {
@@ -398,13 +408,16 @@ class ProtectionProfiles {
     }
   };
 
+  // Publish evidence and its eight applicable decision contexts in one
+  // word. A reader racing a refresh always sees a complete Region result.
+  static constexpr std::uint32_t kFirstContextBit = 1u << 8;
+
   struct RegionState {
     RegionState(std::uint32_t route_group, std::uintptr_t region_token,
                 std::uint8_t size_bucket, std::uint64_t now)
         : group(route_group), region(region_token), bucket(size_bucket),
           last_snapshot_ns(now) {
       published_snapshot_ns.store(now, std::memory_order_relaxed);
-      last_event_ns.store(now, std::memory_order_relaxed);
       initialized = true;
     }
 
@@ -421,12 +434,12 @@ class ProtectionProfiles {
     std::atomic<std::uint64_t> published_snapshot_ns{0};
     std::atomic<std::uint32_t> published_predicate_bits{0};
     std::atomic<bool> published_evidence{false};
-    std::atomic<std::uint64_t> last_event_ns{0};
+    std::atomic<std::uint32_t> refinement{0};
     bool initialized = false;
   };
 
   struct ConflictCache {
-    std::uint64_t last_refresh_ns = 0;
+    std::atomic<std::uint64_t> last_refresh_ns{0};
     std::array<std::uint64_t, 8> decision_masks{};
   };
 
@@ -437,12 +450,15 @@ class ProtectionProfiles {
     std::uint64_t started_ns = 0;
   };
 
-  struct LocalCacheEntry {
+  // libfibre creates workers with PTHREAD_STACK_MIN. Keep static TLS small
+  // by storing ownership once and comparing the immutable keys in RegionState.
+  struct LocalRegionCache {
     const ProtectionProfiles *owner = nullptr;
     std::uint64_t instance = 0;
-    RegionProfileKey key{};
-    RegionState *state = nullptr;
+    std::array<RegionState *, 32> entries{};
+    RegionProfileKey last_frozen_miss{};
   };
+  static_assert(sizeof(LocalRegionCache) <= 512);
 
   static std::uint64_t next_instance_id() noexcept {
     static std::atomic<std::uint64_t> next{1};
@@ -535,25 +551,44 @@ class ProtectionProfiles {
     return group < kGroupCount ? &groups_[group].counters : nullptr;
   }
 
-  RegionState *find_region_state(std::uint32_t group, std::uintptr_t region,
-                                 std::uint8_t bucket) const noexcept {
-    if (group >= kGroupCount || region == 0) return nullptr;
-    const RegionProfileKey key{group, region, bucket};
-    std::shared_lock<std::shared_mutex> lock(region_map_mutex_);
-    const auto it = region_profiles_.find(key);
-    return it == region_profiles_.end() ? nullptr : it->second.get();
-  }
-
   RegionState *region_state_for(std::uint32_t group, std::uintptr_t region,
-                                std::uint8_t bucket) noexcept {
+                                std::uint8_t bucket, bool create = true) noexcept {
     if (group >= kGroupCount || region == 0) return nullptr;
     const RegionProfileKey key{group, region, bucket};
-    thread_local std::array<LocalCacheEntry, 16> local_cache{};
-    thread_local std::size_t next_local_cache = 0;
-    for (const auto &entry : local_cache) {
-      if (entry.owner == this && entry.instance == instance_id_ &&
-          entry.key == key)
-        return entry.state;
+    // RegionState addresses are stable until this instance is destroyed.
+    // Only a frozen directory can cache a miss. While the directory is
+    // growing, the next event may create a previously missing Region.
+    thread_local LocalRegionCache cache;
+    if (cache.owner != this || cache.instance != instance_id_) {
+      cache.entries.fill(nullptr);
+      cache.last_frozen_miss = {};
+      cache.owner = this;
+      cache.instance = instance_id_;
+    }
+    if (cache.last_frozen_miss == key) {
+      if (create)
+        dropped_region_profiles_.fetch_add(1, std::memory_order_relaxed);
+      return nullptr;
+    }
+    auto &slot = cache.entries[RegionProfileKeyHash{}(key) % cache.entries.size()];
+    if (slot && slot->region == region && slot->group == group &&
+        slot->bucket == bucket)
+      return slot;
+
+    // Once the last slot and its bucket are published, no more insertions
+    // or rehashes are possible. Only the profile contents continue to change.
+    // A miss still contributes to the group counters and falls back to them.
+    if (region_directory_frozen_.load(std::memory_order_acquire)) {
+      const auto &directory = region_profiles_;
+      const auto it = directory.find(key);
+      if (it != directory.end()) {
+        slot = it->second.get();
+        return slot;
+      }
+      cache.last_frozen_miss = key;
+      if (create)
+        dropped_region_profiles_.fetch_add(1, std::memory_order_relaxed);
+      return nullptr;
     }
 
     RegionState *state = nullptr;
@@ -562,7 +597,7 @@ class ProtectionProfiles {
       const auto it = region_profiles_.find(key);
       if (it != region_profiles_.end()) state = it->second.get();
     }
-    if (state == nullptr) {
+    if (state == nullptr && create) {
       try {
         std::unique_lock<std::shared_mutex> lock(region_map_mutex_);
         const auto it = region_profiles_.find(key);
@@ -572,8 +607,16 @@ class ProtectionProfiles {
           auto created = std::make_unique<RegionState>(
               group, region, bucket, monotonic_now_ns());
           state = created.get();
-          region_profiles_.emplace(key, std::move(created));
-          region_buckets_[bucket_index(group, bucket)].push_back(state);
+          const auto added = region_profiles_.emplace(key, std::move(created));
+          try {
+            region_buckets_[bucket_index(group, bucket)].push_back(state);
+          } catch (...) {
+            // No reader can see this new key until both indexes agree.
+            region_profiles_.erase(added.first);
+            throw;
+          }
+          if (region_profiles_.size() == kMaxRegionProfiles)
+            region_directory_frozen_.store(true, std::memory_order_release);
         } else {
           dropped_region_profiles_.fetch_add(1, std::memory_order_relaxed);
         }
@@ -582,10 +625,7 @@ class ProtectionProfiles {
         return nullptr;
       }
     }
-    if (state != nullptr) {
-      auto &slot = local_cache[next_local_cache++ % local_cache.size()];
-      slot = {this, instance_id_, key, state};
-    }
+    if (state != nullptr) slot = state;
     return state;
   }
 
@@ -596,7 +636,6 @@ class ProtectionProfiles {
     if (region == 0) return;
     if (auto *state = region_state_for(group, region, bucket)) {
       update(state->counters);
-      state->last_event_ns.store(monotonic_now_ns(), std::memory_order_relaxed);
     }
   }
 
@@ -621,6 +660,11 @@ class ProtectionProfiles {
   std::optional<ProtectedLifetime> take_protected_lifetime(
       std::uintptr_t address) noexcept {
     if (address == 0) return std::nullopt;
+    // A sampled lifetime can move to an unsampled address. After the
+    // first move, always consult the table, even for an unsampled key.
+    if (!sample_address(address) &&
+        lifetime_moves_.load(std::memory_order_acquire) == 0)
+      return std::nullopt;
     try {
       std::lock_guard<std::mutex> lock(lifetime_mutex_);
       const auto it = protected_lifetimes_.find(address);
@@ -992,8 +1036,7 @@ class ProtectionProfiles {
                                       std::memory_order_release);
   }
 
-  static void refresh_predicates(GroupState &state) noexcept {
-    const auto now = monotonic_now_ns();
+  static void refresh_predicates(GroupState &state, std::uint64_t now) noexcept {
     const auto published =
         state.published_snapshot_ns.load(std::memory_order_relaxed);
     if (now < published || now - published < kProfileWindowNs) return;
@@ -1004,10 +1047,13 @@ class ProtectionProfiles {
   void refresh_conflicts(std::uint32_t group, std::uint8_t bucket,
                          std::uint64_t now) {
     auto &cache = conflict_cache_[bucket_index(group, bucket)];
+    const auto fresh = [&] {
+      const auto last = cache.last_refresh_ns.load(std::memory_order_acquire);
+      return last != 0 && (now <= last || now - last < kProfileWindowNs);
+    };
+    if (fresh()) return;
     std::lock_guard<std::mutex> cache_lock(conflict_mutex_);
-    if (cache.last_refresh_ns != 0 && now >= cache.last_refresh_ns &&
-        now - cache.last_refresh_ns < kProfileWindowNs)
-      return;
+    if (fresh()) return;
 
     std::array<std::uint64_t, 8> decision_masks{};
     {
@@ -1028,11 +1074,24 @@ class ProtectionProfiles {
           decision_masks[context] |= std::uint64_t{1} << decision_key(decision);
         }
       }
+      std::uint32_t contexts = 0;
+      for (std::size_t i = 0; i < decision_masks.size(); ++i)
+        if (std::popcount(decision_masks[i]) > 1)
+          contexts |= kFirstContextBit << i;
+      for (auto *state : region_buckets_[bucket_index(group, bucket)]) {
+        const auto bits = state->published_evidence.load(std::memory_order_relaxed)
+            ? contexts | state->published_predicate_bits.load(std::memory_order_relaxed)
+            : 0u;
+        state->refinement.store(bits, std::memory_order_release);
+      }
     }
     cache.decision_masks = decision_masks;
-    cache.last_refresh_ns = now;
+    cache.last_refresh_ns.store(now, std::memory_order_release);
   }
 
+  // Append-only for this instance. A future erase or reset would require
+  // synchronizing with readers that observed a frozen directory.
+  std::atomic<bool> region_directory_frozen_{false};
   mutable std::shared_mutex region_map_mutex_;
   std::unordered_map<RegionProfileKey, std::unique_ptr<RegionState>,
                      RegionProfileKeyHash>
@@ -1045,7 +1104,7 @@ class ProtectionProfiles {
   mutable std::mutex lifetime_mutex_;
   std::unordered_map<std::uintptr_t, ProtectedLifetime> protected_lifetimes_;
   const std::uint64_t instance_id_;
-  std::atomic<std::uint64_t> dropped_region_profiles_{0};
+  ::starfish::profile::ShardedDiagnosticCounter dropped_region_profiles_{};
   std::atomic<std::uint64_t> dropped_lifetimes_{0};
   std::atomic<std::uint64_t> lifetime_moves_{0};
 };

@@ -395,6 +395,30 @@ inline size_t RegionHead::reclaim_deallocated_blocks(bool force) {
   return reclaimed;
 }
 
+namespace detail {
+
+// The sweep owns the list links, but a block's owner can still change.
+// Warm the local entry only. The callback must reload the token and
+// revalidate it when it reaches the block, just as without this hint.
+class SweepPrefetch {
+  BlockHead *cursor_;
+
+ public:
+  SweepPrefetch(BlockHead *first, unsigned distance) : cursor_(first) {
+    for (unsigned i = 0; i < distance && cursor_; ++i) advance();
+  }
+
+  void advance() {
+    if (!cursor_) return;
+    const auto token = cursor_->obj_meta_data.load(std::memory_order_relaxed);
+    cursor_ = cursor_->next;
+    if (cursor_) __builtin_prefetch(cursor_, 0, 1);
+    if (auto *entry = token.get_entry_ptr()) __builtin_prefetch(entry, 0, 1);
+  }
+};
+
+}  // namespace detail
+
 template <BlockInvoker Fn>
 inline void RegionHead::mark(Fn &&fn) {
   if (pending_allocation_publications.load(std::memory_order_acquire) != 0)
@@ -403,8 +427,10 @@ inline void RegionHead::mark(Fn &&fn) {
   BlockHead *new_active_list = nullptr;
   BlockHead *new_marked_list = marked_list;
   BlockHead *new_free_list = free_list;
+  detail::SweepPrefetch prefetch(active_list, 4);
   for (BlockHead *block = active_list; block;) {
     BlockHead *next_block = block->next;
+    prefetch.advance();
     const auto result = fn(block);
     // Preserve the current owner or the final pending I/O pin.
     if (result == cache::FREE && !block_ready_for_reuse(block, true)) {
@@ -446,8 +472,10 @@ inline void RegionHead::evict(Fn &&fn) {
   BlockHead *new_active_list = active_list;
   BlockHead *new_marked_list = nullptr;
   BlockHead *new_free_list = free_list;
+  detail::SweepPrefetch prefetch(marked_list, 2);
   for (BlockHead *block = marked_list; block;) {
     BlockHead *next_block = block->next;
+    prefetch.advance();
     const auto result = fn(block);
     // Keep deferred blocks visible to the next eviction pass.
     if (result == cache::FREE && !block_ready_for_reuse(block, true)) {

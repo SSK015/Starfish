@@ -134,7 +134,12 @@ inline bool ConcurrentArrayCache::stage_ec_direct_object(
     // sources; the new source is not yet in the builder.
     flush_ec_direct_groups(buffers, client_idx);
   }
-  bool waiting = false, consumed = false;
+  bool waiting = false;
+  auto flush = [&] {
+    buffers.update_cost.reset_scan();
+    return builder.flush();
+  };
+  bool consumed = false;
   size_t progress_passes = 0;
   std::chrono::steady_clock::time_point deadline;
   auto progress = [&] {
@@ -159,7 +164,7 @@ inline bool ConcurrentArrayCache::stage_ec_direct_object(
   while (true) {
     uint64_t address = ::starfish::allocator::remote::InvalidRemoteAddr;
     const auto status =
-        consumed ? builder.flush()
+        consumed ? flush()
                  : builder.add_object(data, size, &address, behavior_group,
                                       recovery_fallback, fine_budget);
     if (allow_no_capacity && !consumed &&
@@ -185,7 +190,7 @@ inline bool ConcurrentArrayCache::stage_ec_direct_object(
         status == ec_batch::EcBatchStatus::kInvalidArgument)
       ERROR("ec_direct: failed to encode/seal borrowed sources");
     if (!consumed) {
-      const auto flushed = builder.flush();
+      const auto flushed = flush();
       if (flushed != ec_batch::EcBatchStatus::kOk &&
           flushed != ec_batch::EcBatchStatus::kPendingQueueFull)
         ERROR("ec_direct: cannot flush blocked group");
@@ -338,6 +343,7 @@ inline void ConcurrentArrayCache::flush_ec_direct_groups(
   }
   buffers.ec_objects_since_post = 0;
   buffers.direct_scan_region = nullptr;
+  buffers.update_cost.reset_scan();
   account_ec_worker_builder(buffers);
 }
 

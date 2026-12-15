@@ -1,4 +1,5 @@
 // CPU-only end-to-end accounting/log wiring; no RDMA endpoint is started.
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstdlib>
@@ -26,7 +27,51 @@ namespace starfish::allocator::remote {
 RemoteGlobalHeap remote_global_heap;
 }
 
+// Each writer frees bytes owned by another shard. A negative per-thread
+// delta is expected, but a torn sum must never escape as a huge allocation.
+static void test_usage_observer() {
+  using starfish::allocator::remote::ShardedRemoteUsage;
+  ShardedRemoteUsage bytes;
+  constexpr size_t count = 6;
+  constexpr uint64_t step = 512;
+  constexpr uint64_t total = 10000 * step;
+  bytes.reset(count);
+  for (size_t ep = 0; ep < count; ++ep) bytes.add(ep, total);
+  std::atomic<bool> go{false};
+  std::atomic<unsigned> finished{0};
+  std::thread writers[3];
+  for (size_t i = 0; i < 3; ++i) {
+    writers[i] = std::thread([&, i] {
+      while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+      for (size_t j = 0; j < total / step; ++j) {
+        bytes.subtract(i, step);
+        bytes.add(i + 3, step);
+      }
+      ++finished;
+    });
+  }
+  go.store(true, std::memory_order_release);
+  do {
+    const auto sample = bytes.snapshot_observer();
+    assert(sample.size() == count);
+    for (size_t i = 0; i < 3; ++i) {
+      assert(sample[i] <= total && sample[i + 3] <= 2 * total);
+      const auto pair = sample[i] + sample[i + 3];
+      assert(pair == 2 * total || pair == 2 * total - step);
+    }
+  } while (finished.load() < 3);
+  for (auto &t : writers) t.join();
+  const auto last = bytes.snapshot_observer();
+  assert(last == bytes.snapshot());
+  for (size_t i = 0; i < count; ++i)
+    assert(last[i] == (i < 3 ? 0 : 2 * total));
+  bytes.reset(1);
+  bytes.add(0, step);
+  assert(bytes.snapshot_observer() == std::vector<uint64_t>{step});
+}
+
 int main() {
+  test_usage_observer();
   auto &c = starfish::test_config;
   c.server_count = 6;
   c.server_buffer_size = 4ull * 1024 * 1024;

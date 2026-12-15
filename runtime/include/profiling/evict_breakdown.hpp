@@ -42,6 +42,9 @@ enum class Stage : uint8_t {
   RmwSubmit,
   RmwEncode,
   RmwCommit,
+  ProtectionPolicy,
+  ReplicaWrite,
+  IncrementalUpdate,
   Count
 };
 inline constexpr size_t StageCount = static_cast<size_t>(Stage::Count);
@@ -50,7 +53,8 @@ inline constexpr const char *Names[StageCount] = {
     "group_allocate", "copy_pad",      "encode",      "seal_queue",
     "send_prepare",   "post_send",     "cq_process",  "backpressure_yield",
     "gc_publish",     "rmw_control",   "rmw_prepare", "rmw_collect",
-    "rmw_submit",     "rmw_encode",    "rmw_commit"};
+    "rmw_submit",     "rmw_encode",    "rmw_commit",    "protection_policy",
+    "replica_write",  "incremental_update"};
 inline constexpr size_t MaxWorkers = 16;
 inline constexpr size_t MaxRounds = 8192;
 inline std::atomic<uint64_t> work_begin{0}, work_end{0};
@@ -150,6 +154,15 @@ inline void end_window(uint64_t now) {
 }
 inline Round *open_round(uint64_t now, size_t count) {
   if (!enabled()) return nullptr;
+  // Loading can run for many more rounds than the entire Work window.
+  // The sequential master has joined the preceding round. Recycle it until
+  // Work starts, retaining the one that may straddle the start boundary.
+  // Never rewind from begin_window(): another thread may still own a round.
+  if (work_begin.load(std::memory_order_acquire) == 0 && rounds != 0) {
+    history[0] = {};
+    rounds = 0;
+  }
+  if (work_end.load(std::memory_order_acquire) != 0) return nullptr;
   if (!history || rounds == MaxRounds || count > MaxWorkers || count == 0) {
     ++dropped;
     return nullptr;

@@ -361,9 +361,10 @@ retry:
           entry->set_simple_heat_hot(
               ::starfish::simple_region_heat::is_hot(behavior_group));
         }
+        bool prefer_replica = false;
         const auto protection = ec_batch_candidate
             ? choose_eviction_ec(buffer_set, block, obj.size, behavior_group,
-                                 !recipe_protection)
+                                 *entry, prefer_replica, !recipe_protection)
             : std::nullopt;
         const bool uses_split = protection
             ? protection->object_layout ==
@@ -403,9 +404,7 @@ retry:
           ASSERT(entry->cas_state_strong(lock_state, unlocked));
           return BUSY;
         }
-        const bool replica_wanted = protection && !recipe_protection &&
-            wants_temporary_replica(
-                behavior_group, obj.size, profile_region_for_entry(*entry));
+        const bool replica_wanted = prefer_replica && !recipe_protection;
         const bool replica_only_source =
             replica_wanted && !direct_source && !split_direct_source &&
             ::starfish::allocator::try_borrow_ec_write_source(block, true);
@@ -553,9 +552,11 @@ retry:
            ec_remote_is_split(entry->remote_addr(), obj.size)) &&
           reuse_ec_recovery_endpoint_is_dead(entry->remote_addr(), obj.size);
       if (old_state.dirty || repair_split_backup) {
+        bool replica_wanted = false;
         const auto protection =
             inclusive_ft_config.is_ec_batch_mode() && !recomputable
-                ? choose_eviction_ec(buffer_set, block, obj.size, behavior_group)
+                ? choose_eviction_ec(buffer_set, block, obj.size, behavior_group,
+                                     *entry, replica_wanted)
                 : std::nullopt;
         const bool uses_split = protection
             ? protection->object_layout ==
@@ -595,9 +596,6 @@ retry:
           remote_allocator.deallocate(remote_addr);
           remote_addr = FarObjectEntry::RemoteAddrInvalid48;
         }
-        const bool replica_wanted =
-            protection && wants_temporary_replica(
-                behavior_group, obj.size, profile_region_for_entry(*entry));
         const bool replica_only_source =
             replica_wanted && !split_direct_source &&
             ::starfish::allocator::try_borrow_ec_write_source(block, true);
