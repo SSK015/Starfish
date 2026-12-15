@@ -3,12 +3,31 @@
 
 namespace starfish::cache {
 
+inline bool replica_write_blocks_entry_move(const FarObjectEntry &entry,
+                                             EntryStateBits state) {
+  if (!::starfish::get_config().temporary_replication_enabled() ||
+      (state.state != LOCAL && state.state != MARKED &&
+       state.state != EVICTING))
+    return false;
+  const auto *local =
+      static_cast<const ::starfish::allocator::BlockHead *>(entry.local_addr());
+  return local != nullptr &&
+         ::starfish::allocator::temporary_replica_write_active(local - 1);
+}
+
 template <typename T, typename Impl>
 inline void UniqueFarPtrBase<T, Impl>::move(FarObjectEntry *other) {
   auto *cache = Cache::get_default();
   EntryStateBits state = other->load_state();
 retry:
   if (::starfish::get_config().exclusive_cache && state.invalid) {
+    state = other->load_state();
+    goto retry;
+  }
+  if (replica_write_blocks_entry_move(*other, state)) {
+    // The posting fibre still owns the source and will publish its backing
+    // before releasing the borrow. Leave the entry in place until then.
+    uthread::yield();
     state = other->load_state();
     goto retry;
   }
@@ -87,6 +106,10 @@ retry:
   EntryStateBits prev_state = entry.load_state(std::memory_order::relaxed);
   // Completion and placement updates own the reservation flags while invalid.
   if (::starfish::get_config().exclusive_cache && prev_state.invalid) {
+    goto retry;
+  }
+  if (replica_write_blocks_entry_move(entry, prev_state)) {
+    uthread::yield();
     goto retry;
   }
   EntryStateBits busy_state = {

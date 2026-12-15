@@ -1,5 +1,6 @@
 #define STARFISH_REBUILD_TEST_HOOK 1
 #include "ft/ec/small_object_stripe.hpp"
+#include "ft/ec/ec_batch_write.hpp"
 #include <cassert>
 #include <iostream>
 
@@ -25,6 +26,16 @@ int main(int argc, char **) {
   cfg.ft_standby_endpoint = 7;
   cfg.ft_background_rebuild = true;
   auto &heap = starfish::allocator::remote::remote_global_heap;
+  if (argc == 3) {
+    cfg.ft_background_rebuild_failures = 2;
+    heap.register_remote(cfg.remote_total);
+    for (unsigned e = 0; e < 8; ++e)
+      assert(heap.endpoint_is_eligible_for_allocation(e) == (e < 6));
+    assert(heap.mark_endpoint_dead(0));
+    for (unsigned e = 0; e < 8; ++e)
+      assert(heap.endpoint_is_eligible_for_allocation(e) == (e != 0));
+    return 0;
+  }
   heap.register_remote(cfg.remote_total);
   M m;
   m.init(cfg.remote_total, starfish::cache::SmallObjectStripeShardSize);
@@ -44,12 +55,29 @@ int main(int argc, char **) {
     std::cout << "creation/failure interleaving gate passed\n";
     return 0;
   }
+  namespace ec = starfish::cache::ec_batch;
+  auto bank = std::make_unique<ec::EcBatchTokenTable>();
+  auto write = [&](const M::SlotGroupHandle &g, unsigned good) {
+    ec::EcGroupSendRecord record{};
+    record.group = g;
+    uint64_t id = 0;
+    ec::EcBatchToken *token = nullptr;
+    assert(!cfg.ft_incremental_update);
+    assert(bank->acquire(record, &id, &token));
+    for (uint8_t i = 0; i < 6; ++i) {
+      auto *done = ec::complete_group_segment(*bank, m, id, i, i < good);
+      assert(done == (i == 5 ? token : nullptr));
+      assert(!ec::complete_group_segment(*bank, m, id, i, true));
+    }
+    assert(token->recoverable() == (good >= 4));
+    assert(bank->release(id));
+  };
   auto seal = [&](M::SlotGroupHandle &g, uint8_t mask, bool durable) {
     uint32_t sizes[4]{};
     for (unsigned s = 0; s < 4; ++s)
       if (mask & (1u << s)) sizes[s] = g.slot_size;
     assert(m.seal_slot_group(g.id, mask, sizes, 11));
-    if (durable) m.mark_slot_group_durable(g.id);
+    if (durable) write(g, 6);
   };
   M::SlotGroupHandle a, b, other, parity;
   assert(m.allocate_slot_group(128 << 10, &a));
@@ -73,6 +101,10 @@ int main(int argc, char **) {
   // publish data. It must not disappear from the repair obligation.
   assert(m.background_rebuild_view(empty_initial.id.stripe_id, failed, &v) ==
          S::Busy);
+  seal(empty_initial, 1, false);
+  write(empty_initial, 3);
+  assert(m.background_rebuild_view(empty_initial.id.stripe_id, failed, &v) ==
+         S::Busy);
   assert(m.mark_dead_group(empty_initial.id));
   assert(m.background_rebuild_view(empty_initial.id.stripe_id, failed, &v) ==
          S::Skip);
@@ -94,7 +126,7 @@ int main(int argc, char **) {
   assert(m.background_rebuild_view(b.id.stripe_id, failed, &v) == S::Busy);
   seal(b, 1, false);
   assert(m.background_rebuild_view(b.id.stripe_id, failed, &v) == S::Busy);
-  m.mark_slot_group_durable(b.id);
+  write(b, 4);
   assert(m.background_rebuild_view(a.id.stripe_id, failed, &v) == S::Ready);
   assert(v.live_groups == 2 && v.live_objects == 3 &&
          v.live_slot_ids.size() == 2);

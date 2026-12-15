@@ -337,10 +337,7 @@ inline bool ConcurrentArrayCache::check_fetch(FarObjectEntry *entry,
     return entry->is_local();
   }
   const uint64_t current_remote = entry->remote_addr();
-  const size_t endpoint_idx =
-      current_remote == FarObjectEntry::RemoteAddrInvalid48
-          ? 0
-          : ::starfish::get_config().map_remote_addr(current_remote).first;
+  const size_t endpoint_idx = fetch_poll_endpoint(current_remote);
   // EC read-side recovery (ft_method=ec_batch): the poll below only reaps the
   // endpoint of the object's own segment, and that may be the endpoint that
   // is gone.  Re-post the entry once as a degraded read of its slot group and
@@ -397,10 +394,7 @@ inline FarObjectEntry *ConcurrentArrayCache::fetch_wait_until_local(
         qp_idx = current_client->get_qp_idx();
       }
       const auto current_remote = entry->remote_addr();
-      if (current_remote != FarObjectEntry::RemoteAddrInvalid48) {
-        endpoint_idx =
-            ::starfish::get_config().map_remote_addr(current_remote).first;
-      }
+      endpoint_idx = fetch_poll_endpoint(current_remote);
       if (recompute_recipe_assist_wait(entry, qp_idx, client_idx, scope)) {
         continue;
       }
@@ -443,10 +437,7 @@ inline void *ConcurrentArrayCache::prepare_recipe_mutable_accessor(
     auto *client = rdma::get_client(client_idx);
     const size_t qp_idx = client != nullptr ? client->get_qp_idx() : 0;
     const uint64_t remote_addr = entry->remote_addr();
-    const size_t endpoint_idx =
-        remote_addr == FarObjectEntry::RemoteAddrInvalid48
-            ? 0
-            : ::starfish::get_config().map_remote_addr(remote_addr).first;
+    const size_t endpoint_idx = fetch_poll_endpoint(remote_addr);
     entry = fetch_wait_until_local(entry, local_addr, qp_idx, client_idx,
                                    endpoint_idx);
     local_addr = entry->local_addr();
@@ -487,10 +478,7 @@ inline void *ConcurrentArrayCache::fetch_with_miss_handler(
     auto *client = rdma::get_client(client_idx);
     size_t qp_idx = client->get_qp_idx();
     const uint64_t remote_addr = entry->remote_addr();
-    const size_t endpoint_idx =
-        remote_addr == FarObjectEntry::RemoteAddrInvalid48
-            ? 0
-            : ::starfish::get_config().map_remote_addr(remote_addr).first;
+    const size_t endpoint_idx = fetch_poll_endpoint(remote_addr);
     handler(entry, ddl);
     entry = fetch_wait_until_local(entry, wait_local_addr, qp_idx, client_idx,
                                    endpoint_idx, &scope);
@@ -567,10 +555,7 @@ inline void *ConcurrentArrayCache::fetch_lite_no_profile(
     auto *client = rdma::get_client(client_idx);
     size_t qp_idx = client->get_qp_idx();
     const uint64_t remote_addr = entry->remote_addr();
-    const size_t endpoint_idx =
-        remote_addr == FarObjectEntry::RemoteAddrInvalid48
-            ? 0
-            : ::starfish::get_config().map_remote_addr(remote_addr).first;
+    const size_t endpoint_idx = fetch_poll_endpoint(remote_addr);
 
     handler(entry, ddl);
     entry = fetch_wait_until_local(entry, wait_local_addr, qp_idx, client_idx,
@@ -605,10 +590,7 @@ inline void *ConcurrentArrayCache::fetch_lite_slow_path(
     auto *client = rdma::get_client(client_idx);
     size_t qp_idx = client->get_qp_idx();
     const uint64_t remote_addr = entry->remote_addr();
-    const size_t endpoint_idx =
-        remote_addr == FarObjectEntry::RemoteAddrInvalid48
-            ? 0
-            : ::starfish::get_config().map_remote_addr(remote_addr).first;
+    const size_t endpoint_idx = fetch_poll_endpoint(remote_addr);
 
     handler(entry, ddl);
     entry = fetch_wait_until_local(entry, wait_local_addr, qp_idx, client_idx,

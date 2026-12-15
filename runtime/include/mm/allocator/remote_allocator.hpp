@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 
@@ -7,6 +8,8 @@
 
 #include "ft/ec/small_object_stripe.hpp"
 #include "ft/ec/ec_space_reporter.hpp"
+#include "ft/replication/replica_slots.hpp"
+#include "ft/replication/temporary_replica.hpp"
 #include "lib/debug.hpp"
 #define REMOTE_REGION_ALLOCATOR
 
@@ -31,6 +34,9 @@ class RemoteAllocator {
   // plain remote_thread_heap path and no stripe code executes.
   SmallObjectStripeManager small_object_stripes;
   std::unique_ptr<EcSpaceReporter> ec_space_reporter_;
+  design2::temporary_replica::SlotPool replica_slots_;
+  design2::temporary_replica::Directory temporary_replicas_;
+  bool temporary_replication_enabled_ = false;
 
   // Cached fault-tolerance state.  The configuration is frozen before the
   // cache is constructed, so these are constant for the process lifetime.
@@ -65,6 +71,15 @@ class RemoteAllocator {
           << std::endl;
       prepare_ec_rmw_timing(std::max<size_t>(1, config.evacuate_thread_cnt));
     }
+    temporary_replication_enabled_ = config.temporary_replication_enabled();
+    if (temporary_replication_enabled_ &&
+        !temporary_replicas_.initialize(
+            config.ft_replica_memory_budget_bytes,
+            config.ft_replica_bandwidth_budget_bytes_per_sec,
+            std::chrono::seconds(1)))
+      ERROR("invalid temporary replica budget");
+    if (temporary_replication_enabled_)
+      replica_slots_.set_capacity(config.ft_replica_memory_budget_bytes);
     ft_enabled_ = config.ft_enabled();
     if (ft_enabled_) {
       if (config.ft_small_stripe_shard_size_bytes !=
@@ -101,6 +116,7 @@ class RemoteAllocator {
   }
 
   ~RemoteAllocator() {
+    temporary_replicas_.clear();
     // Cache quiescence joins the repair fibre before member destruction;
     // all readers/writers are gone before physical redirect targets free.
     if (::starfish::get_config().ft_background_rebuild)
@@ -140,7 +156,19 @@ class RemoteAllocator {
     return addr;
   }
 
+  bool is_temporary_replica_alias(uint64_t addr) const {
+    return temporary_replication_enabled_ &&
+           design2::temporary_replica::Directory::is_alias_address(addr);
+  }
+
+  auto &replica_slots() { return replica_slots_; }
+  auto &temporary_replicas() { return temporary_replicas_; }
+
   void deallocate(uint64_t addr) {
+    if (is_temporary_replica_alias(addr)) {
+      temporary_replicas_.erase(addr);
+      return;
+    }
     if (ft_enabled_ && small_object_stripes.owns(addr)) {
       deallocate_small_object(addr);
       return;
@@ -227,7 +255,9 @@ class RemoteAllocator {
     bin_addrs.reserve(addrs.size());
     std::vector<uint64_t> stripe_addrs;
     for (uint64_t addr : addrs) {
-      if (small_object_stripes.owns(addr)) {
+      if (is_temporary_replica_alias(addr)) {
+        temporary_replicas_.erase(addr);
+      } else if (small_object_stripes.owns(addr)) {
         stripe_addrs.push_back(addr);
       } else {
         bin_addrs.push_back(addr);

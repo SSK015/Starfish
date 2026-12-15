@@ -608,6 +608,23 @@ class ConcurrentArrayCache {
   std::atomic<int> background_rebuild_failed_endpoint_{-1};
   std::atomic<uint64_t> background_rebuild_redirected_reads_{0};
   ec_background::SharedState background_rebuild_state_;
+  std::unique_ptr<UThread> temporary_replica_converter_;
+  std::atomic<bool> stop_temporary_replica_converter_{false};
+  void start_temporary_replica_conversion();
+  void stop_temporary_replica_conversion();
+  void convert_temporary_replicas();
+  bool wants_temporary_replica(uint32_t group, size_t size);
+  bool stage_temporary_replica(void *local_addr, size_t size,
+                               FarObjectEntry *entry, uint32_t group);
+  void read_temporary_replica(far_obj_t obj, size_t client_idx, void *local_addr,
+                              uint64_t alias);
+  bool temporary_replica_io(bool write, uint64_t address, void *buffer,
+                            size_t bytes, size_t client_idx, uint32_t lkey = 0);
+  bool handle_temporary_replica_complete(const ibv_wc &wc);
+  bool temporary_replica_has_failed_backing(uint64_t alias);
+  static size_t fetch_poll_endpoint(uint64_t remote_addr);
+  bool read_converted_replica(uint64_t address, void *buffer, size_t bytes,
+                              size_t client_idx);
   void start_background_rebuild();
   void stop_background_rebuild();
   void background_rebuild_work();
@@ -4148,6 +4165,10 @@ class ConcurrentArrayCache {
         ::starfish::allocator::begin_normal_read_recovery(block);
         return;
       }
+      if (remote_allocator.is_temporary_replica_alias(remote_addr)) {
+        read_temporary_replica(obj, client_idx, local_addr, remote_addr);
+        return;
+      }
       if (config.is_ec_batch_mode() && !entry.is_recomputable() &&
           ec_remote_is_split(remote_addr, obj.size)) {
         // A large object's remote address anchors data fragment 0;
@@ -5255,6 +5276,7 @@ class ConcurrentArrayCache {
           evict_fn, this, std::string("evacuation master"));
     }
     start_background_rebuild();
+    start_temporary_replica_conversion();
     ::starfish::allocator::global_heap.set_on_memory_low(
         [this] { uthread::notify_all(&eviction_cond, &eviction_mutex); });
     if (full_population_frequency_stats_enabled()) {
@@ -5393,6 +5415,7 @@ class ConcurrentArrayCache {
 
   void quiesce_background_evacuation() {
     ec_batch_diag_step("quiesce_background_evacuation_begin");
+    stop_temporary_replica_conversion();
     stop_background_rebuild();
     // ft_method=ec_batch: one bounded drain of the write round *before* the
     // workers stop, so every group that is still observable gets its real
@@ -6063,11 +6086,13 @@ class ConcurrentArrayCache {
                      size_t, uint32_t, bool region_walk = true);
   bool stage_ec_batch_object(EvictBufferSet &buffers, void *local_addr,
                              size_t size, FarObjectEntry *entry,
-                             uint32_t behavior_group = 0,
-                             bool direct_split_write = false,
-                             bool force_fresh_ec = false,
+                             uint32_t behavior_group,
+                             bool direct_split_write,
+                             bool force_fresh_ec,
                              std::optional<design2::behavior_group::ProtectionDecision>
-                                 protection = std::nullopt);
+                                 protection,
+                             bool attempt_replication,
+                             bool replica_only_source);
   static bool ec_batch_uses_split(size_t size) {
     // A permissive cutoff (e.g. legacy 8192) must not send >4 KiB objects
     // into the fixed-size small-object staging buffers.
@@ -6136,6 +6161,8 @@ class ConcurrentArrayCache {
     }
     // Flat recomputable objects may also be large. Their remote address
     // describes a whole ordinary object, not a split group's data-0 shard.
+    if (remote_allocator.is_temporary_replica_alias(remote_addr))
+      return temporary_replica_has_failed_backing(remote_addr);
     return ec_backup_policy::backup_endpoint_is_dead(
         remote_allocator.small_object_stripe_manager(), remote_addr,
         ec_remote_is_split(remote_addr, object_size),
@@ -6467,5 +6494,6 @@ class ConcurrentArrayCache {
 #include "ft/recovery/ec_read_recovery.ipp"
 #include "ft/recovery/ec_background_rebuild.ipp"
 #include "ft/recovery/ec_background_rebuild_dual.ipp"
+#include "ft/replication/temporary_replica_path.ipp"
 #include "ft/recompute/recompute_recipe_path.ipp"
 #include "mm/cache/common/common_path.ipp"

@@ -1121,6 +1121,11 @@ inline bool ConcurrentArrayCache::ec_recovery_assist_wait(
   if (config.server_count <= 1) return false;
   const uint64_t remote_addr = entry->remote_addr();
   if (remote_addr == FarObjectEntry::RemoteAddrInvalid48) return false;
+  if (remote_allocator.is_temporary_replica_alias(remote_addr)) {
+    // The posting fibre owns this READ and polls all of its endpoint CQEs.
+    uthread::yield();
+    return true;
+  }
   const size_t endpoint_idx = config.map_remote_addr(remote_addr).first;
   if (entry->is_recomputable()) {
     if (ec_recovery_endpoint_is_dead(endpoint_idx)) {

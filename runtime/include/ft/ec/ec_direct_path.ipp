@@ -71,7 +71,8 @@ ConcurrentArrayCache::persistent_evict_buffers(size_t owner) {
 // accesses already have dirty=1 and never reach it. Rescue is kept clean until
 // all six DMA operations finish; read-only rescue remains entirely nonblocking.
 inline void ConcurrentArrayCache::wait_ec_write_source(FarObjectEntry &entry) {
-  if (!ec_direct_bank_) return;
+  if (!ec_direct_bank_ && !::starfish::get_config().temporary_replication_enabled())
+    return;
   const auto initial = entry.load_state(std::memory_order_acquire);
   if (initial.state != LOCAL && initial.state != MARKED &&
       initial.state != EVICTING)
@@ -341,7 +342,9 @@ inline void ConcurrentArrayCache::complete_ec_direct_write(uint64_t token,
                                                            uint8_t segment,
                                                            bool success) {
   ec_diag_complete_cqes_.fetch_add(1, std::memory_order_relaxed);
-  auto *entry = ec_direct_bank_->complete_segment(token, segment, success);
+  auto *entry = ec_batch::complete_group_segment(
+          *ec_direct_bank_, remote_allocator.small_object_stripe_manager(),
+          token, segment, success);
   if (!entry) {
     ec_diag_complete_not_last_.fetch_add(1, std::memory_order_relaxed);
     return;
@@ -369,9 +372,6 @@ inline void ConcurrentArrayCache::complete_ec_direct_write(uint64_t token,
               << " failed_mask=" << static_cast<unsigned>(entry->failed)
               << std::endl;
   ec_diag_complete_last_.fetch_add(1, std::memory_order_relaxed);
-  if (::starfish::get_config().ft_incremental_update)
-    remote_allocator.small_object_stripe_manager().mark_slot_group_durable(
-        entry->record.group.id);
   for (size_t i = 0; i < 4; ++i) {
     if (auto *object = const_cast<void *>(entry->record.objects[i])) {
       auto *block = static_cast<::starfish::allocator::BlockHead *>(object) - 1;

@@ -705,6 +705,7 @@ retry:
 }
 
 inline void ConcurrentArrayCache::handle_work_complete(const ibv_wc &wc) {
+  if (handle_temporary_replica_complete(wc)) [[unlikely]] return;
   if (ec_background::is_wr_id(wc.wr_id)) [[unlikely]] {
     if (!handle_background_rebuild_complete(wc))
       ERROR("ec_background_rebuild: unowned completion");

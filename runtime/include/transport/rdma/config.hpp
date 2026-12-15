@@ -5,6 +5,7 @@
 
 #include <infiniband/verbs.h>
 
+#include <arpa/inet.h>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -56,6 +57,36 @@ inline bool read_config_value(std::istream &input, uint8_t &value) {
   }
   value = static_cast<uint8_t>(parsed);
   return true;
+}
+
+
+inline bool read_config_value(std::istream &input,
+                              std::vector<size_t> &value) {
+  std::string token;
+  if (!(input >> token)) return false;
+  value.clear();
+  if (token == "-" || token == "none") return true;
+  size_t begin = 0;
+  while (begin < token.size()) {
+    const size_t comma = token.find(',', begin);
+    const size_t end = comma == std::string::npos ? token.size() : comma;
+    if (end == begin) {
+      input.setstate(std::ios::failbit);
+      return false;
+    }
+    size_t parsed = 0;
+    const auto result =
+        std::from_chars(token.data() + begin, token.data() + end, parsed, 10);
+    if (result.ec != std::errc{} || result.ptr != token.data() + end) {
+      input.setstate(std::ios::failbit);
+      return false;
+    }
+    value.push_back(parsed);
+    if (comma == std::string::npos) return true;
+    begin = comma + 1;
+  }
+  input.setstate(std::ios::failbit);
+  return false;
 }
 
 }  // namespace detail
@@ -189,11 +220,31 @@ struct Configure {
     // Only do this once to avoid repeated division if called multiple times
     // Align server_buffer_size to RegionSize (512KB)
     const size_t RegionSize = 512 * 1024;
+    if (server_buffer_size >
+        std::numeric_limits<size_t>::max() - (RegionSize - 1)) {
+      config_error("server_buffer_size overflows while aligning to RegionSize");
+    }
     server_buffer_size =
         (server_buffer_size + RegionSize - 1) / RegionSize * RegionSize;
 
+    constexpr uint64_t kRemoteSpanLimit = uint64_t{1} << 47;
+    const uint64_t per_server_bytes =
+        static_cast<uint64_t>(server_buffer_size);
+    const uint64_t span_servers =
+        server_count > 0 ? static_cast<uint64_t>(server_count) : 1;
+    if (temporary_replication_configured() &&
+        (per_server_bytes >= kRemoteSpanLimit ||
+         (per_server_bytes != 0 &&
+          span_servers > (kRemoteSpanLimit - 1) / per_server_bytes))) {
+      config_error("temporary replication requires remote span < 2^47 bytes");
+    }
     if (server_count > 0) {
-      remote_total = server_buffer_size * server_count;
+      const size_t endpoint_count = static_cast<size_t>(server_count);
+      if (server_buffer_size >
+          std::numeric_limits<size_t>::max() / endpoint_count) {
+        config_error("remote_total overflows size_t");
+      }
+      remote_total = server_buffer_size * endpoint_count;
     } else {
       remote_total = server_buffer_size;
     }
@@ -294,6 +345,65 @@ struct Configure {
     std::exit(2);
   }
 
+  void validate_temporary_replication_config() const {
+    if (!temporary_replication_configured()) return;
+    if (!temporary_replication_enabled()) {
+      config_error(
+          "temporary replication requires both replica memory and bandwidth budgets");
+    }
+    if (!behavior_group || ft_incremental_update || ft_incremental_one_sided) {
+      config_error(
+          "temporary replication requires behavior_group=1 and immutable EC");
+    }
+    if (server_count < 1 ||
+        ft_replica_failure_domains.size() !=
+            static_cast<size_t>(server_count)) {
+      config_error(
+          "ft_replica_failure_domains must map every configured endpoint");
+    }
+    for (size_t i = 0; i < ft_replica_failure_domains.size(); ++i) {
+      for (size_t j = 0; j < i; ++j) {
+        if (ft_replica_failure_domains[i] ==
+            ft_replica_failure_domains[j]) {
+          config_error(
+              "ft_replica_failure_domains must contain unique domain IDs");
+        }
+      }
+    }
+
+    const size_t endpoint_count = static_cast<size_t>(server_count);
+    const size_t standby_count = ft_standby_endpoint >= 0 ? 1 : 0;
+    if (endpoint_count < standby_count ||
+        endpoint_count - standby_count < ft_ec_batch_endpoint_count) {
+      config_error(
+          "temporary replication requires at least six active failure domains");
+    }
+    if (server_addr_list.size() != endpoint_count) {
+      config_error(
+          "temporary replication requires explicit per-endpoint failure-domain mapping");
+    }
+    // The explicit map is authoritative for hostnames; duplicate IPv4
+    // literals can never be assigned separate failure domains.
+    for (size_t i = 0; i < server_addr_list.size(); ++i) {
+      in_addr ipv4_i{};
+      const bool is_ipv4_i =
+          inet_pton(AF_INET, server_addr_list[i].c_str(), &ipv4_i) == 1;
+      for (size_t j = 0; j < i; ++j) {
+        if (server_addr_list[i] == server_addr_list[j]) {
+          config_error(
+              "duplicate server address cannot be a separate failure domain");
+        }
+        if (!is_ipv4_i) continue;
+        in_addr ipv4_j{};
+        if (inet_pton(AF_INET, server_addr_list[j].c_str(), &ipv4_j) == 1 &&
+            ipv4_i.s_addr == ipv4_j.s_addr) {
+          config_error(
+              "duplicate server IPv4 address cannot be a separate failure domain");
+        }
+      }
+    }
+  }
+
   bool ft_enabled() const {
     return behavior_group || ft_method_type != FT_NONE;
   }
@@ -304,6 +414,17 @@ struct Configure {
   // sponge) keep their behaviour unchanged.
   bool is_ec_batch_mode() const {
     return behavior_group || ft_method_type == FT_EC_BATCH;
+  }
+
+  bool temporary_replication_enabled() const {
+    return ft_replica_memory_budget_bytes != 0 &&
+           ft_replica_bandwidth_budget_bytes_per_sec != 0;
+  }
+
+  bool temporary_replication_configured() const {
+    return ft_replica_memory_budget_bytes != 0 ||
+           ft_replica_bandwidth_budget_bytes_per_sec != 0 ||
+           !ft_replica_failure_domains.empty();
   }
   bool supports_partition_recipes() const {
     return exclusive_cache && is_ec_batch_mode();
@@ -578,6 +699,8 @@ struct Configure {
       }
     }
 
+    validate_temporary_replication_config();
+
     // Validate remote_total
     if (remote_total == 0) {
       std::cerr << "Error: remote_total not computed" << std::endl;
@@ -608,6 +731,19 @@ struct Configure {
               << " dead_slot_only=1" << std::endl;
     std::cout << "ft_incremental_one_sided: " << ft_incremental_one_sided
               << " worker_private=1" << std::endl;
+    if (temporary_replication_enabled()) {
+      std::cout << "temporary_replication: "
+                << temporary_replication_enabled()
+                << " memory_budget_bytes=" << ft_replica_memory_budget_bytes
+                << " bandwidth_budget_bytes_per_sec="
+                << ft_replica_bandwidth_budget_bytes_per_sec
+                << " failure_domains=";
+      for (size_t i = 0; i < ft_replica_failure_domains.size(); ++i) {
+        if (i != 0) std::cout << ',';
+        std::cout << ft_replica_failure_domains[i];
+      }
+      std::cout << std::endl;
+    }
   }
 
   // Fast mapping self-check for verification

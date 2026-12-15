@@ -19,6 +19,7 @@ set(RECOVERY_CPU_TESTS
     evict_breakdown
     ec_space_accounting
     ec_range_capacity_competition
+    temporary_replica_slots
     ec_space_reporting
     ec_read_context
     ec_read_four_read
@@ -30,7 +31,8 @@ set(RECOVERY_CPU_TESTS
     entry_frequency_oom
     recovery_stats_wordcount
     recomputable_entry
-    recompute_recipe)
+    recompute_recipe
+    evict_retry_lock)
 
 foreach(test_name IN LISTS RECOVERY_CPU_TESTS)
     add_executable(test_${test_name} ${test_name}.cpp)
@@ -81,3 +83,5 @@ set_tests_properties(recovery_ordinal_table PROPERTIES TIMEOUT 30)
 add_executable(paper_object_recovery paper_object_fixture.cpp)
 target_compile_options(paper_object_recovery PRIVATE -UNDEBUG)
 target_link_libraries(paper_object_recovery PRIVATE ${COMMON_LIBS})
+add_test(NAME recovery_dual_spare_placement
+         COMMAND test_background_rebuild_manager dual placement)

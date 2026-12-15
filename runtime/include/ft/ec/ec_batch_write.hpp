@@ -157,6 +157,19 @@ struct alignas(64) EcBatchToken {
   }
 };
 
+// Only the last CQE owns the record. Publish before dropping any source
+// pins: background repair also depends on durability in non-update runs.
+// A terminal but undecodable write is returned to the caller for fail-stop.
+template <class TokenBank>
+inline auto complete_group_segment(TokenBank &bank,
+                                   SmallObjectStripeManager &manager,
+                                   uint64_t id, uint8_t segment, bool ok) {
+  auto *last = bank.complete_segment(id, segment, ok);
+  if (last && last->recoverable())
+    manager.mark_slot_group_durable(last->record.group.id);
+  return last;
+}
+
 // Bounded table of group tokens.  No allocation or global mutex is used on the
 // hot path: each owner claims a bit in its private free bitmap, while the six
 // CQEs of one group update one slot's atomic completion state concurrently.

@@ -1,5 +1,6 @@
 #pragma once
 #include "mm/cache/concurrent_cache.hpp"
+#include "mm/evacuator/evict_retry_lock.hpp"
 
 namespace starfish::cache {
 
@@ -135,9 +136,15 @@ inline EntryState ConcurrentArrayCache::try_evict(
   }
   uint32_t retry_count = 0;
 retry:
-  if (++retry_count > 4096) {
-    // Keep progress under extreme contention; retry in next cycle.
-    return BUSY;
+  if (try_evict_detail::retry_limit_reached(++retry_count)) {
+    // Keep progress under extreme contention; retry in next cycle. Recipe
+    // protection owns invalid before entry; do not strand that move-lock.
+    FarObjectEntry *locked_entry = nullptr;
+    if (entry_lock_held) {
+      ASSERT(!expected_obj.is_null());
+      locked_entry = &get_entry_of(expected_obj);
+    }
+    return try_evict_detail::retry_limit_exit(locked_entry, entry_lock_held);
   }
   if ((retry_count & 63u) == 0) {
     profile::evict_breakdown::Scope yield_scope(
@@ -395,6 +402,15 @@ retry:
           ASSERT(entry->cas_state_strong(lock_state, unlocked));
           return BUSY;
         }
+        const bool replica_wanted = protection && !recipe_protection &&
+            wants_temporary_replica(behavior_group, obj.size);
+        const bool replica_only_source =
+            replica_wanted && !direct_source && !split_direct_source &&
+            ::starfish::allocator::try_borrow_ec_write_source(block, true);
+        const bool attempt_replication = replica_wanted &&
+            (replica_only_source || direct_source || split_direct_source);
+        if (attempt_replication)
+          ::starfish::allocator::begin_temporary_replica_write(block);
         auto evict_state = lock_state;
         evict_state.invalid = 0;
         evict_state.dirty = 0;
@@ -416,9 +432,9 @@ retry:
           if (recipe_flat_write) {
             ::starfish::allocator::end_recompute_flat_write(block);
           }
-          if (direct_source)
-            ::starfish::allocator::release_ec_write_source(block);
-          if (split_direct_source)
+          if (attempt_replication)
+            ::starfish::allocator::end_temporary_replica_write(block);
+          if (direct_source || split_direct_source || replica_only_source)
             ::starfish::allocator::release_ec_write_source(block);
           goto retry;
         }
@@ -441,7 +457,8 @@ retry:
             ec_batch_candidate &&
             stage_ec_batch_object(buffer_set, block->get_object_ptr(), obj.size,
                                   entry, behavior_group, split_direct_source,
-                                  recipe_protection, protection);
+                                  recipe_protection, protection,
+                                  attempt_replication, replica_only_source);
         // Diagnostics only: candidate true, but staging/grouping failed.
         if (ec_batch_candidate && !ec_batch_grouped) {
           ec_diag_stage_failed_.fetch_add(1, std::memory_order_relaxed);
@@ -531,7 +548,8 @@ retry:
       if (recipe_rehome && old_state.ref_cnt != 0) return BUSY;
       const bool repair_split_backup =
           inclusive_ft_config.is_ec_batch_mode() &&
-          ec_remote_is_split(entry->remote_addr(), obj.size) &&
+          (remote_allocator.is_temporary_replica_alias(entry->remote_addr()) ||
+           ec_remote_is_split(entry->remote_addr(), obj.size)) &&
           reuse_ec_recovery_endpoint_is_dead(entry->remote_addr(), obj.size);
       if (old_state.dirty || repair_split_backup) {
         const auto protection =
@@ -576,6 +594,15 @@ retry:
           remote_allocator.deallocate(remote_addr);
           remote_addr = FarObjectEntry::RemoteAddrInvalid48;
         }
+        const bool replica_wanted =
+            protection && wants_temporary_replica(behavior_group, obj.size);
+        const bool replica_only_source =
+            replica_wanted && !split_direct_source &&
+            ::starfish::allocator::try_borrow_ec_write_source(block, true);
+        const bool attempt_replication =
+            replica_wanted && (replica_only_source || split_direct_source);
+        if (attempt_replication)
+          ::starfish::allocator::begin_temporary_replica_write(block);
         new_state = transition_state;
         new_state.dirty = 0;
         new_state.state = EVICTING;
@@ -589,7 +616,9 @@ retry:
         if (six_dirty_routing_enabled())
           entry->set_six_pending_evict(old_state.dirty);
         if (!entry->cas_state_weak(transition_state, new_state)) [[unlikely]] {
-          if (split_direct_source)
+          if (attempt_replication)
+            ::starfish::allocator::end_temporary_replica_write(block);
+          if (split_direct_source || replica_only_source)
             ::starfish::allocator::release_ec_write_source(block);
           goto retry;
         }
@@ -622,7 +651,8 @@ retry:
             ec_batch_candidate &&
             stage_ec_batch_object(buffer_set, block->get_object_ptr(), obj.size,
                                   entry, behavior_group, split_direct_source,
-                                  false, protection);
+                                  false, protection, attempt_replication,
+                                  replica_only_source);
         if (ec_batch_candidate && !ec_batch_grouped) {
           ec_diag_stage_failed_.fetch_add(1, std::memory_order_relaxed);
           ERROR("ec_batch: candidate staging failed; refusing flat fallback");

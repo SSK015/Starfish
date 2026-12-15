@@ -869,7 +869,9 @@ inline void ConcurrentArrayCache::handle_ec_batch_write_complete(uint64_t wr_id,
   }
   ec_diag_complete_cqes_.fetch_add(1, std::memory_order_relaxed);
   ec_batch::EcBatchToken *token =
-      ec_batch_tokens_.complete_segment(token_id, segment, success);
+      ec_batch::complete_group_segment(
+          ec_batch_tokens_, remote_allocator.small_object_stripe_manager(),
+          token_id, segment, success);
   if (token == nullptr) {
     // Not the last segment of a live group: either a segment of a group
     // that is still in flight / a duplicate CQE / a stale CQE of an
@@ -909,9 +911,6 @@ inline void ConcurrentArrayCache::handle_ec_batch_write_complete(uint64_t wr_id,
               << std::endl;
   }
   ec_diag_complete_last_.fetch_add(1, std::memory_order_relaxed);
-  if (::starfish::get_config().ft_incremental_update)
-    remote_allocator.small_object_stripe_manager().mark_slot_group_durable(
-        record.group.id);
   for (size_t i = 0; i < ec_batch::kEcBatchDataSlots; i++) {
     if (record.objects[i] != nullptr) {
       if (record.source_mode == ec_batch::EcGroupSourceMode::kSplitDirect) {
@@ -1043,8 +1042,33 @@ inline bool ConcurrentArrayCache::stage_ec_batch_object(
     EvictBufferSet &buffers, void *local_addr, size_t size,
     FarObjectEntry *entry, uint32_t behavior_group, bool direct_split_write,
     bool force_fresh_ec,
-    std::optional<design2::behavior_group::ProtectionDecision> protection) {
+    std::optional<design2::behavior_group::ProtectionDecision> protection,
+    bool attempt_replication, bool replica_only_source) {
   buffers.last_stage_owns_old_remote = false;
+  auto *block = static_cast<::starfish::allocator::BlockHead *>(local_addr) - 1;
+  struct ReplicaStageGuard {
+    ::starfish::allocator::BlockHead *block;
+    bool active;
+    bool release_source;
+
+    ~ReplicaStageGuard() {
+      if (release_source)
+        ::starfish::allocator::release_ec_write_source(block);
+      if (active)
+        ::starfish::allocator::end_temporary_replica_write(block);
+    }
+  } replica_stage{block, attempt_replication, replica_only_source};
+  if (attempt_replication &&
+      stage_temporary_replica(local_addr, size, entry, behavior_group)) {
+    if (direct_split_write)
+      ec_split_direct_write_borrowed_.fetch_sub(1, std::memory_order_relaxed);
+    ::starfish::allocator::release_ec_write_source(block);
+    replica_stage.release_source = false;
+    complete_evict_writeback(local_addr);
+    return true;
+  }
+  // A failed replica write falls through to the original EC choice. Keep
+  // entry relocation blocked until that path publishes its replacement.
   if (protection) {
     using design2::behavior_group::EcGranularity;
     using design2::behavior_group::ObjectLayout;
@@ -1053,8 +1077,8 @@ inline bool ConcurrentArrayCache::stage_ec_batch_object(
       return stage_ec_split_object(buffers, local_addr, size, entry,
                                    behavior_group, direct_split_write, fine);
     }
-    auto *block = static_cast<::starfish::allocator::BlockHead *>(local_addr) - 1;
-    if (!force_fresh_ec && protection->use_batched_region_scan &&
+    if (!replica_only_source && !force_fresh_ec &&
+        protection->use_batched_region_scan &&
         buffers.direct_builder &&
         ::starfish::allocator::ec_write_source_borrowed(block)) {
       const auto *region = ::starfish::allocator::block_to_region(block);

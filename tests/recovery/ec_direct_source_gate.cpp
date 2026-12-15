@@ -126,6 +126,20 @@ int run() {
                "post-release ordinary READ pin is accounted");
   block.pending_rdma_reads.store(0, std::memory_order_release);
 
+  checks.check(try_borrow_ec_write_source(&block),
+               "temporary replica starts with a borrowed source");
+  begin_temporary_replica_write(&block);
+  release_ec_write_source(&block);
+  checks.check(temporary_replica_write_active(&block) &&
+                   block_has_completion_owner(&block) &&
+                   !try_begin_recompute_flat_write(&block) &&
+                   acquire_normal_read_pin(&block) == 0,
+               "fallback retains the move/reclaim pin after source release");
+  end_temporary_replica_write(&block);
+  checks.check(!temporary_replica_write_active(&block) &&
+                   !block_has_completion_owner(&block),
+               "address publication releases the temporary move/reclaim pin");
+
   // A flat recipe write and an EC write must never own the same DMA source.
   block.normal_read_recovery_active.store(1);
   checks.check(try_begin_recompute_flat_write(&block) &&

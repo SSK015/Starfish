@@ -228,6 +228,8 @@ inline bool recompute_flat_write_pending(const BlockHead *block) {
   return (block->normal_read_recovery_active.load(std::memory_order_acquire) &
           8u) != 0;
 }
+inline constexpr uint8_t kTemporaryReplicaWrite = 16;
+
 inline bool try_begin_recompute_flat_write(BlockHead *block) {
   if (block->rdma_read_pin_lock.test_and_set(std::memory_order_acquire)) {
     return false;
@@ -236,7 +238,7 @@ inline bool try_begin_recompute_flat_write(BlockHead *block) {
       block->normal_read_recovery_active.load(std::memory_order_relaxed);
   const bool accepted =
       block->pending_rdma_reads.load(std::memory_order_acquire) == 0 &&
-      (flags & uint8_t{14}) == 0;
+      (flags & (14u | kTemporaryReplicaWrite)) == 0;
   if (accepted) {
     block->normal_read_recovery_active.store(flags | uint8_t{8},
                                              std::memory_order_release);
@@ -269,6 +271,25 @@ inline bool try_borrow_ec_write_source(BlockHead *block,
   block->rdma_read_pin_lock.clear(std::memory_order_release);
   return borrowed;
 }
+// A replica producer uses the existing source borrow and still needs the
+// entry identity to publish the new address. Ordinary EC producers need
+// only the bytes once they have staged their records.
+inline void begin_temporary_replica_write(BlockHead *block) {
+  ASSERT(ec_write_source_borrowed(block));
+  block->normal_read_recovery_active.fetch_or(kTemporaryReplicaWrite,
+                                              std::memory_order_release);
+}
+
+inline void end_temporary_replica_write(BlockHead *block) {
+  block->normal_read_recovery_active.fetch_and(
+      static_cast<uint8_t>(~kTemporaryReplicaWrite), std::memory_order_release);
+}
+
+inline bool temporary_replica_write_active(const BlockHead *block) {
+  return (block->normal_read_recovery_active.load(std::memory_order_acquire) &
+          kTemporaryReplicaWrite) != 0;
+}
+
 inline void release_ec_write_source(BlockHead *block) {
   block->normal_read_recovery_active.fetch_and(
       static_cast<uint8_t>(~uint8_t{4}), std::memory_order_release);
@@ -276,7 +297,7 @@ inline void release_ec_write_source(BlockHead *block) {
 
 inline bool block_has_completion_owner(const BlockHead *block) {
   return (block->normal_read_recovery_active.load(std::memory_order_acquire) &
-          14u) != 0;
+          (14u | kTemporaryReplicaWrite)) != 0;
 }
 
 inline bool degraded_read_owned(const BlockHead *block) {

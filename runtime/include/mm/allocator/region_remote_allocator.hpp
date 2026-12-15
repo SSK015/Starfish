@@ -748,6 +748,11 @@ class RemoteGlobalHeap {
   // its live bitmap/objects remain valid for later deallocation.
   size_t endpoint_count_ = 0;
   int standby_endpoint_ = -1;
+  int second_standby_ = -1;
+  bool reserved_for_rebuild(size_t endpoint) const {
+    return endpoint == static_cast<size_t>(standby_endpoint_) ||
+           endpoint == static_cast<size_t>(second_standby_);
+  }
   bool endpoint_liveness_enabled_ = false;
   std::atomic<bool> endpoint_failure_seen_{false};
   std::unique_ptr<std::atomic<uint8_t>[]> endpoint_alive_;
@@ -811,12 +816,17 @@ class RemoteGlobalHeap {
   size_t flat_region_index(size_t ordinal) const {
     if (flat_regions_per_endpoint_ == 0) return ordinal;
     const size_t standby = static_cast<size_t>(standby_endpoint_);
-    const size_t active = endpoint_count_ - (standby < endpoint_count_);
+    const size_t active = endpoint_count_ - (standby < endpoint_count_) -
+                          (second_standby_ >= 0);
     const size_t active_regions = active * flat_regions_per_endpoint_;
     // Visit the standby last. The existing liveness checks still decide
     // whether to use a region or park it until the standby is activated.
-    if (ordinal >= active_regions)
-      return standby * flat_regions_per_endpoint_ + (ordinal - active_regions);
+    if (ordinal >= active_regions) {
+      const size_t extra = ordinal - active_regions;
+      const size_t endpoint = extra < flat_regions_per_endpoint_
+                                  ? standby : static_cast<size_t>(second_standby_);
+      return endpoint * flat_regions_per_endpoint_ + extra % flat_regions_per_endpoint_;
+    }
     size_t endpoint = ordinal % active;
     if (endpoint >= standby) ++endpoint;
     return endpoint * flat_regions_per_endpoint_ + ordinal / active;
@@ -906,8 +916,7 @@ class RemoteGlobalHeap {
     }
     if (!endpoint_is_alive(endpoint_idx)) return false;
     if (!endpoint_failure_seen_.load(std::memory_order_acquire) &&
-        standby_endpoint_ >= 0 &&
-        endpoint_idx == static_cast<size_t>(standby_endpoint_)) {
+        reserved_for_rebuild(endpoint_idx)) {
       return false;
     }
     return true;
@@ -917,8 +926,7 @@ class RemoteGlobalHeap {
     return endpoint_liveness_enabled_ && standby_endpoint_ >= 0 &&
            static_cast<size_t>(standby_endpoint_) < endpoint_count_ &&
            !endpoint_failure_seen_.load(std::memory_order_acquire) &&
-           endpoint_idx == static_cast<size_t>(standby_endpoint_) &&
-           endpoint_is_alive(endpoint_idx);
+           reserved_for_rebuild(endpoint_idx) && endpoint_is_alive(endpoint_idx);
   }
 
   // Idempotent process-wide failure transition.  Existing region metadata
@@ -1142,6 +1150,14 @@ class RemoteGlobalHeap {
         config.is_ec_batch_mode() || config.ft_method == "ec_batch";
     standby_endpoint_ =
         endpoint_liveness_enabled_ ? config.ft_standby_endpoint : -1;
+    // Dual repair needs two distinct unused domains. Keep the last
+    // remaining endpoint out of initial placements, including Rep.
+    second_standby_ = -1;
+    if (standby_endpoint_ >= 0 && config.ft_background_rebuild &&
+        config.ft_background_rebuild_failures == 2 && endpoint_count_ >= 8) {
+      second_standby_ = static_cast<int>(endpoint_count_ - 1);
+      if (second_standby_ == standby_endpoint_) --second_standby_;
+    }
     flat_regions_per_endpoint_ = 0;
     if (endpoint_liveness_enabled_ && endpoint_count_ > 1 &&
         config.mapping_type == rdma::Configure::MAPPING_RANGE &&
