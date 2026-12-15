@@ -76,6 +76,7 @@ class RemoteAllocator {
         !temporary_replicas_.initialize(
             config.ft_replica_memory_budget_bytes,
             config.ft_replica_bandwidth_budget_bytes_per_sec,
+            config.ft_replica_message_budget_per_sec,
             std::chrono::seconds(1)))
       ERROR("invalid temporary replica budget");
     if (temporary_replication_enabled_)

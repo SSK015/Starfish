@@ -136,6 +136,14 @@ retry:
     return;
   }
   auto new_state = old_state;
+  // An EVICTING ref pins this protected version until publication. A CAS
+  // retry preserves the timestamp via try_emplace, as does clean reuse.
+  if (::starfish::behavior_group_runtime::enabled() &&
+      old_state.state == EntryState::EVICTING && !entry.is_recomputable()) {
+    protection_profiles_.note_publication(
+        current_behavior_group(entry), reinterpret_cast<uintptr_t>(&entry),
+        obj.size, profile_region_for_entry(entry));
+  }
   // each RDMA write will increase the reference count
   // to avoid deallocating the local buffer while RDMA write is not done
   new_state.dec_ref_cnt();
@@ -223,7 +231,7 @@ retry:
           if (::starfish::behavior_group_runtime::enabled()) {
             protection_profiles_.note_invalidation(
                 current_behavior_group(entry),
-                reinterpret_cast<uintptr_t>(&entry));
+                reinterpret_cast<uintptr_t>(&entry), entry.load_state().size, profile_region_for_entry(entry));
           }
           remote_allocator.deallocate(old_remote);
           profile::count_excl_interrupted_evict_free(obj.size);
@@ -396,7 +404,7 @@ retry:
       entry.set_remote_invalid();
       if (::starfish::behavior_group_runtime::enabled()) {
         protection_profiles_.note_invalidation(
-            current_behavior_group(entry), reinterpret_cast<uintptr_t>(&entry));
+            current_behavior_group(entry), reinterpret_cast<uintptr_t>(&entry), entry.load_state().size, profile_region_for_entry(entry));
       }
       remote_allocator.deallocate(old_remote);
     }
@@ -632,7 +640,7 @@ retry:
       entry.set_remote_invalid();
       if (::starfish::behavior_group_runtime::enabled()) {
         protection_profiles_.note_invalidation(
-            current_behavior_group(entry), reinterpret_cast<uintptr_t>(&entry));
+            current_behavior_group(entry), reinterpret_cast<uintptr_t>(&entry), entry.load_state().size, profile_region_for_entry(entry));
       }
     }
 
@@ -641,7 +649,7 @@ retry:
       if (::starfish::behavior_group_runtime::enabled()) {
         protection_profiles_.note_fetch(
             current_behavior_group(entry), reinterpret_cast<uintptr_t>(&entry),
-            obj.size);
+            obj.size, profile_region_for_entry(entry));
       }
     }
     auto new_state = lock_state;
@@ -699,7 +707,7 @@ retry:
     if (!source_is_recompute && ::starfish::behavior_group_runtime::enabled()) {
       protection_profiles_.note_fetch(
           current_behavior_group(entry), reinterpret_cast<uintptr_t>(&entry),
-          obj.size);
+          obj.size, profile_region_for_entry(entry));
     }
   }
 }

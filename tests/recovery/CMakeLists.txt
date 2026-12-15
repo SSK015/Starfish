@@ -83,5 +83,15 @@ set_tests_properties(recovery_ordinal_table PROPERTIES TIMEOUT 30)
 add_executable(paper_object_recovery paper_object_fixture.cpp)
 target_compile_options(paper_object_recovery PRIVATE -UNDEBUG)
 target_link_libraries(paper_object_recovery PRIVATE ${COMMON_LIBS})
+
 add_test(NAME recovery_dual_spare_placement
          COMMAND test_background_rebuild_manager dual placement)
+
+foreach(reason IN ITEMS zero_messages duplicate threshold one_sided)
+    add_test(NAME recovery_reject_mixed_${reason}
+             COMMAND test_config_uint8_numeric ${reason})
+    set_tests_properties(recovery_reject_mixed_${reason} PROPERTIES WILL_FAIL TRUE)
+endforeach()
+
+add_test(NAME recovery_behavior_flat_competition
+         COMMAND test_ec_range_capacity_competition behavior)

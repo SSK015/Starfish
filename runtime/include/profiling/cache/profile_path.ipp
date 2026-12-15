@@ -228,6 +228,8 @@ inline void ConcurrentArrayCache::unregister_live_entry(FarObjectEntry *entry,
 inline void ConcurrentArrayCache::move_live_entry(FarObjectEntry *from,
                                                   FarObjectEntry *to) {
   full_population_frequency_tracker.move_entry(from, to);
+  protection_profiles_.move_entry(reinterpret_cast<uintptr_t>(from),
+                                 reinterpret_cast<uintptr_t>(to));
   move_ranked_backup_candidate(from, to);
 }
 
@@ -304,7 +306,8 @@ inline void ConcurrentArrayCache::record_local_fast_path_reference(
     const auto state = entry.load_state(std::memory_order_relaxed);
     const_cast<ConcurrentArrayCache *>(this)->protection_profiles_.note_demand(
         current_behavior_group(entry), reinterpret_cast<uintptr_t>(&entry),
-        state.size, kind == profile::ReferenceKind::Write, 64);
+        state.size, kind == profile::ReferenceKind::Write, 64,
+        profile_region_for_entry(entry));
   }
   const_cast<ConcurrentArrayCache *>(this)->record_resident_profile_reference(
       entry, kind);
@@ -324,7 +327,8 @@ inline void ConcurrentArrayCache::record_non_fast_path_reference(
     const auto state = entry.load_state(std::memory_order_relaxed);
     const_cast<ConcurrentArrayCache *>(this)->protection_profiles_.note_demand(
         current_behavior_group(entry), reinterpret_cast<uintptr_t>(&entry),
-        state.size, kind == profile::ReferenceKind::Write, 64);
+        state.size, kind == profile::ReferenceKind::Write, 64,
+        profile_region_for_entry(entry));
   }
   const_cast<ConcurrentArrayCache *>(this)->record_resident_profile_reference(
       entry, kind);
@@ -338,7 +342,8 @@ inline void ConcurrentArrayCache::record_local_fast_path_access(
     const auto state = entry.load_state(std::memory_order_relaxed);
     const_cast<ConcurrentArrayCache *>(this)->protection_profiles_.note_demand(
         current_behavior_group(entry), reinterpret_cast<uintptr_t>(&entry),
-        state.size, kind == profile::ReferenceKind::Write, 64);
+        state.size, kind == profile::ReferenceKind::Write, 64,
+        profile_region_for_entry(entry));
   }
   const_cast<ConcurrentArrayCache *>(this)->record_resident_profile_reference(
       entry, kind);
@@ -362,7 +367,8 @@ inline void ConcurrentArrayCache::record_non_fast_path_access(
     const auto state = entry.load_state(std::memory_order_relaxed);
     const_cast<ConcurrentArrayCache *>(this)->protection_profiles_.note_demand(
         current_behavior_group(entry), reinterpret_cast<uintptr_t>(&entry),
-        state.size, kind == profile::ReferenceKind::Write, 64);
+        state.size, kind == profile::ReferenceKind::Write, 64,
+        profile_region_for_entry(entry));
   }
   const_cast<ConcurrentArrayCache *>(this)->record_resident_profile_reference(
       entry, kind);

@@ -29,6 +29,11 @@ int main() {
 
   SlotPool slots;
   slots.set_capacity(shard_bytes);
+  assert(SlotPool::slot_size(1) == 64);
+  assert(SlotPool::slot_size(64) == 64);
+  assert(SlotPool::slot_size(65) == 128);
+  assert(SlotPool::slot_size(shard_bytes) == shard_bytes);
+  assert(SlotPool::slot_size(shard_bytes + 1) == 0);
   const uint64_t first = slots.allocate(0, 64);
   const uint64_t second = slots.allocate(0, 64);
   assert(first != InvalidRemoteAddr && second != InvalidRemoteAddr);
@@ -52,4 +57,19 @@ int main() {
   assert(reuse_of_credit != InvalidRemoteAddr);
   assert(config.map_remote_addr(reuse_of_credit).first == 1);
   slots.release(reuse_of_credit);
+
+  // Releasing the last live slot returns its physical shard and metadata;
+  // repeated repair attempts cannot accumulate empty slab tombstones.
+  const size_t metadata_baseline = slots.metadata_bytes();
+  for (size_t attempt = 0; attempt < 8; ++attempt) {
+    const uint64_t leased = slots.allocate(2, 4096);
+    assert(leased != InvalidRemoteAddr);
+    assert(slots.metadata_bytes() > metadata_baseline);
+    slots.release(leased);
+    assert(slots.metadata_bytes() == metadata_baseline);
+    const uint64_t reclaimed =
+        heap.allocate_whole_region_on_endpoint(2);
+    assert(reclaimed != InvalidRemoteAddr);
+    assert(heap.release_whole_region(reclaimed));
+  }
 }

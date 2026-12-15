@@ -217,8 +217,9 @@ void run_full_case(Checks &checks, SmallObjectStripeManager &manager,
   checks.check(builder.valid(), "size-class builder is valid");
   std::array<uint64_t, 4> addresses{};
   for (size_t i = 0; i < objects.size(); ++i) {
-    const auto status = builder.add_object(objects[i].data(), objects[i].size(),
-                                           &addresses[i], behavior);
+    const auto status = builder.add_object(
+        objects[i].data(), objects[i].size(), &addresses[i], behavior,
+        starfish::cache::design2::behavior_group::EcGranularity::Fine);
     checks.check(status == EcBatchStatus::kOk,
                  "whole object staged/sealed with ISA-L backend");
   }
@@ -286,15 +287,15 @@ void run_hole_case(Checks &checks, SmallObjectStripeManager &manager,
 
   EcSizeClassBuilder::SealedGroup record;
   checks.check(builder.peek_pending(&record), "partial group is peekable");
-  checks.equal(record.live_mask, uint8_t{0x3},
-               "partial group records two live data slots");
-  checks.equal(record.live_count, uint8_t{2},
-               "partial group records two live objects");
+  checks.equal(record.live_mask, uint8_t{0x1},
+               "two size-class members share one live data shard");
+  checks.equal(record.live_count, uint8_t{1},
+               "live-count metadata follows occupied data shards");
   checks.equal(record.object_sizes[2], uint32_t{0},
                "hole payload size is zero");
   const auto encoded = copy_record_shards(record);
   bool holes_zero = true;
-  for (size_t shard = 2; shard < 4; ++shard) {
+  for (size_t shard = 1; shard < 4; ++shard) {
     for (uint8_t byte : encoded[shard]) {
       if (byte != 0) holes_zero = false;
     }
@@ -315,7 +316,29 @@ void run_granularity_case(Checks &checks, SmallObjectStripeManager &manager,
                           EcGranularity granularity, bool expect_packed) {
   const size_t member_stride =
       ::starfish::allocator::get_bin_size(bin_for_size(requested));
-  std::array<std::vector<uint8_t>, 2> objects;
+  const bool size_class_packed =
+      granularity == EcGranularity::SizeClassPacked &&
+      member_stride <= starfish::cache::ec_batch::kEcSizeClassMaxSlotSize / 2;
+  const bool coarse_packed =
+      granularity == EcGranularity::CoarsePacked &&
+      member_stride <= starfish::cache::ec_batch::kEcSizeClassMaxSlotSize / 4;
+  const bool physical_packed = size_class_packed || coarse_packed;
+  const uint32_t members_per_shard =
+      size_class_packed
+          ? 2
+          : coarse_packed
+                ? static_cast<uint32_t>(std::max<size_t>(
+                      4, std::bit_ceil(std::max<size_t>(
+                             4096, 4 * member_stride)) /
+                             member_stride))
+                : 1;
+  const size_t requested_fragment =
+      physical_packed ? static_cast<size_t>(members_per_shard) * member_stride
+                      : member_stride;
+  const size_t expected_slot_size =
+      ::starfish::allocator::get_bin_size(
+          bin_for_size(requested_fragment));
+  std::array<std::vector<uint8_t>, 3> objects;
   for (size_t i = 0; i < objects.size(); ++i) {
     objects[i].resize(requested);
     std::memset(objects[i].data(), static_cast<int>(0x31 + i),
@@ -324,7 +347,7 @@ void run_granularity_case(Checks &checks, SmallObjectStripeManager &manager,
 
   EcSizeClassBuilder builder(&manager, &pools, owner);
   checks.check(builder.valid(), "granularity builder is valid");
-  std::array<uint64_t, 2> addresses{};
+  std::array<uint64_t, 3> addresses{};
   for (size_t i = 0; i < objects.size(); ++i) {
     checks.check(builder.add_object(objects[i].data(), objects[i].size(),
                                     &addresses[i], behavior, granularity) ==
@@ -343,52 +366,52 @@ void run_granularity_case(Checks &checks, SmallObjectStripeManager &manager,
   }
   checks.equal(record.behavior_group, behavior,
                "granularity record preserves behavior key");
-  checks.equal(record.slot_size,
-               static_cast<uint32_t>(expect_packed
-                                         ? std::bit_ceil(std::max<size_t>(
-                                               4096, 2 * member_stride))
-                                         : member_stride),
+  checks.equal(record.slot_size, static_cast<uint32_t>(expected_slot_size),
                "granularity uses its physical fragment stride");
-  checks.check((record.packed_objects != nullptr) == expect_packed,
+  checks.check(physical_packed == expect_packed,
+               "test expectation matches selected physical granularity");
+  checks.check((record.packed_objects != nullptr) == physical_packed,
                "packed source list matches physical layout mode");
 
   bool contents_ok = true;
-  if (expect_packed && record.packed_objects == nullptr) {
+  if (physical_packed && record.packed_objects == nullptr) {
     (void)cleanup_group(manager, builder, record);
     return;
   }
-  if (expect_packed) {
-    checks.equal(record.packed_objects->size(), size_t{2},
+  if (physical_packed) {
+    checks.equal(record.packed_objects->size(), objects.size(),
                  "packed record retains every member source");
-    checks.check(record.packed_objects->at(0).object == objects[0].data() &&
-                     record.packed_objects->at(1).object == objects[1].data() &&
-                     record.packed_objects->at(0).size == requested &&
-                     record.packed_objects->at(1).size == requested,
-                 "packed record preserves exact object identities and sizes");
-    checks.check(record.group.segments[0].addr == addresses[0],
-                 "first packed member starts at data-fragment base");
-    checks.equal(addresses[1] - addresses[0],
-                 static_cast<uint64_t>(member_stride),
-                 "second packed member occupies a real adjacent subslot");
-    checks.equal(record.live_mask, uint8_t{0x1},
-                 "two packed members occupy one live data shard");
-    const auto *data = static_cast<const uint8_t *>(record.staging.data[0]);
-    for (size_t i = 0; i < objects[0].size(); ++i)
-      if (data[i] != objects[0][i]) contents_ok = false;
-    for (size_t i = objects[0].size(); i < member_stride; ++i)
-      if (data[i] != 0) contents_ok = false;
-    for (size_t i = 0; i < objects[1].size(); ++i)
-      if (data[member_stride + i] != objects[1][i]) contents_ok = false;
-    for (size_t i = objects[1].size(); i < member_stride; ++i)
-      if (data[member_stride + i] != 0) contents_ok = false;
+    for (size_t i = 0; i < objects.size(); ++i) {
+      checks.check(record.packed_objects->at(i).object == objects[i].data() &&
+                       record.packed_objects->at(i).size == requested,
+                   "packed record preserves each source identity and size");
+      const size_t shard = i / members_per_shard;
+      const size_t offset = (i % members_per_shard) * member_stride;
+      checks.check(addresses[i] ==
+                       record.group.segments[shard].addr + offset,
+                   "packed member address matches its data-fragment offset");
+      const auto *data =
+          static_cast<const uint8_t *>(record.staging.data[shard]);
+      for (size_t j = 0; j < objects[i].size(); ++j)
+        if (data[offset + j] != objects[i][j]) contents_ok = false;
+      for (size_t j = objects[i].size(); j < member_stride; ++j)
+        if (data[offset + j] != 0) contents_ok = false;
+    }
+    const size_t occupied_shards =
+        (objects.size() + members_per_shard - 1) / members_per_shard;
+    const uint8_t expected_mask =
+        static_cast<uint8_t>((1u << occupied_shards) - 1u);
+    checks.equal(record.live_mask, expected_mask,
+                 "packed live mask names only occupied data fragments");
   } else {
     checks.check(record.packed_objects == nullptr,
-                 "ordinary slot layout has no packed source list");
+                 "Fine layout has one whole object per data shard");
     checks.check(addresses[0] == record.group.segments[0].addr &&
-                     addresses[1] == record.group.segments[1].addr,
-                 "ordinary objects retain one data shard each");
-    checks.equal(record.live_mask, uint8_t{0x3},
-                 "ordinary layout records two live data shards");
+                     addresses[1] == record.group.segments[1].addr &&
+                     addresses[2] == record.group.segments[2].addr,
+                 "Fine objects retain one data shard each");
+    checks.equal(record.live_mask, uint8_t{0x7},
+                 "Fine layout records three live data shards");
     for (size_t shard = 0; shard < objects.size(); ++shard) {
       const auto *data =
           static_cast<const uint8_t *>(record.staging.data[shard]);
@@ -414,8 +437,9 @@ void run_backpressure_case(Checks &checks, SmallObjectStripeManager &manager,
   EcSizeClassBuilder builder(&manager, &pools, 88, 1);
   uint64_t address_a = 0;
   for (size_t i = 0; i < 4; ++i) {
-    checks.check(builder.add_object(object.data(), object.size(), &address_a,
-                                    0) == EcBatchStatus::kOk,
+    checks.check(builder.add_object(
+                     object.data(), object.size(), &address_a, 0,
+                     EcGranularity::Fine) == EcBatchStatus::kOk,
                  "first pending-capacity group stages");
   }
   EcSizeClassBuilder::SealedGroup first;
@@ -425,8 +449,8 @@ void run_backpressure_case(Checks &checks, SmallObjectStripeManager &manager,
   uint64_t address_b = 0;
   EcBatchStatus final_status = EcBatchStatus::kOk;
   for (size_t i = 0; i < 4; ++i) {
-    final_status =
-        builder.add_object(object.data(), object.size(), &address_b, 1);
+    final_status = builder.add_object(
+        object.data(), object.size(), &address_b, 1, EcGranularity::Fine);
   }
   checks.check(final_status == EcBatchStatus::kPendingQueueFull,
                "fourth object reports pending backpressure after consumption");
@@ -554,14 +578,18 @@ int run() {
                   requested + 1);
   }
   run_granularity_case(checks, manager, pools, 777, 2, 701,
-                       EcGranularity::CoarsePacked, true);
+                       EcGranularity::SizeClassPacked, true);
   run_granularity_case(checks, manager, pools, 4096, 2, 702,
+                       EcGranularity::SizeClassPacked, true);
+  run_granularity_case(checks, manager, pools, 777, 2, 703,
                        EcGranularity::CoarsePacked, true);
-  run_granularity_case(checks, manager, pools, 32768, 2, 703,
+  run_granularity_case(checks, manager, pools, 4096, 2, 704,
                        EcGranularity::CoarsePacked, true);
-  run_granularity_case(checks, manager, pools, 777, 3, 704,
+  run_granularity_case(checks, manager, pools, 32768, 2, 705,
+                       EcGranularity::CoarsePacked, false);
+  run_granularity_case(checks, manager, pools, 777, 3, 706,
                        EcGranularity::Fine, false);
-  run_granularity_case(checks, manager, pools, 65536, 3, 705,
+  run_granularity_case(checks, manager, pools, 65536, 3, 707,
                        EcGranularity::CoarsePacked, false);
   run_hole_case(checks, manager, pools);
   run_backpressure_case(checks, manager, pools);

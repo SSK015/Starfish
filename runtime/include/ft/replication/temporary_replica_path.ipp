@@ -102,17 +102,19 @@ inline size_t ConcurrentArrayCache::fetch_poll_endpoint(uint64_t remote_addr) {
   return config.map_remote_addr(remote_addr).first;
 }
 
-inline bool ConcurrentArrayCache::wants_temporary_replica(uint32_t group,
-                                                         size_t size) {
+inline bool ConcurrentArrayCache::wants_temporary_replica(
+    uint32_t group, size_t size, uintptr_t region) {
   using namespace design2::behavior_group;
   const auto &config = ::starfish::get_config();
   if (!config.temporary_replication_enabled() || size == 0 ||
       size > ec_split::kMaxObjectBytes)
     return false;
-  auto predicates = protection_profiles_.predicates(group, size);
-  predicates.replication_budget_slack =
-      predicates.transient &&
-      remote_allocator.temporary_replicas().budget_slack();
+  auto &directory = remote_allocator.temporary_replicas();
+  const bool slack = directory.budget_slack(design2::temporary_replica::kTotalCopiesForEc42);
+  const bool fine_available = fine_ec_budget_.allows_fine();
+  const auto predicates =
+      protection_profiles_.predicates(group, size, region, slack,
+                                      fine_available);
   return choose_protection(predicates).method == ProtectionMethod::Replication;
 }
 
@@ -122,25 +124,44 @@ inline bool ConcurrentArrayCache::stage_temporary_replica(
   const auto &config = ::starfish::get_config();
   auto &directory = remote_allocator.temporary_replicas();
   auto &slots = remote_allocator.replica_slots();
-  if (!wants_temporary_replica(group, size)) return false;
+  auto *block = static_cast<::starfish::allocator::BlockHead *>(local_addr) - 1;
+  const auto *region = ::starfish::allocator::block_to_region(block);
+  const RegionKey region_key = reinterpret_cast<RegionKey>(region);
+  if (!wants_temporary_replica(group, size, region_key)) {
+    directory.note_write_fallback();
+    return false;
+  }
+
   const size_t charge = SlotPool::slot_size(size);
-  if (charge == 0) return false;
-  auto credit = directory.reserve(kTotalCopiesForEc42 * charge,
-                                  kTotalCopiesForEc42 * size);
-  if (!credit) return false;
+  if (charge == 0 ||
+      charge > std::numeric_limits<std::uint64_t>::max() /
+                   kTotalCopiesForEc42 ||
+      size > std::numeric_limits<std::uint64_t>::max() /
+                 kTotalCopiesForEc42) {
+    directory.note_write_fallback();
+    return false;
+  }
+  auto credit = directory.reserve(
+      kTotalCopiesForEc42 * charge, kTotalCopiesForEc42 * size,
+      kTotalCopiesForEc42);
+  if (!credit) {
+    directory.note_write_fallback();
+    return false;
+  }
 
   CopyList copies{};
   size_t count = 0;
   const size_t endpoints = static_cast<size_t>(config.server_count);
   const size_t client_idx = rdma::thread_info.thread_id;
+  auto &heap = ::starfish::allocator::remote::remote_global_heap;
   for (size_t i = 0; i < endpoints && count < copies.size(); ++i) {
     const size_t endpoint = (client_idx + group + i) % endpoints;
-    if (static_cast<int>(endpoint) == config.ft_standby_endpoint ||
+    if (!heap.endpoint_is_eligible_for_allocation(endpoint) ||
         ec_recovery_endpoint_is_dead(endpoint))
       continue;
     const uint64_t address = slots.allocate(endpoint, size);
     if (address != ::starfish::allocator::remote::InvalidRemoteAddr) {
-      // Configuration guarantees a one-to-one endpoint/domain mapping.
+      // Configuration validates a one-to-one endpoint/domain mapping.
       copies[count++] = {static_cast<DomainId>(endpoint), address};
     }
   }
@@ -155,17 +176,19 @@ inline bool ConcurrentArrayCache::stage_temporary_replica(
   }
   if (durable) {
     const auto alias = directory.insert(
-        group, size, copies,
+        group, static_cast<uint32_t>(size), copies,
         [pool = &slots](GroupId, const CopyList &retired) {
-          for (const auto &copy : retired) pool->release(copy.address);
+          for (const auto &copy : retired)
+            if (copy.address != kInvalidAddress) pool->release(copy.address);
         },
-        std::move(credit));
+        std::move(credit), region_key);
     if (alias != 0) {
       entry->set_remote_addr(alias);
       return true;
     }
   }
   for (size_t i = 0; i < count; ++i) slots.release(copies[i].address);
+  directory.note_write_fallback();
   return false;
 }
 
@@ -179,10 +202,16 @@ inline void ConcurrentArrayCache::read_temporary_replica(
   auto lease = remote_allocator.temporary_replicas().find(alias);
   bool read = false;
   if (lease && lease.kind() == Kind::Replicated) {
-    read = read_any_replica(lease.copies(), [&](const ReplicaCopy &copy) {
-      return temporary_replica_io(false, copy.address, local_addr, obj.size,
-                                  client_idx);
-    });
+    const auto &copies = lease.copies();
+    for (size_t i = 0; i < copies.size(); ++i) {
+      if (temporary_replica_io(false, copies[i].address, local_addr, obj.size,
+                               client_idx)) {
+        read = true;
+        if (i != 0)
+          remote_allocator.temporary_replicas().note_surviving_read();
+        break;
+      }
+    }
   } else if (lease && lease.kind() == Kind::ErasureCoded) {
     read = read_converted_replica(lease.ec_address(), local_addr, obj.size,
                                   client_idx);
@@ -246,13 +275,64 @@ struct ScratchLease {
 inline bool ConcurrentArrayCache::read_converted_replica(
     uint64_t address, void *buffer, size_t bytes, size_t client_idx) {
   using design2::temporary_replica::ScratchLease;
+  if (bytes == 0 || bytes > std::numeric_limits<uint32_t>::max()) return false;
   auto &manager = remote_allocator.small_object_stripe_manager();
   SmallObjectStripeManager::SlotLayout layout;
   SmallObjectStripeManager::SlotGroupHandle group;
-  if (!manager.get_slot_layout(address, &layout) || layout.data_shard_idx != 0 ||
-      !manager.get_slot_group_layout({layout.stripe_id, layout.slot_id}, &group))
+  if (!manager.get_slot_layout(address, &layout) ||
+      !manager.get_slot_group_layout({layout.stripe_id, layout.slot_id}, &group) ||
+      manager.slot_group_addr_is_settled(address))
     return false;
-  if (!manager.slot_group_is_split(address)) return false;
+
+  const auto &config = ::starfish::get_config();
+  if (manager.slot_group_is_split(address)) {
+    if (layout.data_shard_idx != 0) return false;
+    const size_t length = ec_split::fragment_size(bytes);
+    if (length == 0 || length > group.slot_size) return false;
+
+    const auto scratch_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    ScratchLease scratch{ec_split_buffers_, {}};
+    while (!scratch.pool.acquire(group.slot_size, client_idx, &scratch.slot)) {
+      if (std::chrono::steady_clock::now() >= scratch_deadline) return false;
+      uthread::yield();
+    }
+
+    uint8_t fetched = 0;
+    size_t count = 0;
+    for (uint8_t shard = 0; shard < ec_split::kSegments; ++shard) {
+      const uint64_t source = manager.resolve_rebuilt_addr(
+          group.id.stripe_id, shard, group.segments[shard].addr);
+      if (ec_recovery_endpoint_is_dead(config.map_remote_addr(source).first))
+        continue;
+      if (!temporary_replica_io(false, source, scratch.segment(shard), length,
+                                client_idx, scratch.slot.lkey))
+        continue;
+      fetched |= static_cast<uint8_t>(1u << shard);
+      if (++count == ec_split::kDataSlots)
+        return ec_split::reconstruct(fetched, scratch.slot, buffer, bytes);
+    }
+    return false;
+  }
+
+  const uint8_t own_shard = layout.data_shard_idx;
+  if (own_shard >= ec_split::kDataSlots ||
+      (layout.packed_object_size != 0 && layout.packed_object_size != bytes))
+    return false;
+  const auto &own_segment = group.segments[own_shard];
+  if (address < own_segment.addr) return false;
+  const uint64_t object_offset = address - own_segment.addr;
+  if (object_offset > own_segment.slot_size ||
+      bytes > own_segment.slot_size - object_offset)
+    return false;
+
+  const uint64_t own_physical = manager.resolve_rebuilt_addr(
+      group.id.stripe_id, own_shard, own_segment.addr);
+  const uint64_t own_address = own_physical + object_offset;
+  const size_t own_endpoint = config.map_remote_addr(own_address).first;
+  if (!ec_recovery_endpoint_is_dead(own_endpoint) &&
+      temporary_replica_io(false, own_address, buffer, bytes, client_idx))
+    return true;
 
   const auto scratch_deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(30);
@@ -261,21 +341,74 @@ inline bool ConcurrentArrayCache::read_converted_replica(
     if (std::chrono::steady_clock::now() >= scratch_deadline) return false;
     uthread::yield();
   }
-  const auto &config = ::starfish::get_config();
-  const size_t length = ec_split::fragment_size(bytes);
-  uint8_t fetched = 0;
-  size_t count = 0;
-  for (uint8_t shard = 0; shard < ec_split::kSegments; ++shard) {
-    const uint64_t source = manager.resolve_rebuilt_addr(
-        group.id.stripe_id, shard, group.segments[shard].addr);
-    if (ec_recovery_endpoint_is_dead(config.map_remote_addr(source).first))
-      continue;
-    if (!temporary_replica_io(false, source, scratch.segment(shard), length,
-                              client_idx, scratch.slot.lkey))
-      continue;
-    fetched |= 1u << shard;
-    if (++count == ec_split::kDataSlots)
-      return ec_split::reconstruct(fetched, scratch.slot, buffer, bytes);
+
+  // A stable generation is a short read lease: updates advance the
+  // generation when they reserve their slot and keep the pending bit set
+  // through COMMIT/ABORT. Check it on both sides of the survivor round so
+  // reads spanning a complete 2PC transaction are discarded too.
+  auto *client = rdma::get_client(client_idx);
+  if (client == nullptr) return false;
+  const size_t qp_idx = client->get_qp_idx();
+  auto generation = manager.stable_slot_group_generation(group.id);
+  while (!generation &&
+         std::chrono::steady_clock::now() < scratch_deadline) {
+    (void)check_cq_idx_with_client_idx(qp_idx, client_idx);
+    uthread::yield();
+    generation = manager.stable_slot_group_generation(group.id);
+  }
+
+  while (generation &&
+         std::chrono::steady_clock::now() < scratch_deadline) {
+    std::array<uint8_t, ec_split::kDataSlots> survivor_idx{};
+    std::array<const void *, ec_split::kDataSlots> survivors{};
+    size_t survivor_count = 0;
+    for (uint8_t shard = 0;
+         shard < ec_split::kSegments &&
+         survivor_count < ec_split::kDataSlots;
+         ++shard) {
+      const uint64_t physical = manager.resolve_rebuilt_addr(
+          group.id.stripe_id, shard, group.segments[shard].addr);
+      const uint64_t source = physical + object_offset;
+      if (ec_recovery_endpoint_is_dead(config.map_remote_addr(source).first))
+        continue;
+      if (!temporary_replica_io(false, source, scratch.segment(shard), bytes,
+                                client_idx, scratch.slot.lkey))
+        continue;
+      survivor_idx[survivor_count] = shard;
+      survivors[survivor_count] = scratch.segment(shard);
+      ++survivor_count;
+    }
+
+    const auto after = manager.stable_slot_group_generation(group.id);
+    if (after && *after == *generation &&
+        survivor_count == ec_split::kDataSlots) {
+      return ec_read_recovery::restore_object_slice(
+          own_shard, survivor_idx.data(), survivors.data(), buffer, bytes);
+    }
+
+    // A changed generation or pending bit invalidates every segment already
+    // read. Start a fresh round after the group returns to a stable state.
+    generation = after;
+    if (!generation) {
+      while (!generation &&
+             std::chrono::steady_clock::now() < scratch_deadline) {
+        (void)check_cq_idx_with_client_idx(qp_idx, client_idx);
+        uthread::yield();
+        generation = manager.stable_slot_group_generation(group.id);
+      }
+    } else if (survivor_count < ec_split::kDataSlots) {
+      size_t live_segments = 0;
+      for (uint8_t shard = 0; shard < ec_split::kSegments; ++shard) {
+        const uint64_t physical = manager.resolve_rebuilt_addr(
+            group.id.stripe_id, shard, group.segments[shard].addr);
+        if (!ec_recovery_endpoint_is_dead(
+                config.map_remote_addr(physical).first))
+          ++live_segments;
+      }
+      if (live_segments < ec_split::kDataSlots) return false;
+      (void)check_cq_idx_with_client_idx(qp_idx, client_idx);
+      uthread::yield();
+    }
   }
   return false;
 }
@@ -303,76 +436,620 @@ inline void ConcurrentArrayCache::stop_temporary_replica_conversion() {
 
 inline void ConcurrentArrayCache::convert_temporary_replicas() {
   using namespace design2::temporary_replica;
+  using Lease = Directory::Lease;
+  using TrafficCredit = Directory::TrafficCredit;
+  using design2::behavior_group::EcGranularity;
+  using design2::behavior_group::ObjectLayout;
+  using design2::behavior_group::ProtectionDecision;
   auto &directory = remote_allocator.temporary_replicas();
   auto &manager = remote_allocator.small_object_stripe_manager();
+  auto &slots = remote_allocator.replica_slots();
+  const auto &config = ::starfish::get_config();
   const auto stopping = [&] {
     return stop_temporary_replica_converter_.load(std::memory_order_acquire);
   };
-  const auto convert = [&](const Directory::Lease &lease, size_t client_idx) {
-    if (!fine_ec_budget_.allows_fine()) return;
+
+  // Conversion and repair use the shared message/byte rate budget in bounded
+  // chunks. The maintenance guard gives this work progress when new Rep
+  // admissions are blocked by a tight budget.
+  const auto budgeted_io = [&](bool write, uint64_t address, void *buffer,
+                               size_t bytes, size_t client_idx,
+                               uint32_t lkey) {
+    if (bytes == 0) return true;
+    const auto snapshot = directory.budget_snapshot();
+    if (snapshot.bandwidth_limit_bytes == 0 || snapshot.message_limit == 0)
+      return false;
+    const size_t chunk_cap =
+        snapshot.bandwidth_limit_bytes >
+                std::numeric_limits<size_t>::max()
+            ? std::numeric_limits<size_t>::max()
+            : static_cast<size_t>(snapshot.bandwidth_limit_bytes);
+    if (chunk_cap == 0) return false;
+
+    auto *local = static_cast<uint8_t *>(buffer);
+    size_t offset = 0;
+    while (offset < bytes) {
+      if (stopping()) return false;
+      const size_t chunk = std::min(bytes - offset, chunk_cap);
+      TrafficCredit credit;
+      while (!stopping() && !credit) {
+        credit = directory.reserve_traffic(chunk, 1);
+        if (!credit) uthread::yield();
+      }
+      if (stopping()) return false;
+      // Reserve the whole bounded RDMA message conservatively before posting;
+      // a failed completion may still have transferred a prefix remotely.
+      if (!credit.note_transfer_posted(chunk, 1)) {
+        (void)credit.finish_transfer();
+        return false;
+      }
+      const bool ok = temporary_replica_io(
+          write, address + offset, local + offset, chunk, client_idx, lkey);
+      (void)credit.finish_transfer();
+      if (!ok) return false;
+      offset += chunk;
+    }
+    return true;
+  };
+
+  const auto read_replica = [&](const Lease &lease, void *buffer,
+                                size_t client_idx, uint32_t lkey) {
+    const auto &copies = lease.copies();
+    for (size_t i = 0; i < copies.size(); ++i) {
+      if (ec_recovery_endpoint_is_dead(copies[i].domain)) continue;
+      if (budgeted_io(false, copies[i].address, buffer, lease.object_bytes(),
+                      client_idx, lkey)) {
+        if (i != 0) directory.note_surviving_read();
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const auto has_failed_replica = [&](const Lease &lease) {
+    if (!lease || lease.kind() != Kind::Replicated) return true;
+    for (const auto &copy : lease.copies())
+      if (ec_recovery_endpoint_is_dead(copy.domain)) return true;
+    return false;
+  };
+  const auto has_live_replica = [&](const Lease &lease) {
+    if (!lease || lease.kind() != Kind::Replicated) return false;
+    for (const auto &copy : lease.copies())
+      if (!ec_recovery_endpoint_is_dead(copy.domain)) return true;
+    return false;
+  };
+
+  const auto repair_replicas = [&](const Lease &lease,
+                                   size_t client_idx) -> bool {
+    auto maintenance = directory.enter_maintenance();
+    if (!maintenance) return false;
+    const size_t endpoints = static_cast<size_t>(config.server_count);
+    if (endpoints == 0 || lease.object_bytes() == 0) {
+      directory.note_repair_failure();
+      directory.defer_candidate(lease, std::chrono::milliseconds(100));
+      return false;
+    }
+
+    CopyList replacement = lease.copies();
+    if (!has_live_replica(lease)) {
+      directory.note_repair_failure();
+      directory.defer_candidate(lease, std::chrono::milliseconds(500));
+      return false;
+    }
+    ScratchLease scratch{ec_split_buffers_, {}};
+    const size_t scratch_bytes =
+        std::max<size_t>(64, std::min<size_t>(lease.object_bytes(), 64 * 1024));
+    const auto scratch_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (!scratch.pool.acquire(scratch_bytes, client_idx, &scratch.slot)) {
+      if (stopping() ||
+          std::chrono::steady_clock::now() >= scratch_deadline) {
+        directory.note_repair_failure();
+        directory.defer_candidate(lease, std::chrono::milliseconds(100));
+        return false;
+      }
+      uthread::yield();
+    }
+    if (!scratch.slot.valid() || scratch.slot.slot_size == 0) {
+      directory.note_repair_failure();
+      directory.defer_candidate(lease, std::chrono::milliseconds(100));
+      return false;
+    }
+
+    auto release_new_copies = [&] {
+      for (const auto &copy : replacement) {
+        bool was_old = false;
+        for (const auto &old_copy : lease.copies())
+          if (copy.address == old_copy.address) was_old = true;
+        if (!was_old && copy.address != kInvalidAddress)
+          slots.release(copy.address);
+      }
+    };
+
+    size_t repair_attempts = 0;
+    while (repair_attempts < endpoints * kTotalCopiesForEc42) {
+      size_t missing = replacement.size();
+      for (size_t i = 0; i < replacement.size(); ++i) {
+        if (ec_recovery_endpoint_is_dead(replacement[i].domain)) {
+          missing = i;
+          break;
+        }
+      }
+      if (missing == replacement.size()) break;
+      ++repair_attempts;
+
+      bool repaired = false;
+      std::vector<bool> attempted(endpoints, false);
+      for (size_t target_step = 0; target_step < endpoints && !repaired;
+           ++target_step) {
+        const size_t endpoint =
+            (client_idx + static_cast<size_t>(lease.group_id()) +
+             repair_attempts + target_step) % endpoints;
+        if (attempted[endpoint]) continue;
+        attempted[endpoint] = true;
+        auto &heap = ::starfish::allocator::remote::remote_global_heap;
+        if (!heap.endpoint_is_eligible_for_allocation(endpoint) ||
+            ec_recovery_endpoint_is_dead(endpoint))
+          continue;
+        const DomainId domain = static_cast<DomainId>(endpoint);
+        bool domain_used = false;
+        for (size_t i = 0; i < replacement.size(); ++i) {
+          if (i != missing && replacement[i].domain == domain) {
+            domain_used = true;
+            break;
+          }
+        }
+        if (domain_used) continue;
+
+        const uint64_t address = slots.allocate(endpoint, lease.object_bytes());
+        if (address == ::starfish::allocator::remote::InvalidRemoteAddr)
+          continue;
+
+        bool copied = false;
+        for (size_t source_idx = 0; source_idx < replacement.size();
+             ++source_idx) {
+          const auto source = replacement[source_idx];
+          if (source_idx == missing ||
+              ec_recovery_endpoint_is_dead(source.domain))
+            continue;
+          bool source_ok = true;
+          size_t offset = 0;
+          while (offset < lease.object_bytes()) {
+            const size_t length = std::min<size_t>(
+                static_cast<size_t>(lease.object_bytes()) - offset,
+                scratch.slot.slot_size);
+            if (!budgeted_io(false, source.address + offset,
+                             scratch.slot.data[0], length, client_idx,
+                             scratch.slot.lkey) ||
+                !budgeted_io(true, address + offset, scratch.slot.data[0],
+                             length, client_idx, scratch.slot.lkey)) {
+              source_ok = false;
+              break;
+            }
+            offset += length;
+          }
+          if (source_ok) {
+            copied = true;
+            if (source_idx != 0) directory.note_surviving_read();
+            break;
+          }
+        }
+
+        if (copied) {
+          replacement[missing] = {domain, address};
+          repaired = true;
+        } else {
+          slots.release(address);
+        }
+      }
+
+      if (!repaired) {
+        release_new_copies();
+        directory.note_repair_failure();
+        directory.defer_candidate(lease, std::chrono::milliseconds(100));
+        return false;
+      }
+    }
+
+    bool all_live = true;
+    for (const auto &copy : replacement)
+      if (ec_recovery_endpoint_is_dead(copy.domain)) all_live = false;
+    if (!all_live ||
+        !directory.publish_repaired_replicas(lease.alias(), lease,
+                                             replacement)) {
+      release_new_copies();
+      directory.note_repair_failure();
+      directory.defer_candidate(lease, std::chrono::milliseconds(100));
+      return false;
+    }
+    return true;
+  };
+
+  const auto convert_split = [&](const Lease &lease, size_t client_idx,
+                                 bool fine_encoding) {
+    auto maintenance = directory.enter_maintenance();
+    if (!maintenance) return false;
     const size_t bytes = lease.object_bytes();
-    // An individual conversion can reclaim capacity immediately by encoding
-    // four fragments. A whole-object group with just one occupied slot would
-    // use six full slots and consume more space than the three replicas.
     const size_t fragment_bytes = ec_split::fragment_size(bytes);
     SmallObjectStripeManager::SlotGroupHandle group;
-    if (!manager.allocate_slot_group(fragment_bytes, &group)) return;
+    if (fragment_bytes == 0 ||
+        !manager.allocate_slot_group(fragment_bytes, &group)) {
+      directory.note_conversion_failure();
+      return false;
+    }
 
     ScratchLease scratch{ec_split_buffers_, {}};
-    bool durable = scratch.pool.acquire(group.slot_size, client_idx, &scratch.slot);
-    if (durable) {
-      auto &slot = scratch.slot;
-      for (size_t shard = 0; shard < ec_split::kDataSlots; ++shard)
-        std::memset(slot.data[shard], 0, slot.slot_size);
-      durable = read_any_replica(lease.copies(), [&](const ReplicaCopy &copy) {
-        for (size_t shard = 0; shard < ec_split::kDataSlots; ++shard) {
-          const size_t offset = shard * fragment_bytes;
-          if (offset >= bytes) break;
-          const size_t length = std::min(fragment_bytes, bytes - offset);
-          if (!temporary_replica_io(false, copy.address + offset, slot.data[shard],
-                                    length, client_idx, slot.lkey))
-            return false;
+    if (!scratch.pool.acquire(group.slot_size, client_idx, &scratch.slot) ||
+        !scratch.slot.valid() || scratch.slot.slot_size < group.slot_size) {
+      (void)manager.mark_dead_group(group.id);
+      directory.note_conversion_failure();
+      return false;
+    }
+    for (size_t shard = 0; shard < ec_split::kDataSlots; ++shard)
+      std::memset(scratch.slot.data[shard], 0, scratch.slot.slot_size);
+
+    bool readable = false;
+    const auto &copies = lease.copies();
+    for (size_t copy_idx = 0; copy_idx < copies.size() && !readable;
+         ++copy_idx) {
+      if (ec_recovery_endpoint_is_dead(copies[copy_idx].domain)) continue;
+      bool copy_ok = true;
+      for (size_t shard = 0; shard < ec_split::kDataSlots; ++shard) {
+        const size_t offset = shard * fragment_bytes;
+        if (offset >= bytes) break;
+        const size_t length = std::min(fragment_bytes, bytes - offset);
+        if (!budgeted_io(false, copies[copy_idx].address + offset,
+                         scratch.slot.data[shard], length, client_idx,
+                         scratch.slot.lkey)) {
+          copy_ok = false;
+          break;
         }
-        return true;
-      });
-      if (durable) {
-        const void *data[] = {slot.data[0], slot.data[1],
-                              slot.data[2], slot.data[3]};
-        design2::FineEcBudget::EncodeCharge charge(&fine_ec_budget_);
-        durable =
-            small_object_stripe_encode_shards(data, slot.parity, slot.slot_size);
       }
-      if (durable)
-        durable = manager.seal_split_slot_group(group.id, bytes);
-      for (size_t shard = 0; durable && shard < group.segments.size(); ++shard) {
-        durable = temporary_replica_io(
-            true, group.segments[shard].addr, scratch.segment(shard),
-            group.slot_size, client_idx, slot.lkey);
+      if (copy_ok) {
+        readable = true;
+        if (copy_idx != 0) directory.note_surviving_read();
       }
     }
-    if (durable) {
-      manager.mark_slot_group_durable(group.id);
-      if (directory.publish_ec(lease.alias(), lease, group.segments[0].addr,
-                               [allocator = &remote_allocator](uint64_t address) {
-                                 allocator->deallocate(address);
-                               }))
-        return;
+    if (!readable) {
+      (void)manager.mark_dead_group(group.id);
+      directory.note_conversion_failure();
+      return false;
     }
-    // All accepted writes have a terminal CQE even if a later shard failed.
-    // The directory still owns the replicas unless the application freed it.
-    (void)manager.mark_dead_group(group.id);
+
+    const void *data[] = {scratch.slot.data[0], scratch.slot.data[1],
+                          scratch.slot.data[2], scratch.slot.data[3]};
+    bool encoded = false;
+    // Admission already chose the layout. EncodeCharge waits for credit
+    // if another worker spent the allowance during the source reads.
+    {
+      design2::FineEcBudget::EncodeCharge charge(
+          fine_encoding ? &fine_ec_budget_ : nullptr);
+      encoded = small_object_stripe_encode_shards(
+          data, scratch.slot.parity, scratch.slot.slot_size);
+    }
+    if (!encoded || !manager.seal_split_slot_group(
+                        group.id, static_cast<uint32_t>(bytes))) {
+      (void)manager.mark_dead_group(group.id);
+      directory.note_conversion_failure();
+      return false;
+    }
+
+    for (size_t shard = 0; shard < group.segments.size(); ++shard) {
+      if (!budgeted_io(true, group.segments[shard].addr,
+                       scratch.segment(shard), group.slot_size, client_idx,
+                       scratch.slot.lkey)) {
+        (void)manager.mark_dead_group(group.id);
+        directory.note_conversion_failure();
+        return false;
+      }
+    }
+    manager.mark_slot_group_durable(group.id);
+    if (!directory.publish_ec(
+            lease.alias(), lease, group.segments[0].addr,
+            [allocator = &remote_allocator](uint64_t address) {
+              allocator->deallocate(address);
+            })) {
+      (void)manager.mark_dead_group(group.id);
+      directory.note_conversion_failure();
+      return false;
+    }
+    directory.note_conversion_split_objects(1);
+    return true;
+  };
+
+  struct ConvertedMember {
+    size_t candidate_index = 0;
+    uint64_t address = kInvalidAddress;
+    uint8_t shard = 0;
+  };
+
+  const auto convert_whole_batch = [&](const std::array<Lease, 32> &candidates,
+                                       const std::vector<size_t> &indices,
+                                       bool packed, size_t member_stride,
+                                       size_t fragment_stride, bool fine,
+                                       size_t client_idx) -> size_t {
+    auto maintenance = directory.enter_maintenance();
+    if (!maintenance || indices.empty()) return 0;
+    const uint32_t behavior_group =
+        candidates[indices.front()].group_id() <=
+                std::numeric_limits<uint32_t>::max()
+            ? static_cast<uint32_t>(candidates[indices.front()].group_id())
+            : std::numeric_limits<uint32_t>::max();
+    if (behavior_group >= ec_batch::kEcBatchBehaviorGroupCount) {
+      directory.note_conversion_failure();
+      return 0;
+    }
+
+    SmallObjectStripeManager::SlotGroupHandle group;
+    const bool allocated =
+        packed ? manager.allocate_packed_group(
+                     static_cast<uint32_t>(fragment_stride),
+                     static_cast<uint32_t>(member_stride), behavior_group,
+                     &group)
+               : manager.allocate_slot_group(member_stride, &group);
+    if (!allocated) {
+      directory.note_conversion_failure();
+      return 0;
+    }
+    const size_t expected_stride = packed ? fragment_stride : member_stride;
+    if (group.slot_size != expected_stride ||
+        group.slot_size > ec_batch::kEcSizeClassMaxSlotSize) {
+      (void)manager.mark_dead_group(group.id);
+      directory.note_conversion_failure();
+      return 0;
+    }
+
+    ScratchLease scratch{ec_split_buffers_, {}};
+    if (!scratch.pool.acquire(group.slot_size, client_idx, &scratch.slot) ||
+        !scratch.slot.valid() || scratch.slot.slot_size < group.slot_size) {
+      (void)manager.mark_dead_group(group.id);
+      directory.note_conversion_failure();
+      return 0;
+    }
+    for (size_t shard = 0; shard < ec_split::kDataSlots; ++shard)
+      std::memset(scratch.slot.data[shard], 0, scratch.slot.slot_size);
+
+    const size_t packed_per_shard =
+        packed ? group.slot_size / member_stride : 1;
+    const size_t packed_capacity =
+        packed ? ec_split::kDataSlots * packed_per_shard
+               : ec_split::kDataSlots;
+    const size_t take = std::min(indices.size(), packed_capacity);
+    std::array<uint32_t, ec_split::kDataSlots> object_sizes{};
+    uint8_t live_mask = 0;
+    std::array<ConvertedMember, 32> members{};
+    size_t staged = 0;
+    for (size_t item = 0; item < take; ++item) {
+      const size_t candidate_index = indices[item];
+      const auto &lease = candidates[candidate_index];
+      const size_t bytes = lease.object_bytes();
+      if (bytes == 0 || bytes > member_stride) {
+        directory.note_conversion_failure();
+        continue;
+      }
+
+      uint64_t address = kInvalidAddress;
+      uint8_t shard = 0;
+      if (packed) {
+        // Use parity[0] as a temporary registered source buffer. It is
+        // overwritten by the encoder after every readable member is copied.
+        if (!read_replica(lease, scratch.slot.parity[0], client_idx,
+                          scratch.slot.lkey)) {
+          directory.note_conversion_failure();
+          continue;
+        }
+        if (!manager.reserve_packed_slot(
+                group.id, static_cast<uint32_t>(staged),
+                static_cast<uint32_t>(bytes), &address)) {
+          directory.note_conversion_failure();
+          continue;
+        }
+        shard = static_cast<uint8_t>(staged / packed_per_shard);
+        const size_t offset =
+            (staged % packed_per_shard) * member_stride;
+        std::memcpy(static_cast<uint8_t *>(scratch.slot.data[shard]) + offset,
+                    scratch.slot.parity[0], bytes);
+      } else {
+        shard = static_cast<uint8_t>(staged);
+        if (!read_replica(lease, scratch.slot.data[shard], client_idx,
+                          scratch.slot.lkey)) {
+          directory.note_conversion_failure();
+          continue;
+        }
+        address = group.segments[shard].addr;
+        object_sizes[shard] = static_cast<uint32_t>(bytes);
+        live_mask |= static_cast<uint8_t>(1u << shard);
+      }
+      members[staged++] = {candidate_index, address, shard};
+    }
+
+    if (staged == 0) {
+      (void)manager.mark_dead_group(group.id);
+      return 0;
+    }
+
+
+    const void *data[] = {scratch.slot.data[0], scratch.slot.data[1],
+                          scratch.slot.data[2], scratch.slot.data[3]};
+    bool encoded = false;
+    {
+      design2::FineEcBudget::EncodeCharge charge(
+          fine ? &fine_ec_budget_ : nullptr);
+      encoded = small_object_stripe_encode_shards(
+          data, scratch.slot.parity, scratch.slot.slot_size);
+    }
+    const bool sealed =
+        encoded && (packed ? manager.seal_packed_group(group.id)
+                           : manager.seal_slot_group(
+                                 group.id, live_mask, object_sizes.data(),
+                                 behavior_group));
+    if (!sealed) {
+      (void)manager.mark_dead_group(group.id);
+      directory.note_conversion_failure();
+      return 0;
+    }
+
+    for (size_t shard = 0; shard < group.segments.size(); ++shard) {
+      if (!budgeted_io(true, group.segments[shard].addr,
+                       scratch.segment(shard), group.slot_size, client_idx,
+                       scratch.slot.lkey)) {
+        (void)manager.mark_dead_group(group.id);
+        directory.note_conversion_failure();
+        return 0;
+      }
+    }
+    manager.mark_slot_group_durable(group.id);
+
+    size_t published_count = 0;
+    for (size_t item = 0; item < staged; ++item) {
+      const auto &member = members[item];
+      if (directory.publish_durable_member(
+              candidates[member.candidate_index], member.address,
+              [allocator = &remote_allocator](uint64_t address) {
+                allocator->deallocate(address);
+              }))
+        ++published_count;
+    }
+    if (published_count == 0) return 0;
+    if (packed)
+      directory.note_conversion_packed(published_count, 1);
+    else
+      directory.note_conversion_whole_objects(published_count);
+    return published_count;
   };
 
   while (!stopping()) {
-    std::array<Directory::Lease, 32> candidates{};
+    std::array<Lease, 32> candidates{};
     const size_t count = directory.candidates(candidates.data(), candidates.size());
+    if (count == 0) {
+      Fibre::usleep(50'000);
+      continue;
+    }
+
+    std::array<ProtectionDecision, 32> decisions{};
+    std::array<bool, 32> eligible{};
+    std::array<bool, 32> failed_backing{};
+    std::array<bool, 32> live_backing{};
+    std::array<bool, 32> processed{};
+    const bool replication_slack =
+        directory.budget_slack(kTotalCopiesForEc42);
+    const bool fine_available = fine_ec_budget_.allows_fine();
+    for (size_t i = 0; i < count; ++i) {
+      const auto &lease = candidates[i];
+      if (!lease || lease.kind() != Kind::Replicated) continue;
+      failed_backing[i] = has_failed_replica(lease);
+      live_backing[i] = has_live_replica(lease);
+      const auto predicates = protection_profiles_.predicates(
+          static_cast<uint32_t>(lease.group_id()), lease.object_bytes(),
+          lease.region_key(), replication_slack, fine_available);
+      if (!failed_backing[i] && predicates.transient &&
+          !predicates.stable_cold && replication_slack)
+        continue;
+      eligible[i] = true;
+      decisions[i] = design2::behavior_group::choose_ec_protection(
+          predicates, fine_available,
+          lease.object_bytes() <= ec_batch::kEcSizeClassMaxSlotSize);
+    }
+
     for (size_t i = 0; i < count && !stopping(); ++i) {
-      auto lease = std::move(candidates[i]);
-      const auto predicates =
-          protection_profiles_.predicates(lease.group_id(), lease.object_bytes());
-      if (!predicates.transient || predicates.stable_cold ||
-          !directory.budget_slack()) {
-        convert(lease, rdma::thread_info.thread_id);
+      if (!eligible[i] || !failed_backing[i]) continue;
+      if (!live_backing[i]) {
+        directory.note_repair_failure();
+        directory.defer_candidate(candidates[i],
+                                  std::chrono::milliseconds(500));
+        processed[i] = true;
+        continue;
+      }
+      if (repair_replicas(candidates[i], rdma::thread_info.thread_id) ||
+          !has_live_replica(candidates[i]))
+        processed[i] = true;
+    }
+
+    for (size_t i = 0; i < count && !stopping(); ++i) {
+      if (!eligible[i] || processed[i]) continue;
+      const auto &lease = candidates[i];
+      if (decisions[i].object_layout == ObjectLayout::Split) {
+        if (!convert_split(lease, rdma::thread_info.thread_id,
+                           decisions[i].ec_granularity == EcGranularity::Fine))
+          directory.defer_candidate(lease, std::chrono::milliseconds(100));
+        processed[i] = true;
+        continue;
+      }
+
+      const size_t bin = ::starfish::allocator::bin_from_wsize(
+          ::starfish::allocator::wsize_from_size(lease.object_bytes()));
+      std::vector<size_t> all_matches;
+      std::vector<size_t> region_matches;
+      for (size_t j = i; j < count; ++j) {
+        if (!eligible[j] || processed[j] ||
+            decisions[j] != decisions[i] ||
+            candidates[j].group_id() != lease.group_id() ||
+            ::starfish::allocator::bin_from_wsize(
+                ::starfish::allocator::wsize_from_size(
+                    candidates[j].object_bytes())) != bin)
+          continue;
+        all_matches.push_back(j);
+        if (lease.region_key() != 0 &&
+            candidates[j].region_key() == lease.region_key())
+          region_matches.push_back(j);
+      }
+      const auto &matches =
+          region_matches.size() >= 2 ? region_matches : all_matches;
+      const size_t member_stride =
+          ::starfish::allocator::get_bin_size(bin);
+      if (member_stride == 0 ||
+          member_stride > ec_batch::kEcSizeClassMaxSlotSize) {
+        directory.note_conversion_failure();
+        directory.defer_candidate(lease, std::chrono::milliseconds(100));
+        processed[i] = true;
+        continue;
+      }
+
+      const bool coarse =
+          decisions[i].ec_granularity == EcGranularity::CoarsePacked;
+      bool packed =
+          decisions[i].ec_granularity != EcGranularity::Fine &&
+          member_stride <= ec_batch::kEcSizeClassMaxSlotSize / 2;
+      size_t fragment_stride = member_stride;
+      size_t take = std::min(matches.size(), ec_split::kDataSlots);
+      if (packed) {
+        const size_t minimum_members_per_shard =
+            coarse && member_stride <=
+                          ec_batch::kEcSizeClassMaxSlotSize / 4
+                ? 4
+                : 2;
+        const size_t per_shard_needed = std::max(
+            minimum_members_per_shard, (matches.size() + 3) / 4);
+        const size_t requested = per_shard_needed * member_stride;
+        fragment_stride = 64;
+        while (fragment_stride < requested &&
+               fragment_stride < ec_batch::kEcSizeClassMaxSlotSize)
+          fragment_stride <<= 1;
+        fragment_stride =
+            std::min(fragment_stride, ec_batch::kEcSizeClassMaxSlotSize);
+        const size_t capacity =
+            ec_split::kDataSlots * (fragment_stride / member_stride);
+        take = std::min(matches.size(), capacity);
+      }
+
+      std::vector<size_t> batch(matches.begin(), matches.begin() + take);
+      const size_t converted = convert_whole_batch(
+          candidates, batch, packed, member_stride, fragment_stride,
+          decisions[i].ec_granularity == EcGranularity::Fine,
+          rdma::thread_info.thread_id);
+      for (const size_t index : batch) {
+        processed[index] = true;
+        if (!directory.find(candidates[index].alias()))
+          continue;
+        const auto current = directory.find(candidates[index].alias());
+        if (current && current.kind() == Kind::Replicated)
+          directory.defer_candidate(candidates[index],
+                                   std::chrono::milliseconds(100));
+      }
+      if (converted == 0) {
+        for (const size_t index : batch)
+          directory.defer_candidate(candidates[index],
+                                    std::chrono::milliseconds(100));
       }
     }
     Fibre::usleep(10'000);

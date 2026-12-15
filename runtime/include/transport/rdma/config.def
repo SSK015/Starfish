@@ -42,6 +42,7 @@ CONFIG(bool, behavior_group, false)
 // Opt-in transactional dead-slot reuse for size-classed KV EC. MG split and
 // the established immutable ec_batch path remain unchanged by default.
 CONFIG(bool, ft_incremental_update, false)
+CONFIG(size_t, ft_reclaim_dead_ratio_bp, 2500)
 // Keep the original participant RPC implementation available. Opt-in worker
 // RMW uses only one-sided RDMA; both endpoints must parse the same config.
 CONFIG(bool, ft_incremental_one_sided, false)
@@ -58,6 +59,7 @@ CONFIG(size_t, ft_rebuild_bandwidth_mbps, 2500)
 // list is one explicit, ordered failure-domain ID per configured endpoint.
 CONFIG(size_t, ft_replica_memory_budget_bytes, 0)
 CONFIG(size_t, ft_replica_bandwidth_budget_bytes_per_sec, 0)
+CONFIG(size_t, ft_replica_message_budget_per_sec, 1000000)
 CONFIG(std::vector<size_t>, ft_replica_failure_domains, {})
 CONFIG(size_t, ft_small_object_cutoff, 4096)
 // Each remote shard has the same size as a local allocator region (256 KiB).

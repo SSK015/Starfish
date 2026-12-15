@@ -13,7 +13,7 @@ namespace starfish::allocator::remote {
 RemoteGlobalHeap remote_global_heap;
 }  // namespace starfish::allocator::remote
 
-int main() {
+int main(int argc, char **) {
   using namespace starfish;
   using Manager = cache::SmallObjectStripeManager;
   auto &heap = allocator::remote::remote_global_heap;
@@ -25,6 +25,15 @@ int main() {
   config.ft_standby_endpoint = 6;
   config.server_buffer_size = 2 * region_bytes;
   config.remote_total = config.server_count * config.server_buffer_size;
+  // Match runtime_init ordering. In the behavior run the global heap already
+  // exists when routing turns on. Recipes allocate from the flat lists even
+  // while ordinary objects compete for whole EC regions on the same hosts.
+  if (argc > 1) {
+    config.behavior_group = true;
+    config.enable_region_resident_placement = true;
+    behavior_group_runtime::configure(true);
+    assert(simple_region_heat::remote_grouping_enabled());
+  }
   heap.register_remote(config.remote_total);
   Manager manager;
   manager.init(config.remote_total, rdma::Configure::ft_ec_shard_size_bytes);

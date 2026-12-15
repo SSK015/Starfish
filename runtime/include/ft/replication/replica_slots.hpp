@@ -149,6 +149,28 @@ class SlotPool {
     return addr;
   }
 
+  // Approximate heap metadata retained by the pool. This includes free-slot
+  // vectors and hash-table buckets, so shutdown reports account for both live
+  // objects and allocator overhead.
+  size_t metadata_bytes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    size_t bytes = sizeof(*this);
+    bytes += classes_.size() *
+             (sizeof(std::map<Key, ClassPool>::value_type) +
+              3 * sizeof(void *));
+    for (const auto &entry : classes_) {
+      for (const auto &slab : entry.second.slabs) {
+        bytes += sizeof(Slab) + 3 * sizeof(void *);
+        bytes += slab.free_slots.capacity() * sizeof(size_t);
+      }
+    }
+    bytes += live_slots_.bucket_count() * sizeof(void *);
+    bytes += live_slots_.size() *
+             (sizeof(std::unordered_map<uint64_t, LiveSlot>::value_type) +
+              2 * sizeof(void *));
+    return bytes;
+  }
+
   // The allocation contract requires one release per successful allocate.
   // Unknown/stale addresses are ignored rather than freeing another slab.
   void release(uint64_t addr) {
@@ -237,7 +259,7 @@ class SlotPool {
     return addr;
   }
 
-  std::mutex mutex_;
+  mutable std::mutex mutex_;
   std::map<Key, ClassPool> classes_;
   std::unordered_map<uint64_t, LiveSlot> live_slots_;
   size_t capacity_bytes_ = 0;

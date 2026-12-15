@@ -272,6 +272,92 @@ void test_delta_full_encode_and_commit_orders() {
   }
 }
 
+void test_packed_member_range_prepare_and_delta() {
+  constexpr size_t kShardBytes = 2048;
+  constexpr size_t kOffset = 512;
+  constexpr size_t kSpan = 256;
+  constexpr uint8_t kDataShard = 2;
+  std::array<std::vector<uint8_t>, 6> shards;
+  for (auto &shard : shards) shard.resize(kShardBytes);
+  for (size_t shard = 0; shard < 4; ++shard)
+    for (size_t i = 0; i < kShardBytes; ++i)
+      shards[shard][i] =
+          static_cast<uint8_t>(0x21u + shard * 19u + i * 7u);
+  const void *data[4] = {shards[0].data(), shards[1].data(),
+                         shards[2].data(), shards[3].data()};
+  void *parity[2] = {shards[4].data(), shards[5].data()};
+  assert(small_object_stripe_encode_shards(data, parity, kShardBytes));
+  const auto initial = shards;
+
+  auto expected = initial;
+  Message data_prepare = make_request(
+      Op::DataPrepare, 11, 0, 0, 0, kOffset, static_cast<uint16_t>(kSpan));
+  for (size_t i = 0; i < kSpan; ++i)
+    data_prepare.payload[i] = static_cast<uint8_t>(0xd1u + i * 3u);
+  std::memcpy(expected[kDataShard].data() + kOffset, data_prepare.payload,
+              kSpan);
+  const void *next_data[4] = {expected[0].data(), expected[1].data(),
+                              expected[2].data(), expected[3].data()};
+  void *next_parity[2] = {expected[4].data(), expected[5].data()};
+  assert(small_object_stripe_encode_shards(next_data, next_parity,
+                                           kShardBytes));
+
+  Participant data_part(shards[kDataShard].data(), kShardBytes, 2);
+  Participant p0_part(shards[4].data(), kShardBytes, 2);
+  Participant p1_part(shards[5].data(), kShardBytes, 2);
+  Message response{};
+  assert(submit(data_part, data_prepare, response) == Status::Ok);
+  for (size_t i = 0; i < kSpan; ++i) {
+    assert(response.payload[i] ==
+           (initial[kDataShard][kOffset + i] ^ data_prepare.payload[i]));
+  }
+  assert(shards == initial);
+  const Message old_data_delta = response;
+
+  Message overlapping =
+      make_request(Op::DataPrepare, 1, 1, 0, 0, kOffset + 64, 64);
+  fill_payload(overlapping, 0x47);
+  assert(submit(data_part, overlapping, response) == Status::Conflict);
+
+  std::array<uint8_t, kSpan> p0_delta{}, p1_delta{};
+  assert(small_object_stripe_encode_parity_delta(
+      kDataShard, old_data_delta.payload, kSpan, p0_delta.data(),
+      p1_delta.data()));
+  Message p0 = make_request(Op::ParityPrepare, 11, 0, 0, 1, kOffset,
+                            static_cast<uint16_t>(kSpan));
+  Message p1 = make_request(Op::ParityPrepare, 11, 0, 0, 2, kOffset,
+                            static_cast<uint16_t>(kSpan));
+  std::memcpy(p0.payload, p0_delta.data(), kSpan);
+  std::memcpy(p1.payload, p1_delta.data(), kSpan);
+  assert(submit(p0_part, p0, response) == Status::Ok);
+  assert(submit(p1_part, p1, response) == Status::Ok);
+  assert(shards == initial);
+
+  Message commit = data_prepare;
+  commit.op = Op::Commit;
+  assert(submit(data_part, commit, response) == Status::Ok);
+  commit = p0;
+  commit.op = Op::Commit;
+  assert(submit(p0_part, commit, response) == Status::Ok);
+  commit = p1;
+  commit.op = Op::Commit;
+  assert(submit(p1_part, commit, response) == Status::Ok);
+  assert(shards == expected);
+}
+
+void test_incremental_cost_gate() {
+  using namespace starfish::rdma::ec_update;
+  assert(incremental_2pc_is_cheaper(256, 4096));
+  assert(!incremental_2pc_is_cheaper(8, 8));
+  assert(reclaim_dead_ratio_met(1, 4, 2500));
+  assert(!reclaim_dead_ratio_met(1, 8, 2500));
+  assert(!reclaim_dead_ratio_met(0, 0, 2500));
+  assert(incremental_2pc_cost_bytes(256) ==
+         4u * 256u + 12u * kHeaderBytes);
+  assert(full_group_write_cost_bytes(4096) ==
+         6u * 4096u + 6u * kHeaderBytes);
+}
+
 // Model a memory endpoint disappearing after the COMMIT decision but before
 // its image was installed (or after installation with its ACK lost). Only
 // surviving participants are required to finish; recovery must match a fresh
@@ -343,6 +429,8 @@ int main() {
   test_normal_replay_abort_and_fences();
   test_overlap_and_failure_paths();
   test_delta_full_encode_and_commit_orders();
+  test_packed_member_range_prepare_and_delta();
+  test_incremental_cost_gate();
   test_failure_during_commit();
   return 0;
 }

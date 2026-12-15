@@ -161,7 +161,29 @@ void test_include_and_non_byte_fields() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char **argv) {
+  Configure mixed;
+  mixed.server_count = 6;
+  mixed.server_addrs = "10.0.0.1,10.0.0.2,10.0.0.3,10.0.0.4,10.0.0.5,10.0.0.6";
+  mixed.server_ports = "1,2,3,4,5,6";
+  mixed.ft_method = "ec_batch";
+  mixed.exclusive_cache = true;
+  mixed.behavior_group = true;
+  mixed.ft_incremental_update = true;
+  mixed.ft_replica_memory_budget_bytes = 1u << 24;
+  mixed.ft_replica_bandwidth_budget_bytes_per_sec = 1u << 26;
+  mixed.ft_replica_failure_domains = {0, 1, 2, 3, 4, 5};
+  assert(mixed.ft_reclaim_dead_ratio_bp == 2500);
+  if (argc == 2) {
+    const std::string option(argv[1]);
+    if (option == "zero_messages") mixed.ft_replica_message_budget_per_sec = 0;
+    if (option == "duplicate") mixed.ft_replica_failure_domains[5] = 4;
+    if (option == "threshold") mixed.ft_reclaim_dead_ratio_bp = 10001;
+    if (option == "one_sided") mixed.ft_incremental_one_sided = true;
+  }
+  mixed.post_process_config();
+  mixed.validate_temporary_replication_config();
+  assert(mixed.temporary_replication_enabled() && mixed.is_ec_batch_mode());
   test_byte_token_validation();
   test_defaults_and_numeric_fields();
   test_include_and_non_byte_fields();

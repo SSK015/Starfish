@@ -16,7 +16,8 @@ bool ConcurrentArrayCache::stage_ec_incremental_object(EvictBufferSet &buffers,
                                                        size_t size,
                                                        FarObjectEntry *entry,
                                                        uint32_t behavior) {
-  if (!ec_update_workers_ || !buffers.direct_builder ||
+  if (!::starfish::get_config().ft_incremental_update ||
+      !ec_update_workers_ || !buffers.direct_builder ||
       ec_batch_uses_split(size))
     return false;
   auto *block = static_cast<::starfish::allocator::BlockHead *>(source) - 1;
@@ -28,13 +29,31 @@ bool ConcurrentArrayCache::stage_ec_incremental_object(EvictBufferSet &buffers,
   auto &worker = ec_update_workers_[buffers.direct_owner];
   if (worker.count == rdma::ec_update::kSlots)
     flush_ec_incremental_objects(buffers, rdma::thread_info.thread_id);
-  SmallObjectStripeManager::SlotReuse reservation;
+  auto &manager = remote_allocator.small_object_stripe_manager();
+  SmallObjectStripeManager::EcUpdateReservation reservation;
   {
     profile::evict_breakdown::Scope timer(
         buffers.breakdown, profile::evict_breakdown::Stage::GroupAllocate);
-    if (!remote_allocator.small_object_stripe_manager().begin_slot_reuse(
-            size, behavior, &reservation))
+    if (!manager.begin_ec_update_reuse(size, behavior, &reservation))
       return false;
+  }
+  const auto &config = ::starfish::get_config();
+  const bool dead_ratio_triggered =
+      rdma::ec_update::reclaim_dead_ratio_met(
+          reservation.dead_slots, reservation.capacity_slots,
+          config.ft_reclaim_dead_ratio_bp);
+  const bool region_slot_pressure =
+      !manager.has_unallocated_group_slot(reservation.group.bin);
+  const bool update_fits_protocol =
+      reservation.write_bytes <= rdma::ec_update::kMaxBytes;
+  const bool update_is_cheaper =
+      rdma::ec_update::incremental_2pc_is_cheaper(
+          reservation.write_bytes, reservation.group.slot_size);
+  if ((!dead_ratio_triggered && !region_slot_pressure) ||
+      !update_fits_protocol || !update_is_cheaper) {
+    if (!manager.abort_ec_update_reuse(reservation))
+      ERROR("ec_update: failed to release rejected reservation");
+    return false;
   }
   const size_t position = worker.count++;
   auto &transaction = worker.transactions[position];
@@ -48,7 +67,8 @@ bool ConcurrentArrayCache::stage_ec_incremental_object(EvictBufferSet &buffers,
   // Only a reservation is visible here, not a REMOTE object. EVICTING's write
   // ref and the borrowed source prevent free/mutation until COMMIT finishes.
   entry->set_remote_addr(
-      reservation.group.segments[reservation.data_shard].addr);
+      reservation.group.segments[reservation.data_shard].addr +
+      reservation.byte_offset);
   if (worker.count == rdma::ec_update::kSlots)
     flush_ec_incremental_objects(buffers, rdma::thread_info.thread_id);
   return true;
@@ -94,12 +114,15 @@ void ConcurrentArrayCache::flush_ec_incremental_objects(EvictBufferSet &buffers,
         m.participant = p;
         m.response = 0;
         m.reserved = 0;
-        m.offset = config.map_remote_addr(segment(i, p).addr).second;
-        m.bytes = t.reservation.group.slot_size;
+        m.offset = config
+                       .map_remote_addr(segment(i, p).addr +
+                                        t.reservation.byte_offset)
+                       .second;
+        m.bytes = static_cast<uint16_t>(t.reservation.write_bytes);
         if (op == Op::DataPrepare) {
           std::memcpy(m.payload, t.source, t.reservation.size);
           std::memset(m.payload + t.reservation.size, 0,
-                      m.bytes - t.reservation.size);
+                      static_cast<size_t>(m.bytes) - t.reservation.size);
         }
         transport->arm(x);
       }
@@ -193,7 +216,7 @@ void ConcurrentArrayCache::flush_ec_incremental_objects(EvictBufferSet &buffers,
         buffers.breakdown, profile::evict_breakdown::Stage::Encode);
     if (!small_object_stripe_encode_parity_delta(
             t.reservation.data_shard, transport->get(owner, i, 0).reply.payload,
-            t.reservation.group.slot_size, p0.request.payload,
+            t.reservation.write_bytes, p0.request.payload,
             p1.request.payload))
       ERROR("ec_update: ISA-L delta encode rejected");
   }
@@ -233,7 +256,7 @@ void ConcurrentArrayCache::flush_ec_incremental_objects(EvictBufferSet &buffers,
         if (!ec_recovery_endpoint_is_dead(segment(i, p).endpoint_idx) &&
             !ok(i, p))
           ERROR("ec_update: participant refused irrevocable COMMIT");
-      if (!manager.commit_slot_reuse(t.reservation))
+      if (!manager.commit_ec_update_reuse(t.reservation))
         ERROR("ec_update: stale commit reservation");
       ++worker.committed;
       worker.payload_bytes += t.reservation.size;
@@ -242,7 +265,7 @@ void ConcurrentArrayCache::flush_ec_incremental_objects(EvictBufferSet &buffers,
       ::starfish::allocator::release_ec_write_source(block);
       complete_evict_writeback(t.source);
     } else {
-      if (!manager.abort_slot_reuse(t.reservation))
+      if (!manager.abort_ec_update_reuse(t.reservation))
         ERROR("ec_update: stale abort reservation");
       ++worker.aborted;
       auto *block =

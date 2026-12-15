@@ -91,7 +91,7 @@ retry:
         if (::starfish::behavior_group_runtime::enabled()) {
           protection_profiles_.note_read_request(
               current_behavior_group(entry),
-              reinterpret_cast<uintptr_t>(&entry), obj.size);
+              reinterpret_cast<uintptr_t>(&entry), obj.size, profile_region_for_entry(entry));
         }
         this->post_read_request_with_idx(obj, client_idx, sync_batch_eligible);
         scope_diag::posted(diag_fibre);
@@ -188,7 +188,7 @@ retry:
     if (invalidate_retained_backup_for_write(entry, obj.size)) {
       if (::starfish::behavior_group_runtime::enabled()) {
         protection_profiles_.note_invalidation(
-            current_behavior_group(entry), reinterpret_cast<uintptr_t>(&entry));
+            current_behavior_group(entry), reinterpret_cast<uintptr_t>(&entry), entry.load_state().size, profile_region_for_entry(entry));
       }
       old_state = entry.load_state(std::memory_order::relaxed);
       // The helper released the move lock before returning. A Resident
@@ -299,7 +299,7 @@ retry:
         if (::starfish::behavior_group_runtime::enabled()) {
           protection_profiles_.note_read_request(
               current_behavior_group(entry),
-              reinterpret_cast<uintptr_t>(&entry), obj.size);
+              reinterpret_cast<uintptr_t>(&entry), obj.size, profile_region_for_entry(entry));
         }
         this->post_read_request_with_idx(obj, client_idx, sync_batch_eligible);
         scope_diag::posted(diag_fibre);

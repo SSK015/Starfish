@@ -9,6 +9,8 @@
 #include <iostream>
 #include <mutex>
 #include <set>
+#include <sstream>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -155,6 +157,13 @@ bool test_immutable_leases_and_rep_to_ec_swap() {
   CHECK(ec_lease.ec_address() == 9001);
   CHECK(ec_lease.generation() == replica_lease.generation() + 1);
   CHECK(!directory.publish_ec(alias, replica_lease, 9002, release_ec));
+  std::vector<uint64_t> discarded;
+  for (uint64_t address : {9003, 9004}) {
+    CHECK(!directory.publish_durable_member(
+        replica_lease, address, [&](uint64_t a) { discarded.push_back(a); }));
+  }
+  CHECK(discarded.size() == 2 && discarded[0] == 9003 && discarded[1] == 9004);
+  CHECK(directory.find(alias).ec_address() == 9001);
   CHECK(directory.erase(alias));
   CHECK(!directory.find(alias));
   CHECK(replicas_freed.load() == 0 && ec_freed.load() == 0);
@@ -257,6 +266,120 @@ bool test_concurrent_insert_swap_erase_and_read_leases() {
   return true;
 }
 
+
+bool test_message_budget_tracks_inflight_and_rolling_events() {
+  Directory directory;
+  CHECK(directory.initialize(1000, 1000, 2, 1s));
+  {
+    auto pending = directory.reserve(100, 200, 2);
+    CHECK(pending);
+    const auto reserved = directory.budget_snapshot();
+    CHECK(reserved.bandwidth_inflight_bytes == 200);
+    CHECK(reserved.messages_inflight == 2);
+    CHECK(!directory.reserve(1, 1, 1));
+  }
+  auto cancelled = directory.budget_snapshot();
+  CHECK(cancelled.memory_used_bytes == 0);
+  CHECK(cancelled.bandwidth_used_bytes == 0);
+  CHECK(cancelled.messages_used == 0);
+  CHECK(cancelled.messages_inflight == 0);
+
+  auto submitted = directory.reserve(100, 200, 2);
+  CHECK(submitted && submitted.mark_transfer_started());
+  CHECK(submitted.finish_transfer());
+  const auto committed = directory.budget_snapshot();
+  CHECK(committed.bandwidth_used_bytes == 200);
+  CHECK(committed.messages_used == 2);
+  submitted = Directory::Credit{};
+  const auto after_window =
+      starfish::cache::design2::temporary_replica::Clock::now() + 2s;
+  const auto expired = directory.budget_snapshot(after_window);
+  CHECK(expired.bandwidth_used_bytes == 0);
+  CHECK(expired.messages_used == 0);
+  return true;
+}
+
+bool test_maintenance_traffic_progresses_without_rep_admission_slack() {
+  Directory directory;
+  CHECK(directory.initialize(1000, 1000, 4, 1s));
+  auto existing = directory.reserve(500, 500, 3);
+  CHECK(existing && existing.mark_transfer_started());
+  CHECK(existing.finish_transfer());
+  existing = Directory::Credit{};
+
+  auto maintenance = directory.enter_maintenance();
+  CHECK(maintenance);
+  CHECK(!directory.reserve(1, 1, 1));
+  auto traffic = directory.reserve_traffic(500, 1);
+  CHECK(traffic);
+  CHECK(traffic.note_transfer_posted(500, 1));
+  CHECK(traffic.finish_transfer());
+  const auto snapshot = directory.budget_snapshot();
+  CHECK(snapshot.bandwidth_used_bytes == 1000);
+  CHECK(snapshot.messages_used == 4);
+  CHECK(!directory.budget_slack());
+  maintenance.reset();
+  return true;
+}
+
+bool test_repair_publication_keeps_old_leases_safe() {
+  Directory directory;
+  CHECK(directory.initialize(4096, 4096, 100, 1s));
+  CHECK(directory.metadata_bytes() >= sizeof(Directory));
+  std::atomic<std::size_t> released_copies{0};
+  const auto original = copies_for(100, 20);
+  auto credit = directory.reserve(300, 300, 3);
+  CHECK(credit && credit.mark_transfer_started());
+  const Cleanup cleanup = [&](std::uint64_t, const CopyList &released) {
+    for (const auto &copy : released)
+      if (copy.address !=
+          starfish::cache::design2::temporary_replica::kInvalidAddress)
+        ++released_copies;
+  };
+  const Alias alias =
+      directory.insert(77, 100, original, cleanup, std::move(credit), 0xabc);
+  CHECK(alias != 0);
+  Lease old_lease = directory.find(alias);
+  CHECK(old_lease && old_lease.region_key() == 0xabc);
+
+  auto repaired = original;
+  repaired[0] = {23, 9001};
+  CHECK(directory.publish_repaired_replicas(alias, old_lease, repaired));
+  Lease current = directory.find(alias);
+  CHECK(current && current.kind() == Kind::Replicated);
+  CHECK(current.generation() == old_lease.generation() + 1);
+  CHECK(current.copies() == repaired);
+  CHECK(released_copies.load() == 0);
+
+  old_lease = Lease{};
+  CHECK(released_copies.load() == 1);
+  CHECK(directory.erase(alias));
+  CHECK(released_copies.load() == 1);
+  current = Lease{};
+  CHECK(released_copies.load() == 4);
+  const auto stats = directory.stats_snapshot();
+  CHECK(stats.repairs_succeeded == 1);
+  CHECK(stats.reclaimed_copies == 4);
+  CHECK(stats.reclaimed_bytes == 400);
+  CHECK(stats.reclaimed_objects == 1);
+  CHECK(directory.budget_snapshot().memory_used_bytes == 0);
+  std::ostringstream output;
+  directory.print_stats(output);
+  CHECK(output.str().find("repairs_succeeded=1") != std::string::npos);
+  return true;
+}
+
+bool test_fine_ec_budget_exhaustion_selects_coarse_fallback() {
+  ProtectionPredicates predicates{.frequent_lifecycle = true};
+  const auto decision =
+      starfish::cache::design2::behavior_group::choose_ec_protection(
+          predicates, false, true);
+  CHECK(decision.method == ProtectionMethod::ErasureCoding);
+  CHECK(decision.ec_granularity ==
+        starfish::cache::design2::behavior_group::EcGranularity::CoarsePacked);
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -265,7 +388,11 @@ int main() {
       !test_started_bandwidth_stays_reserved_until_completion() ||
       !test_immutable_leases_and_rep_to_ec_swap() ||
       !test_rejects_duplicate_domains_without_taking_cleanup() ||
-      !test_concurrent_insert_swap_erase_and_read_leases())
+      !test_concurrent_insert_swap_erase_and_read_leases() ||
+      !test_message_budget_tracks_inflight_and_rolling_events() ||
+      !test_maintenance_traffic_progresses_without_rep_admission_slack() ||
+      !test_repair_publication_keeps_old_leases_safe() ||
+      !test_fine_ec_budget_exhaustion_selects_coarse_fallback())
     return 1;
   std::cout << "TEMPORARY_REPLICA_TEST_OK\n";
   return 0;

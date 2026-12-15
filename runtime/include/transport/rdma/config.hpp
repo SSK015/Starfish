@@ -201,6 +201,8 @@ struct Configure {
   }
 
   void post_process_config() {
+    if (ft_reclaim_dead_ratio_bp > 10000)
+      config_error("ft_reclaim_dead_ratio_bp must be in [0,10000]");
     if (profiling_method == "fine-grained") {
       profiling_method = "fine_grained";
     } else if (profiling_method == "coarse-grained" ||
@@ -351,10 +353,11 @@ struct Configure {
       config_error(
           "temporary replication requires both replica memory and bandwidth budgets");
     }
-    if (!behavior_group || ft_incremental_update || ft_incremental_one_sided) {
-      config_error(
-          "temporary replication requires behavior_group=1 and immutable EC");
-    }
+    if (!behavior_group || ft_incremental_one_sided)
+      config_error("temporary replication requires behavior_group=1 and "
+                   "fresh EC or two-phase updates");
+    if (!ft_replica_message_budget_per_sec)
+      config_error("temporary replication requires a positive message budget");
     if (server_count < 1 ||
         ft_replica_failure_domains.size() !=
             static_cast<size_t>(server_count)) {
@@ -372,7 +375,8 @@ struct Configure {
     }
 
     const size_t endpoint_count = static_cast<size_t>(server_count);
-    const size_t standby_count = ft_standby_endpoint >= 0 ? 1 : 0;
+    const size_t standby_count = ft_standby_endpoint < 0 ? 0 :
+        (ft_background_rebuild && ft_background_rebuild_failures == 2 ? 2 : 1);
     if (endpoint_count < standby_count ||
         endpoint_count - standby_count < ft_ec_batch_endpoint_count) {
       config_error(
@@ -728,6 +732,7 @@ struct Configure {
     std::cout << "ft_incremental_update: " << ft_incremental_update
               << " protocol="
               << (ft_incremental_one_sided ? "one-sided-rmw" : "prepare-commit")
+              << " reclaim_dead_ratio_bp=" << ft_reclaim_dead_ratio_bp
               << " dead_slot_only=1" << std::endl;
     std::cout << "ft_incremental_one_sided: " << ft_incremental_one_sided
               << " worker_private=1" << std::endl;
@@ -737,6 +742,7 @@ struct Configure {
                 << " memory_budget_bytes=" << ft_replica_memory_budget_bytes
                 << " bandwidth_budget_bytes_per_sec="
                 << ft_replica_bandwidth_budget_bytes_per_sec
+                << " message_budget_per_sec=" << ft_replica_message_budget_per_sec
                 << " failure_domains=";
       for (size_t i = 0; i < ft_replica_failure_domains.size(); ++i) {
         if (i != 0) std::cout << ',';

@@ -5,7 +5,7 @@
 
 namespace starfish::cache::ec_update_runtime {
 struct Transaction {
-  SmallObjectStripeManager::SlotReuse reservation;
+  SmallObjectStripeManager::EcUpdateReservation reservation;
   void *source = nullptr;
   uint64_t generation = 0;
   bool prepared = false;

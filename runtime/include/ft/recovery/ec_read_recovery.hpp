@@ -29,6 +29,7 @@
 // consults it behind Configure::is_ec_batch_mode().
 // ---------------------------------------------------------------------------
 #pragma once
+#include <cstring>
 
 #include <algorithm>
 #include <array>
@@ -193,6 +194,23 @@ inline uint8_t ec_read_selected_mask(uint8_t alive_mask) {
     ++selected_count;
   }
   return selected;
+}
+
+// The direct read can fail just before a repair publishes its redirect.
+// A subsequently collected, generation-checked read set may therefore
+// already contain the requested slice. A decoder requires a *missing*
+// target, so copy this slice instead of passing it as its own survivor.
+inline bool restore_object_slice(
+    uint8_t target, const uint8_t indices[kStripeCodecDataShards],
+    const void *const sources[kStripeCodecDataShards], void *dst, size_t bytes) {
+  if (target >= kStripeCodecDataShards || dst == nullptr) return false;
+  for (size_t i = 0; i < kStripeCodecDataShards; ++i) {
+    if (indices[i] != target) continue;
+    if (sources[i] == nullptr) return false;
+    std::memcpy(dst, sources[i], bytes);
+    return true;
+  }
+  return small_object_stripe_rebuild_one(target, indices, sources, dst, bytes);
 }
 
 inline EcReadPlan make_ec_read_plan(uint8_t alive_mask, uint8_t own_shard_idx) {

@@ -860,9 +860,12 @@ class RemoteGlobalHeap {
     return &regions[addr / RegionSize];
   }
 
- public:
-  RemoteGlobalHeap() {
+  // The process-wide heap is constructed before runtime_init selects the
+  // behavior policy. Bind the routing lists at registration, before the
+  // first flat allocation (including recipe-backed writeback) can run.
+  void configure_usable_lists() {
     if (six_group::list_only_six::enabled()) {
+      if (list_only_six_children) return;
       list_only_six_children = std::make_unique<RemoteRegionList[]>(
           RegionBinCount * six_group::list_only_six::kChildCount);
       for (size_t bin = 0; bin < RegionBinCount; ++bin) {
@@ -882,6 +885,9 @@ class RemoteGlobalHeap {
       for (auto &list : usable_region_list) list.enable_group_index();
     }
   }
+
+ public:
+  RemoteGlobalHeap() = default;
 
   ~RemoteGlobalHeap() {
     std::cout << "used memory: " << get_committed_bytes() << std::endl;
@@ -1132,6 +1138,7 @@ class RemoteGlobalHeap {
   // call only once per remote allocator
   void register_remote(size_t size) {
     // Existing register_remote contract: no live owner or concurrent readers.
+    configure_usable_lists();
     ec_usage_reader_ = nullptr;
     ec_usage_context_ = nullptr;
     detached_ec_usage_.clear();

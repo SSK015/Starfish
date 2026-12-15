@@ -36,3 +36,7 @@ target_compile_options(test_temporary_replica PRIVATE -UNDEBUG)
 target_link_libraries(test_temporary_replica PRIVATE Threads::Threads)
 add_test(NAME design2_temporary_replica COMMAND test_temporary_replica)
 set_tests_properties(design2_temporary_replica PROPERTIES TIMEOUT 30)
+
+# Real memory servers and an external fail-stop controller are required.
+add_executable(test_design2_rdma test_design2_rdma.cpp)
+target_link_libraries(test_design2_rdma PRIVATE ${COMMON_LIBS})

@@ -997,7 +997,7 @@ ConcurrentArrayCache::choose_eviction_ec(
     size_t size, uint32_t behavior_group, bool region_walk) {
   const auto &config = ::starfish::get_config();
   if (!config.behavior_group || !::starfish::behavior_group_runtime::enabled() ||
-      config.ft_incremental_update || config.ft_incremental_one_sided ||
+      config.ft_incremental_one_sided ||
       ::starfish::ec_benchmark_phase::enabled()) {
     // Explicit incremental benchmark/protocol modes choose their own
     // physical routes, including one-sided recovery's source-ownership rules.
@@ -1005,15 +1005,20 @@ ConcurrentArrayCache::choose_eviction_ec(
   }
 
   using namespace design2::behavior_group;
-  auto predicates = protection_profiles_.predicates(behavior_group, size);
+  const bool fine_cpu_available = fine_ec_budget_.allows_fine();
+  const bool slack = config.temporary_replication_enabled() &&
+      remote_allocator.temporary_replicas().budget_slack();
+  const auto key = reinterpret_cast<uintptr_t>(
+      ::starfish::allocator::block_to_region(block));
+  auto predicates = protection_profiles_.predicates(
+      behavior_group, size, key, slack, fine_cpu_available);
   predicates.large_object = ec_batch_uses_split(size);
-  const bool fine_cpu_available =
-      !predicates.frequent_lifecycle || fine_ec_budget_.allows_fine();
-  const bool uses_unpacked_slots = predicates.frequent_lifecycle
-                                       ? fine_cpu_available
-                                       : !predicates.stable_cold;
+  if (predicates.frequent_lifecycle && !fine_cpu_available)
+    policy_counts_.budget_fallbacks.fetch_add(1, std::memory_order_relaxed);
+  // The direct builder owns one source per data shard. Both packed routes
+  // need a gather into a shard, even if a run happens to be contiguous.
   if (region_walk && buffers.direct_builder && !predicates.large_object &&
-      uses_unpacked_slots) {
+      predicates.frequent_lifecycle && fine_cpu_available) {
     // Confirm the savings on each four-object run. Remaining members
     // can reuse the decision only while the marked-list walk stays on it.
     if (buffers.direct_scan_next != block) {
@@ -1043,7 +1048,7 @@ inline bool ConcurrentArrayCache::stage_ec_batch_object(
     FarObjectEntry *entry, uint32_t behavior_group, bool direct_split_write,
     bool force_fresh_ec,
     std::optional<design2::behavior_group::ProtectionDecision> protection,
-    bool attempt_replication, bool replica_only_source) {
+    bool attempt_replication, bool replica_only_source, bool direct_source) {
   buffers.last_stage_owns_old_remote = false;
   auto *block = static_cast<::starfish::allocator::BlockHead *>(local_addr) - 1;
   struct ReplicaStageGuard {
@@ -1073,14 +1078,29 @@ inline bool ConcurrentArrayCache::stage_ec_batch_object(
     using design2::behavior_group::EcGranularity;
     using design2::behavior_group::ObjectLayout;
     const bool fine = protection->ec_granularity == EcGranularity::Fine;
+    auto &route = fine ? policy_counts_.fine :
+        protection->ec_granularity == EcGranularity::CoarsePacked
+            ? policy_counts_.coarse : policy_counts_.regular;
+    route.fetch_add(1, std::memory_order_relaxed);
     if (protection->object_layout == ObjectLayout::Split) {
+      policy_counts_.split.fetch_add(1, std::memory_order_relaxed);
       return stage_ec_split_object(buffers, local_addr, size, entry,
                                    behavior_group, direct_split_write, fine);
     }
-    if (!replica_only_source && !force_fresh_ec &&
-        protection->use_batched_region_scan &&
-        buffers.direct_builder &&
-        ::starfish::allocator::ec_write_source_borrowed(block)) {
+    // Admission transfers this writer's borrowed source to exactly one
+    // consumer. A missed reservation must preserve the chosen EC layout.
+    if (direct_source && !force_fresh_ec &&
+        ::starfish::get_config().ft_incremental_update) {
+      policy_counts_.update_attempts.fetch_add(1, std::memory_order_relaxed);
+      if (stage_ec_incremental_object(buffers, local_addr, size, entry,
+                                      behavior_group)) {
+        policy_counts_.updates.fetch_add(1, std::memory_order_relaxed);
+        return true;
+      }
+    }
+    if (direct_source && !force_fresh_ec &&
+        protection->use_batched_region_scan && buffers.direct_builder) {
+      policy_counts_.scan.fetch_add(1, std::memory_order_relaxed);
       const auto *region = ::starfish::allocator::block_to_region(block);
       if (buffers.direct_scan_region != region) {
         // Keep direct batches in the source region that justified
@@ -1093,6 +1113,8 @@ inline bool ConcurrentArrayCache::stage_ec_batch_object(
                                     behavior_group, false, false,
                                     fine ? &fine_ec_budget_ : nullptr);
     }
+    // The copy builder neither owns nor releases source borrows.
+    if (direct_source) ::starfish::allocator::release_ec_write_source(block);
     return stage_ec_size_class_object(buffers, local_addr, size, entry,
                                       behavior_group,
                                       protection->ec_granularity);

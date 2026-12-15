@@ -204,8 +204,21 @@ void test_packed_object_slice_recovery() {
     assert(count == kStripeCodecDataShards);
     std::array<uint8_t, bytes + 1> output{};
     output.back() = 0xa5;
-    assert(small_object_stripe_rebuild_one(target, indices, sources,
-                                            output.data(), bytes, 0));
+    assert(starfish::cache::ec_read_recovery::restore_object_slice(
+        target, indices, sources, output.data(), bytes));
+    assert(std::memcmp(output.data(), stripe[target].data() + offset, bytes) ==
+           0);
+    assert(output.back() == 0xa5);
+
+    // The direct read failed, then the original target was rebuilt before
+    // a survivor read was posted. Keep the packed slice offset in both cases.
+    indices[1] = target;
+    sources[1] = stripe[target].data() + offset;
+    std::memset(output.data(), 0, bytes);
+    assert(!small_object_stripe_rebuild_one(target, indices, sources,
+                                             output.data(), bytes));
+    assert(starfish::cache::ec_read_recovery::restore_object_slice(
+        target, indices, sources, output.data(), bytes));
     assert(std::memcmp(output.data(), stripe[target].data() + offset, bytes) ==
            0);
     assert(output.back() == 0xa5);

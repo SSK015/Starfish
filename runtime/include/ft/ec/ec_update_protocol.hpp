@@ -42,6 +42,33 @@ struct Message {
 };
 
 inline constexpr size_t kHeaderBytes = offsetof(Message, payload);
+
+// Approximate wire cost of the current 2PC update: DataPrepare request and
+// XOR-delta response, two ParityPrepare requests, and three prepare/commit
+// request-response pairs. Full-group EC publication sends six shard images.
+// The fixed headers keep tiny packed members from being selected solely by
+// payload size.
+inline constexpr uint64_t incremental_2pc_cost_bytes(size_t update_bytes) {
+  return static_cast<uint64_t>(update_bytes) * 4 +
+         static_cast<uint64_t>(kHeaderBytes) * 12;
+}
+inline constexpr uint64_t full_group_write_cost_bytes(size_t group_bytes) {
+  return static_cast<uint64_t>(group_bytes) * 6 +
+         static_cast<uint64_t>(kHeaderBytes) * 6;
+}
+inline constexpr bool incremental_2pc_is_cheaper(size_t update_bytes,
+                                                  size_t group_bytes) {
+  return update_bytes != 0 && group_bytes != 0 &&
+         incremental_2pc_cost_bytes(update_bytes) <
+             full_group_write_cost_bytes(group_bytes);
+}
+inline constexpr bool reclaim_dead_ratio_met(uint32_t dead_slots,
+                                            uint32_t capacity_slots,
+                                            uint32_t threshold_bp) {
+  return capacity_slots != 0 &&
+         static_cast<uint64_t>(dead_slots) * 10000 >=
+             static_cast<uint64_t>(threshold_bp) * capacity_slots;
+}
 inline bool carries_payload(const Message &m) {
   return (!m.response &&
           (m.op == Op::DataPrepare || m.op == Op::ParityPrepare)) ||

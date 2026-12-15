@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -11,7 +12,9 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <ostream>
 #include <shared_mutex>
+#include <sstream>
 #include <unordered_map>
 #include <utility>
 
@@ -20,6 +23,7 @@ namespace starfish::cache::design2::temporary_replica {
 using Alias = std::uint64_t;
 using GroupId = std::uint64_t;
 using DomainId = std::uint32_t;
+using RegionKey = std::uintptr_t;
 using Clock = std::chrono::steady_clock;
 inline constexpr std::size_t kTotalCopiesForEc42 = 3;
 inline constexpr std::size_t kMaxCandidateScan = 64;
@@ -67,8 +71,19 @@ bool read_any_replica(const CopyList &copies, Read &&read) {
 struct BudgetSnapshot {
   std::uint64_t memory_limit_bytes = 0;
   std::uint64_t memory_used_bytes = 0;
+  // Limit fields are effective capacities for the rolling window. The
+  // *_per_sec fields retain the configured rates.
   std::uint64_t bandwidth_limit_bytes = 0;
   std::uint64_t bandwidth_used_bytes = 0;
+  std::uint64_t bandwidth_limit_bytes_per_sec = 0;
+  std::uint64_t bandwidth_inflight_bytes = 0;
+  std::uint64_t message_limit = 0;
+  std::uint64_t messages_used = 0;
+  std::uint64_t messages_inflight = 0;
+  std::uint64_t message_limit_per_sec = 0;
+  std::uint64_t peak_memory_used_bytes = 0;
+  std::uint64_t peak_bandwidth_used_bytes = 0;
+  std::uint64_t peak_messages_used = 0;
   std::chrono::milliseconds rolling_window{0};
 
   std::uint64_t memory_free_bytes() const noexcept {
@@ -78,6 +93,9 @@ struct BudgetSnapshot {
     return bandwidth_limit_bytes -
            std::min(bandwidth_limit_bytes, bandwidth_used_bytes);
   }
+  std::uint64_t messages_free() const noexcept {
+    return message_limit - std::min(message_limit, messages_used);
+  }
 };
 
 class Directory {
@@ -85,41 +103,85 @@ class Directory {
   struct BandwidthEvent {
     std::uint64_t id = 0;
     std::uint64_t bytes = 0;
+    std::uint64_t messages = 0;
     bool transfer_started = false;
     Clock::time_point finished{};
   };
 
   struct BudgetState {
-    BudgetState(std::uint64_t memory_limit, std::uint64_t bandwidth_limit,
+    BudgetState(std::uint64_t memory_limit,
+                std::uint64_t bandwidth_limit_per_sec,
+                std::uint64_t message_limit_per_sec,
                 std::chrono::milliseconds window)
         : memory_limit_bytes(memory_limit),
-          bandwidth_limit_bytes(bandwidth_limit),
-          rolling_window(window) {}
+          bandwidth_limit_bytes_per_sec(bandwidth_limit_per_sec),
+          message_limit_per_sec(message_limit_per_sec),
+          rolling_window(window),
+          bandwidth_window_limit_bytes(window_capacity(
+              bandwidth_limit_per_sec, window)),
+          message_window_limit(window_capacity(message_limit_per_sec, window)) {}
+
+    static std::uint64_t window_capacity(
+        std::uint64_t per_sec, std::chrono::milliseconds window) noexcept {
+      if (per_sec == 0 || window <= std::chrono::milliseconds::zero()) return 0;
+      const auto millis = static_cast<std::uint64_t>(window.count());
+      if (per_sec > std::numeric_limits<std::uint64_t>::max() / millis)
+        return std::numeric_limits<std::uint64_t>::max();
+      const auto scaled = per_sec * millis;
+      const auto capacity = scaled / 1000 + (scaled % 1000 != 0);
+      return std::max<std::uint64_t>(capacity, 1);
+    }
+
+    static constexpr std::uint64_t half_capacity(std::uint64_t capacity) {
+      return capacity / 2 + capacity % 2;
+    }
 
     void prune_locked(Clock::time_point now) {
       while (!rolling_events.empty() && now >= rolling_events.front().finished &&
              now - rolling_events.front().finished >= rolling_window) {
         bandwidth_used_bytes -= rolling_events.front().bytes;
+        messages_used -= rolling_events.front().messages;
         rolling_events.pop_front();
       }
     }
 
+    void update_peaks_locked() {
+      peak_memory_used_bytes = std::max(peak_memory_used_bytes,
+                                       memory_used_bytes);
+      peak_bandwidth_used_bytes = std::max(peak_bandwidth_used_bytes,
+                                           bandwidth_used_bytes);
+      peak_messages_used = std::max(peak_messages_used, messages_used);
+    }
+
     bool reserve(std::uint64_t memory_bytes, std::uint64_t bandwidth_bytes,
-                 Clock::time_point now, std::uint64_t *event_id_out) {
-      if (!event_id_out || memory_bytes == 0 || bandwidth_bytes == 0)
-        return false;
+                 std::uint64_t messages, Clock::time_point now,
+                 std::uint64_t *event_id_out, bool require_rep_slack,
+                 bool maintenance_traffic) {
+      if (!event_id_out || bandwidth_bytes == 0 || messages == 0) return false;
       std::lock_guard lock(mutex);
       prune_locked(now);
-      const auto memory_free = memory_limit_bytes - memory_used_bytes;
-      const auto bandwidth_free = bandwidth_limit_bytes - bandwidth_used_bytes;
-      if (memory_free < half_capacity(memory_limit_bytes) ||
-          bandwidth_free < half_capacity(bandwidth_limit_bytes) ||
-          memory_bytes > memory_free || bandwidth_bytes > bandwidth_free)
+      if (maintenance_active != 0 && !maintenance_traffic) return false;
+
+      const auto memory_free =
+          memory_limit_bytes - std::min(memory_limit_bytes, memory_used_bytes);
+      const auto bandwidth_free =
+          bandwidth_window_limit_bytes -
+          std::min(bandwidth_window_limit_bytes, bandwidth_used_bytes);
+      const auto message_free =
+          message_window_limit -
+          std::min(message_window_limit, messages_used);
+      if (require_rep_slack &&
+          (memory_free < half_capacity(memory_limit_bytes) ||
+           bandwidth_free < half_capacity(bandwidth_window_limit_bytes)))
         return false;
+      if (memory_bytes > memory_free || bandwidth_bytes > bandwidth_free ||
+          messages > message_free)
+        return false;
+
       const auto id = next_event_id++;
       if (id == 0) return false;
       try {
-        pending_events.push_back({id, bandwidth_bytes, false, {}});
+        pending_events.push_back({id, bandwidth_bytes, messages, false, {}});
         const auto event = std::prev(pending_events.end());
         if (!pending_index.emplace(id, event).second) {
           pending_events.erase(event);
@@ -132,8 +194,30 @@ class Directory {
       }
       memory_used_bytes += memory_bytes;
       bandwidth_used_bytes += bandwidth_bytes;
+      messages_used += messages;
+      bandwidth_inflight_bytes += bandwidth_bytes;
+      messages_inflight += messages;
+      update_peaks_locked();
       *event_id_out = id;
       return true;
+    }
+
+    bool begin_maintenance() {
+      std::lock_guard lock(mutex);
+      if (maintenance_active == std::numeric_limits<std::size_t>::max())
+        return false;
+      ++maintenance_active;
+      return true;
+    }
+
+    void end_maintenance() noexcept {
+      std::lock_guard lock(mutex);
+      if (maintenance_active != 0) --maintenance_active;
+    }
+
+    bool maintenance_is_active() {
+      std::lock_guard lock(mutex);
+      return maintenance_active != 0;
     }
 
     bool mark_started(std::uint64_t id) {
@@ -149,20 +233,47 @@ class Directory {
       std::lock_guard lock(mutex);
       const auto it = pending_index.find(id);
       if (it == pending_index.end() || it->second->transfer_started) return;
-      bandwidth_used_bytes -= it->second->bytes;
+      const auto bytes = it->second->bytes;
+      const auto messages = it->second->messages;
+      bandwidth_used_bytes -= std::min(bandwidth_used_bytes, bytes);
+      messages_used -= std::min(messages_used, messages);
+      bandwidth_inflight_bytes -=
+          std::min(bandwidth_inflight_bytes, bytes);
+      messages_inflight -= std::min(messages_inflight, messages);
       pending_events.erase(it->second);
       pending_index.erase(it);
     }
 
-    bool finish_transfer(std::uint64_t id, bool require_started) noexcept {
+    bool finish_transfer(std::uint64_t id, bool require_started,
+                         std::uint64_t actual_bytes,
+                         std::uint64_t actual_messages) noexcept {
       std::lock_guard lock(mutex);
       const auto it = pending_index.find(id);
       if (it == pending_index.end() ||
-          (require_started && !it->second->transfer_started))
+          (require_started && !it->second->transfer_started) ||
+          actual_bytes > it->second->bytes ||
+          actual_messages > it->second->messages)
         return false;
-      // The node was allocated at reserve time. Splicing it into the rolling
-      // list cannot allocate or lose the reserved charge on a terminal path.
+
+      const auto reserved_bytes = it->second->bytes;
+      const auto reserved_messages = it->second->messages;
+      bandwidth_inflight_bytes -=
+          std::min(bandwidth_inflight_bytes, reserved_bytes);
+      messages_inflight -=
+          std::min(messages_inflight, reserved_messages);
+      bandwidth_used_bytes -= std::min(
+          bandwidth_used_bytes, reserved_bytes - actual_bytes);
+      messages_used -= std::min(
+          messages_used, reserved_messages - actual_messages);
+      if (actual_bytes == 0 && actual_messages == 0) {
+        pending_events.erase(it->second);
+        pending_index.erase(it);
+        return true;
+      }
+      it->second->bytes = actual_bytes;
+      it->second->messages = actual_messages;
       it->second->finished = Clock::now();
+      // The event node was reserved before I/O; splice cannot allocate.
       rolling_events.splice(rolling_events.end(), pending_events, it->second);
       pending_index.erase(it);
       return true;
@@ -176,26 +287,48 @@ class Directory {
     BudgetSnapshot snapshot(Clock::time_point now) {
       std::lock_guard lock(mutex);
       prune_locked(now);
-      return {memory_limit_bytes, memory_used_bytes, bandwidth_limit_bytes,
-              bandwidth_used_bytes, rolling_window};
-    }
-
-    static constexpr std::uint64_t half_capacity(std::uint64_t capacity) {
-      return capacity / 2 + capacity % 2;
+      BudgetSnapshot result;
+      result.memory_limit_bytes = memory_limit_bytes;
+      result.memory_used_bytes = memory_used_bytes;
+      result.bandwidth_limit_bytes = bandwidth_window_limit_bytes;
+      result.bandwidth_used_bytes = bandwidth_used_bytes;
+      result.bandwidth_limit_bytes_per_sec =
+          bandwidth_limit_bytes_per_sec;
+      result.bandwidth_inflight_bytes = bandwidth_inflight_bytes;
+      result.message_limit = message_window_limit;
+      result.messages_used = messages_used;
+      result.messages_inflight = messages_inflight;
+      result.message_limit_per_sec = message_limit_per_sec;
+      result.peak_memory_used_bytes = peak_memory_used_bytes;
+      result.peak_bandwidth_used_bytes = peak_bandwidth_used_bytes;
+      result.peak_messages_used = peak_messages_used;
+      result.rolling_window = rolling_window;
+      return result;
     }
 
     const std::uint64_t memory_limit_bytes;
-    const std::uint64_t bandwidth_limit_bytes;
+    const std::uint64_t bandwidth_limit_bytes_per_sec;
+    const std::uint64_t message_limit_per_sec;
     const std::chrono::milliseconds rolling_window;
+    const std::uint64_t bandwidth_window_limit_bytes;
+    const std::uint64_t message_window_limit;
     std::mutex mutex;
     std::uint64_t memory_used_bytes = 0;
     std::uint64_t bandwidth_used_bytes = 0;
+    std::uint64_t messages_used = 0;
+    std::uint64_t bandwidth_inflight_bytes = 0;
+    std::uint64_t messages_inflight = 0;
+    std::uint64_t peak_memory_used_bytes = 0;
+    std::uint64_t peak_bandwidth_used_bytes = 0;
+    std::uint64_t peak_messages_used = 0;
     std::uint64_t next_event_id = 1;
+    std::size_t maintenance_active = 0;
     std::list<BandwidthEvent> pending_events;
     std::unordered_map<std::uint64_t,
                        std::list<BandwidthEvent>::iterator> pending_index;
     std::list<BandwidthEvent> rolling_events;
   };
+
   struct MemoryCharge {
     MemoryCharge(std::shared_ptr<BudgetState> state, std::uint64_t bytes)
         : budget(std::move(state)), bytes(bytes) {}
@@ -210,6 +343,7 @@ class Directory {
     Kind kind = Kind::Retired;
     Alias alias = kInvalidAlias;
     GroupId group_id = 0;
+    RegionKey region_key = 0;
     std::uint32_t object_bytes = 0;
     CopyList copies{};
     std::uint64_t ec_address = kInvalidAddress;
@@ -236,10 +370,63 @@ class Directory {
   struct Entry {
     std::shared_ptr<const State> current;
     std::list<Alias>::iterator candidate_position{};
+    Clock::time_point retry_after{};
     bool in_candidates = false;
   };
 
  public:
+  struct StatsSnapshot {
+    BudgetSnapshot budget;
+    std::uint64_t writes_succeeded = 0;
+    std::uint64_t writes_fallback = 0;
+    std::uint64_t surviving_reads = 0;
+    std::uint64_t repairs_succeeded = 0;
+    std::uint64_t repairs_failed = 0;
+    std::uint64_t conversions_whole_objects = 0;
+    std::uint64_t conversions_packed_groups = 0;
+    std::uint64_t conversions_packed_objects = 0;
+    std::uint64_t conversions_split_objects = 0;
+    std::uint64_t conversion_failures = 0;
+    std::uint64_t reclaimed_objects = 0;
+    std::uint64_t reclaimed_copies = 0;
+    std::uint64_t reclaimed_bytes = 0;
+    std::uint64_t stale_publications = 0;
+    std::size_t active_aliases = 0;
+  };
+
+  class MaintenanceGuard {
+   public:
+    MaintenanceGuard() = default;
+    MaintenanceGuard(const MaintenanceGuard &) = delete;
+    MaintenanceGuard &operator=(const MaintenanceGuard &) = delete;
+    MaintenanceGuard(MaintenanceGuard &&other) noexcept
+        : budget_(std::move(other.budget_)),
+          active_(std::exchange(other.active_, false)) {}
+    MaintenanceGuard &operator=(MaintenanceGuard &&other) noexcept {
+      if (this == &other) return *this;
+      reset();
+      budget_ = std::move(other.budget_);
+      active_ = std::exchange(other.active_, false);
+      return *this;
+    }
+    ~MaintenanceGuard() { reset(); }
+    explicit operator bool() const noexcept {
+      return budget_ != nullptr && active_;
+    }
+    void reset() noexcept {
+      if (budget_ && active_) budget_->end_maintenance();
+      budget_.reset();
+      active_ = false;
+    }
+
+   private:
+    friend class Directory;
+    explicit MaintenanceGuard(std::shared_ptr<BudgetState> budget)
+        : budget_(std::move(budget)), active_(budget_ != nullptr) {}
+    std::shared_ptr<BudgetState> budget_;
+    bool active_ = false;
+  };
+
   class Credit {
    public:
     Credit() = default;
@@ -255,23 +442,46 @@ class Directory {
     ~Credit() { reset(); }
 
     explicit operator bool() const noexcept {
-      return budget_ != nullptr && event_id_ != 0 &&
-             memory_bytes_ != 0 && bandwidth_bytes_ != 0;
+      return budget_ != nullptr && event_id_ != 0 && memory_bytes_ != 0 &&
+             bandwidth_bytes_ != 0 && messages_ != 0;
     }
     std::uint64_t memory_bytes() const noexcept { return memory_bytes_; }
     std::uint64_t bandwidth_bytes() const noexcept {
       return bandwidth_bytes_;
     }
+    std::uint64_t messages() const noexcept { return messages_; }
+
+    bool note_transfer_posted(std::uint64_t bytes, std::uint64_t messages) {
+      if (!*this || bytes == 0 || messages == 0 ||
+          bytes > bandwidth_bytes_ - actual_bytes_ ||
+          messages > messages_ - actual_messages_)
+        return false;
+      if (!transfer_started_) {
+        if (!budget_->mark_started(event_id_)) return false;
+        transfer_started_ = true;
+      }
+      actual_bytes_ += bytes;
+      actual_messages_ += messages;
+      return true;
+    }
+
+    // Compatibility helper for tests and callers that reserve one aggregate
+    // operation and know it was fully posted.
     bool mark_transfer_started() {
       if (!*this || transfer_started_) return false;
-      transfer_started_ = budget_->mark_started(event_id_);
-      return transfer_started_;
+      return note_transfer_posted(bandwidth_bytes_, messages_);
     }
+
     bool finish_transfer() {
       if (!*this || !transfer_started_) return false;
-      if (!budget_->finish_transfer(event_id_, true)) return false;
+      if (!budget_->finish_transfer(event_id_, true, actual_bytes_,
+                                    actual_messages_))
+        return false;
       event_id_ = 0;
       bandwidth_bytes_ = 0;
+      messages_ = 0;
+      actual_bytes_ = 0;
+      actual_messages_ = 0;
       transfer_started_ = false;
       return true;
     }
@@ -279,10 +489,12 @@ class Directory {
    private:
     friend class Directory;
     Credit(std::shared_ptr<BudgetState> budget, std::uint64_t memory_bytes,
-           std::uint64_t bandwidth_bytes, std::uint64_t event_id)
+           std::uint64_t bandwidth_bytes, std::uint64_t messages,
+           std::uint64_t event_id)
         : budget_(std::move(budget)),
           memory_bytes_(memory_bytes),
           bandwidth_bytes_(bandwidth_bytes),
+          messages_(messages),
           event_id_(event_id) {}
 
     std::shared_ptr<MemoryCharge> transfer_memory_charge() {
@@ -292,40 +504,154 @@ class Directory {
     }
     void published() noexcept {
       if (event_id_ != 0) {
-        (void)budget_->finish_transfer(event_id_, false);
+        if (transfer_started_)
+          (void)budget_->finish_transfer(event_id_, true, actual_bytes_,
+                                         actual_messages_);
+        else
+          budget_->cancel_unsubmitted(event_id_);
         event_id_ = 0;
         bandwidth_bytes_ = 0;
+        messages_ = 0;
       }
       budget_.reset();
       transfer_started_ = false;
+      actual_bytes_ = 0;
+      actual_messages_ = 0;
     }
     void reset() noexcept {
       if (!budget_) return;
       if (memory_bytes_ != 0) budget_->release_memory(memory_bytes_);
       if (event_id_ != 0) {
         if (transfer_started_)
-          (void)budget_->finish_transfer(event_id_, true);
+          (void)budget_->finish_transfer(event_id_, true, actual_bytes_,
+                                         actual_messages_);
         else
           budget_->cancel_unsubmitted(event_id_);
       }
       budget_.reset();
       memory_bytes_ = 0;
       bandwidth_bytes_ = 0;
+      messages_ = 0;
       event_id_ = 0;
+      actual_bytes_ = 0;
+      actual_messages_ = 0;
       transfer_started_ = false;
     }
     void move_from(Credit &&other) noexcept {
       budget_ = std::move(other.budget_);
       memory_bytes_ = std::exchange(other.memory_bytes_, 0);
       bandwidth_bytes_ = std::exchange(other.bandwidth_bytes_, 0);
+      messages_ = std::exchange(other.messages_, 0);
       event_id_ = std::exchange(other.event_id_, 0);
+      actual_bytes_ = std::exchange(other.actual_bytes_, 0);
+      actual_messages_ = std::exchange(other.actual_messages_, 0);
       transfer_started_ = std::exchange(other.transfer_started_, false);
     }
 
     std::shared_ptr<BudgetState> budget_;
     std::uint64_t memory_bytes_ = 0;
     std::uint64_t bandwidth_bytes_ = 0;
+    std::uint64_t messages_ = 0;
     std::uint64_t event_id_ = 0;
+    std::uint64_t actual_bytes_ = 0;
+    std::uint64_t actual_messages_ = 0;
+    bool transfer_started_ = false;
+  };
+
+  class TrafficCredit {
+   public:
+    TrafficCredit() = default;
+    TrafficCredit(const TrafficCredit &) = delete;
+    TrafficCredit &operator=(const TrafficCredit &) = delete;
+    TrafficCredit(TrafficCredit &&other) noexcept { move_from(std::move(other)); }
+    TrafficCredit &operator=(TrafficCredit &&other) noexcept {
+      if (this == &other) return *this;
+      reset();
+      move_from(std::move(other));
+      return *this;
+    }
+    ~TrafficCredit() { reset(); }
+
+    explicit operator bool() const noexcept {
+      return budget_ != nullptr && event_id_ != 0 &&
+             bandwidth_bytes_ != 0 && messages_ != 0;
+    }
+    bool note_transfer_posted(std::uint64_t bytes, std::uint64_t messages) {
+      if (!*this || bytes == 0 || messages == 0 ||
+          bytes > bandwidth_bytes_ - actual_bytes_ ||
+          messages > messages_ - actual_messages_)
+        return false;
+      if (!transfer_started_) {
+        if (!budget_->mark_started(event_id_)) return false;
+        transfer_started_ = true;
+      }
+      actual_bytes_ += bytes;
+      actual_messages_ += messages;
+      return true;
+    }
+    bool finish_transfer() {
+      if (!budget_ || event_id_ == 0) return false;
+      bool finished = false;
+      if (transfer_started_) {
+        finished = budget_->finish_transfer(event_id_, true, actual_bytes_,
+                                            actual_messages_);
+      } else {
+        budget_->cancel_unsubmitted(event_id_);
+        finished = true;
+      }
+      if (!finished) return false;
+      event_id_ = 0;
+      bandwidth_bytes_ = 0;
+      messages_ = 0;
+      actual_bytes_ = 0;
+      actual_messages_ = 0;
+      transfer_started_ = false;
+      budget_.reset();
+      return true;
+    }
+
+   private:
+    friend class Directory;
+    TrafficCredit(std::shared_ptr<BudgetState> budget,
+                  std::uint64_t bandwidth_bytes, std::uint64_t messages,
+                  std::uint64_t event_id)
+        : budget_(std::move(budget)),
+          bandwidth_bytes_(bandwidth_bytes),
+          messages_(messages),
+          event_id_(event_id) {}
+    void reset() noexcept {
+      if (!budget_) return;
+      if (event_id_ != 0) {
+        if (transfer_started_)
+          (void)budget_->finish_transfer(event_id_, true, actual_bytes_,
+                                         actual_messages_);
+        else
+          budget_->cancel_unsubmitted(event_id_);
+      }
+      budget_.reset();
+      event_id_ = 0;
+      bandwidth_bytes_ = 0;
+      messages_ = 0;
+      actual_bytes_ = 0;
+      actual_messages_ = 0;
+      transfer_started_ = false;
+    }
+    void move_from(TrafficCredit &&other) noexcept {
+      budget_ = std::move(other.budget_);
+      bandwidth_bytes_ = std::exchange(other.bandwidth_bytes_, 0);
+      messages_ = std::exchange(other.messages_, 0);
+      event_id_ = std::exchange(other.event_id_, 0);
+      actual_bytes_ = std::exchange(other.actual_bytes_, 0);
+      actual_messages_ = std::exchange(other.actual_messages_, 0);
+      transfer_started_ = std::exchange(other.transfer_started_, false);
+    }
+
+    std::shared_ptr<BudgetState> budget_;
+    std::uint64_t bandwidth_bytes_ = 0;
+    std::uint64_t messages_ = 0;
+    std::uint64_t event_id_ = 0;
+    std::uint64_t actual_bytes_ = 0;
+    std::uint64_t actual_messages_ = 0;
     bool transfer_started_ = false;
   };
 
@@ -340,6 +666,9 @@ class Directory {
     }
     Alias alias() const noexcept { return state_ ? state_->alias : 0; }
     GroupId group_id() const noexcept { return state_ ? state_->group_id : 0; }
+    RegionKey region_key() const noexcept {
+      return state_ ? state_->region_key : 0;
+    }
     std::uint32_t object_bytes() const noexcept {
       return state_ ? state_->object_bytes : 0;
     }
@@ -369,18 +698,20 @@ class Directory {
   Directory &operator=(const Directory &) = delete;
 
   bool initialize(std::uint64_t memory_limit_bytes,
-                  std::uint64_t bandwidth_limit_bytes,
+                  std::uint64_t bandwidth_limit_bytes_per_sec,
+                  std::uint64_t message_limit_per_sec,
                   std::chrono::milliseconds rolling_window =
                       std::chrono::milliseconds{1000}) {
-    if (memory_limit_bytes == 0 || bandwidth_limit_bytes == 0 ||
+    if (memory_limit_bytes == 0 || bandwidth_limit_bytes_per_sec == 0 ||
+        message_limit_per_sec == 0 ||
         rolling_window <= std::chrono::milliseconds::zero())
       return false;
     std::unique_lock lock(mutex_);
     if (initialized_) return false;
     try {
-      budget_ = std::make_shared<BudgetState>(memory_limit_bytes,
-                                              bandwidth_limit_bytes,
-                                              rolling_window);
+      budget_ = std::make_shared<BudgetState>(
+          memory_limit_bytes, bandwidth_limit_bytes_per_sec,
+          message_limit_per_sec, rolling_window);
     } catch (...) {
       return false;
     }
@@ -388,14 +719,48 @@ class Directory {
     return true;
   }
 
+  // Backward-compatible test/helper overload. Production passes all rates.
+  bool initialize(std::uint64_t memory_limit_bytes,
+                  std::uint64_t bandwidth_limit_bytes_per_sec,
+                  std::chrono::milliseconds rolling_window =
+                      std::chrono::milliseconds{1000}) {
+    return initialize(memory_limit_bytes, bandwidth_limit_bytes_per_sec,
+                      1'000'000, rolling_window);
+  }
+
   Credit reserve(std::uint64_t memory_bytes, std::uint64_t bandwidth_bytes,
+                 std::uint64_t messages,
                  Clock::time_point now = Clock::now()) {
     const auto budget = budget_state();
     if (!budget) return {};
     std::uint64_t event_id = 0;
-    if (!budget->reserve(memory_bytes, bandwidth_bytes, now, &event_id))
+    if (!budget->reserve(memory_bytes, bandwidth_bytes, messages, now,
+                         &event_id, true, false))
       return {};
-    return Credit(budget, memory_bytes, bandwidth_bytes, event_id);
+    return Credit(budget, memory_bytes, bandwidth_bytes, messages, event_id);
+  }
+
+  Credit reserve(std::uint64_t memory_bytes, std::uint64_t bandwidth_bytes,
+                 Clock::time_point now = Clock::now()) {
+    return reserve(memory_bytes, bandwidth_bytes, 1, now);
+  }
+
+  TrafficCredit reserve_traffic(std::uint64_t bandwidth_bytes,
+                                std::uint64_t messages,
+                                Clock::time_point now = Clock::now()) {
+    const auto budget = budget_state();
+    if (!budget || !budget->maintenance_is_active()) return {};
+    std::uint64_t event_id = 0;
+    if (!budget->reserve(0, bandwidth_bytes, messages, now, &event_id, false,
+                         true))
+      return {};
+    return TrafficCredit(budget, bandwidth_bytes, messages, event_id);
+  }
+
+  MaintenanceGuard enter_maintenance() {
+    const auto budget = budget_state();
+    if (!budget || !budget->begin_maintenance()) return {};
+    return MaintenanceGuard(budget);
   }
 
   BudgetSnapshot budget_snapshot(Clock::time_point now = Clock::now()) const {
@@ -403,26 +768,37 @@ class Directory {
     return budget ? budget->snapshot(now) : BudgetSnapshot{};
   }
 
-  // Both resources must have at least half their capacity free before admission.
-  bool budget_slack(Clock::time_point now = Clock::now()) const {
+  // Rep admission follows the paper's current-slack rule for memory and
+  // bandwidth. Message slack only has to cover this request's RDMA posts.
+  bool budget_slack(
+      std::uint64_t messages_needed = kTotalCopiesForEc42,
+      Clock::time_point now = Clock::now()) const {
     const auto snapshot = budget_snapshot(now);
     return snapshot.memory_limit_bytes != 0 &&
-           snapshot.bandwidth_limit_bytes != 0 &&
+           snapshot.bandwidth_limit_bytes_per_sec != 0 &&
+           snapshot.message_limit_per_sec != 0 &&
            snapshot.memory_free_bytes() >=
                BudgetState::half_capacity(snapshot.memory_limit_bytes) &&
            snapshot.bandwidth_free_bytes() >=
-               BudgetState::half_capacity(snapshot.bandwidth_limit_bytes);
+               BudgetState::half_capacity(snapshot.bandwidth_limit_bytes) &&
+           snapshot.messages_free() >= messages_needed;
+  }
+  bool budget_slack(Clock::time_point now) const {
+    return budget_slack(kTotalCopiesForEc42, now);
   }
 
   // Copy ownership transfers only on nonzero return. Each copy names a distinct
   // failure domain; its address list is immutable for every returned Lease.
   Alias insert(GroupId group_id, std::uint32_t object_bytes,
-               const CopyList &copies, const Cleanup &cleanup, Credit &&credit) {
+               const CopyList &copies, const Cleanup &cleanup, Credit &&credit,
+               RegionKey region_key = 0) {
     if (object_bytes == 0 || !cleanup || !valid_copy_list(copies) || !credit)
       return kInvalidAlias;
     const auto budget = budget_state();
     if (!budget || credit.budget_.get() != budget.get() ||
-        credit.memory_bytes_ == 0 || credit.bandwidth_bytes_ == 0)
+        credit.memory_bytes_ == 0 || credit.bandwidth_bytes_ == 0 ||
+        credit.messages_ == 0 || !credit.transfer_started_ ||
+        credit.actual_bytes_ == 0 || credit.actual_messages_ == 0)
       return kInvalidAlias;
 
     std::shared_ptr<MemoryCharge> charge;
@@ -432,6 +808,7 @@ class Directory {
       state = std::make_shared<State>();
       state->kind = Kind::Replicated;
       state->group_id = group_id;
+      state->region_key = region_key;
       state->object_bytes = object_bytes;
       state->copies = copies;
       state->memory_charge = std::move(charge);
@@ -465,6 +842,7 @@ class Directory {
     if (candidate_order_.size() == 1) candidate_cursor_ = candidate_order_.begin();
     state->owns_replica_resources = true;
     credit.published();
+    writes_succeeded_.fetch_add(1, std::memory_order_relaxed);
     return alias;
   }
 
@@ -492,6 +870,7 @@ class Directory {
       next->kind = Kind::ErasureCoded;
       next->alias = alias;
       next->group_id = expected.group_id();
+      next->region_key = expected.region_key();
       next->object_bytes = expected.object_bytes();
       next->ec_address = ec_address;
       next->generation = expected.generation() + 1;
@@ -506,14 +885,113 @@ class Directory {
       const auto it = entries_.find(alias);
       if (it == entries_.end() || !it->second.current ||
           it->second.current.get() != expected.state_.get() ||
-          it->second.current->kind != Kind::Replicated)
+          it->second.current->kind != Kind::Replicated) {
+        stale_publications_.fetch_add(1, std::memory_order_relaxed);
         return false;
+      }
       next->owns_ec_resource = true;
       previous = std::move(it->second.current);
       it->second.current = next;
       remove_candidate_locked(it->second);
     }
+    note_reclaimed(expected.object_bytes(), expected.copies().size());
     return true;
+  }
+
+  // The durable group can already have acquired independent 2PC members.
+  // Always give back just this member on a lost publication, even when
+  // every original alias of the conversion batch was invalidated.
+  bool publish_durable_member(const Lease &expected, std::uint64_t address,
+                              const EcCleanup &release) {
+    if (publish_ec(expected.alias(), expected, address, release)) return true;
+    release(address);
+    return false;
+  }
+
+  // Replace only failed copies after a complete write to each new endpoint.
+  // Old leases keep their immutable locations; the old state owns only copies
+  // omitted from the replacement and releases those after its final reader.
+  bool publish_repaired_replicas(Alias alias, const Lease &expected,
+                                 const CopyList &copies) {
+    if (!expected || expected.alias() != alias ||
+        expected.kind() != Kind::Replicated || !valid_copy_list(copies))
+      return false;
+    CopyList retired{};
+    std::size_t retired_count = 0;
+    for (const auto &old_copy : expected.copies()) {
+      bool retained = false;
+      for (const auto &new_copy : copies) {
+        if (new_copy.address == old_copy.address) {
+          retained = true;
+          break;
+        }
+      }
+      if (!retained) {
+        retired[retired_count++] = old_copy;
+      }
+    }
+    if (retired_count == 0) return false;
+
+    std::shared_ptr<State> next;
+    Cleanup retired_cleanup;
+    try {
+      next = std::make_shared<State>();
+      next->kind = Kind::Replicated;
+      next->alias = alias;
+      next->group_id = expected.group_id();
+      next->region_key = expected.region_key();
+      next->object_bytes = expected.object_bytes();
+      next->copies = copies;
+      next->generation = expected.generation() + 1;
+      next->memory_charge = expected.state_->memory_charge;
+      next->replica_cleanup = expected.state_->replica_cleanup;
+
+      const auto cleanup = expected.state_->replica_cleanup;
+      const auto group = expected.group_id();
+      retired_cleanup = [cleanup, group, retired](GroupId,
+                                                   const CopyList &) {
+        if (cleanup) cleanup(group, retired);
+      };
+    } catch (...) {
+      return false;
+    }
+
+    std::shared_ptr<const State> previous;
+    {
+      std::unique_lock lock(mutex_);
+      const auto it = entries_.find(alias);
+      if (it == entries_.end() || !it->second.current ||
+          it->second.current.get() != expected.state_.get() ||
+          it->second.current->kind != Kind::Replicated) {
+        stale_publications_.fetch_add(1, std::memory_order_relaxed);
+        return false;
+      }
+      auto old_mutable = std::const_pointer_cast<State>(it->second.current);
+      old_mutable->replica_cleanup = std::move(retired_cleanup);
+      old_mutable->owns_replica_resources = true;
+      next->owns_replica_resources = true;
+      previous = std::move(it->second.current);
+      it->second.current = next;
+      it->second.retry_after = Clock::now() + std::chrono::milliseconds(50);
+    }
+    repairs_succeeded_.fetch_add(1, std::memory_order_relaxed);
+    note_reclaimed(expected.object_bytes(), retired_count);
+    return true;
+  }
+
+  // Back off a failed repair/conversion without removing the alias from the
+  // round-robin candidate set.
+  void defer_candidate(const Lease &expected,
+                      std::chrono::milliseconds delay) {
+    if (!expected || delay <= std::chrono::milliseconds::zero()) return;
+    std::unique_lock lock(mutex_);
+    const auto it = entries_.find(expected.alias());
+    if (it != entries_.end() && it->second.current &&
+        it->second.current.get() == expected.state_.get() &&
+        it->second.current->kind == Kind::Replicated) {
+      it->second.retry_after = std::max(it->second.retry_after,
+                                        Clock::now() + delay);
+    }
   }
 
   // Bounded round-robin scan. Each examined entry is O(1); returned leases pin
@@ -530,13 +1008,15 @@ class Directory {
       auto it = candidate_cursor_ == candidate_order_.end()
                     ? candidate_order_.begin()
                     : candidate_cursor_;
+      const auto now = Clock::now();
       for (std::size_t scanned = 0; scanned < scan_limit; ++scanned) {
         const Alias alias = *it;
         ++it;
         if (it == candidate_order_.end()) it = candidate_order_.begin();
         const auto entry = entries_.find(alias);
         if (entry != entries_.end() && entry->second.current &&
-            entry->second.current->kind == Kind::Replicated)
+            entry->second.current->kind == Kind::Replicated &&
+            now >= entry->second.retry_after)
           selected[count++] = Lease(entry->second.current);
       }
       candidate_cursor_ = it;
@@ -558,6 +1038,8 @@ class Directory {
       remove_candidate_locked(it->second);
       entries_.erase(it);
     }
+    if (retired && retired->kind == Kind::Replicated)
+      note_reclaimed(retired->object_bytes, retired->copies.size());
     return true;
   }
 
@@ -568,12 +1050,148 @@ class Directory {
     std::list<Alias> retired_candidates;
     {
       std::unique_lock lock(mutex_);
+      for (const auto &entry : entries_) {
+        const auto &state = entry.second.current;
+        if (state && state->kind == Kind::Replicated)
+          note_reclaimed(state->object_bytes, state->copies.size());
+      }
       entries_.swap(retired_entries);
       candidate_order_.swap(retired_candidates);
       candidate_cursor_ = candidate_order_.end();
     }
     retired_entries.clear();
     retired_candidates.clear();
+  }
+
+  void note_write_fallback() noexcept {
+    writes_fallback_.fetch_add(1, std::memory_order_relaxed);
+  }
+  void note_surviving_read() noexcept {
+    surviving_reads_.fetch_add(1, std::memory_order_relaxed);
+  }
+  void note_repair_failure() noexcept {
+    repairs_failed_.fetch_add(1, std::memory_order_relaxed);
+  }
+  void note_conversion_failure() noexcept {
+    conversion_failures_.fetch_add(1, std::memory_order_relaxed);
+  }
+  void note_conversion_whole_objects(std::size_t count) noexcept {
+    conversions_whole_objects_.fetch_add(count, std::memory_order_relaxed);
+  }
+  void note_conversion_packed(std::size_t objects,
+                              std::size_t groups = 1) noexcept {
+    conversions_packed_objects_.fetch_add(objects, std::memory_order_relaxed);
+    conversions_packed_groups_.fetch_add(groups, std::memory_order_relaxed);
+  }
+  void note_conversion_split_objects(std::size_t count) noexcept {
+    conversions_split_objects_.fetch_add(count, std::memory_order_relaxed);
+  }
+  void note_reclaimed(std::uint64_t object_bytes,
+                      std::size_t copies) noexcept {
+    if (copies == 0) return;
+    reclaimed_copies_.fetch_add(copies, std::memory_order_relaxed);
+    const auto max = std::numeric_limits<std::uint64_t>::max();
+    const auto bytes = object_bytes > max / copies
+                           ? max
+                           : object_bytes * static_cast<std::uint64_t>(copies);
+    reclaimed_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+    if (copies == kTotalCopiesForEc42)
+      reclaimed_objects_.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  StatsSnapshot stats_snapshot(
+      Clock::time_point now = Clock::now()) const {
+    StatsSnapshot result;
+    result.budget = budget_snapshot(now);
+    {
+      std::shared_lock lock(mutex_);
+      result.active_aliases = entries_.size();
+    }
+    result.writes_succeeded = writes_succeeded_.load(std::memory_order_relaxed);
+    result.writes_fallback = writes_fallback_.load(std::memory_order_relaxed);
+    result.surviving_reads = surviving_reads_.load(std::memory_order_relaxed);
+    result.repairs_succeeded =
+        repairs_succeeded_.load(std::memory_order_relaxed);
+    result.repairs_failed = repairs_failed_.load(std::memory_order_relaxed);
+    result.conversions_whole_objects =
+        conversions_whole_objects_.load(std::memory_order_relaxed);
+    result.conversions_packed_groups =
+        conversions_packed_groups_.load(std::memory_order_relaxed);
+    result.conversions_packed_objects =
+        conversions_packed_objects_.load(std::memory_order_relaxed);
+    result.conversions_split_objects =
+        conversions_split_objects_.load(std::memory_order_relaxed);
+    result.conversion_failures =
+        conversion_failures_.load(std::memory_order_relaxed);
+    result.reclaimed_objects =
+        reclaimed_objects_.load(std::memory_order_relaxed);
+    result.reclaimed_copies =
+        reclaimed_copies_.load(std::memory_order_relaxed);
+    result.reclaimed_bytes =
+        reclaimed_bytes_.load(std::memory_order_relaxed);
+    result.stale_publications =
+        stale_publications_.load(std::memory_order_relaxed);
+    return result;
+  }
+
+  void print_stats(std::ostream &out) const {
+    const auto stats = stats_snapshot();
+    out << "INFO: temporary_replica"
+        << " writes_succeeded=" << stats.writes_succeeded
+        << " writes_fallback=" << stats.writes_fallback
+        << " surviving_reads=" << stats.surviving_reads
+        << " repairs_succeeded=" << stats.repairs_succeeded
+        << " repairs_failed=" << stats.repairs_failed
+        << " conversions_whole_objects=" << stats.conversions_whole_objects
+        << " conversions_packed_groups=" << stats.conversions_packed_groups
+        << " conversions_packed_objects=" << stats.conversions_packed_objects
+        << " conversions_split_objects=" << stats.conversions_split_objects
+        << " conversion_failures=" << stats.conversion_failures
+        << " reclaimed_objects=" << stats.reclaimed_objects
+        << " reclaimed_copies=" << stats.reclaimed_copies
+        << " reclaimed_bytes=" << stats.reclaimed_bytes
+        << " stale_publications=" << stats.stale_publications
+        << " active_aliases=" << stats.active_aliases
+        << " memory_used_bytes=" << stats.budget.memory_used_bytes
+        << "/" << stats.budget.memory_limit_bytes
+        << " peak_memory_used_bytes="
+        << stats.budget.peak_memory_used_bytes
+        << " bandwidth_used_bytes="
+        << stats.budget.bandwidth_used_bytes
+        << "/" << stats.budget.bandwidth_limit_bytes_per_sec
+        << " bandwidth_inflight_bytes="
+        << stats.budget.bandwidth_inflight_bytes
+        << " peak_bandwidth_used_bytes="
+        << stats.budget.peak_bandwidth_used_bytes
+        << " messages_used=" << stats.budget.messages_used
+        << "/" << stats.budget.message_limit_per_sec
+        << " messages_inflight=" << stats.budget.messages_inflight
+        << " peak_messages_used=" << stats.budget.peak_messages_used
+        << std::endl;
+  }
+
+  // Estimate heap metadata owned by the alias directory; payload buffers and
+  // remote slots are accounted separately.
+  std::size_t metadata_bytes() const {
+    std::size_t bytes = sizeof(*this);
+    std::shared_ptr<BudgetState> budget;
+    {
+      std::shared_lock lock(mutex_);
+      budget = budget_;
+      bytes += entries_.size() *
+               (sizeof(Alias) + sizeof(Entry) + sizeof(State) +
+                sizeof(MemoryCharge));
+      bytes += candidate_order_.size() * sizeof(Alias);
+      bytes += entries_.bucket_count() * sizeof(void *);
+    }
+    if (budget) {
+      std::lock_guard lock(budget->mutex);
+      bytes += (budget->pending_events.size() +
+                budget->rolling_events.size()) * sizeof(BandwidthEvent);
+      bytes += budget->pending_index.size() *
+               (sizeof(std::uint64_t) + 2 * sizeof(void *));
+    }
+    return bytes;
   }
 
   static constexpr bool is_alias_address(std::uint64_t address) noexcept {
@@ -622,6 +1240,20 @@ class Directory {
   std::list<Alias> candidate_order_;
   std::list<Alias>::iterator candidate_cursor_ = candidate_order_.end();
   Alias next_alias_id_ = 1;
+  std::atomic<std::uint64_t> writes_succeeded_{0};
+  std::atomic<std::uint64_t> writes_fallback_{0};
+  std::atomic<std::uint64_t> surviving_reads_{0};
+  std::atomic<std::uint64_t> repairs_succeeded_{0};
+  std::atomic<std::uint64_t> repairs_failed_{0};
+  std::atomic<std::uint64_t> conversions_whole_objects_{0};
+  std::atomic<std::uint64_t> conversions_packed_groups_{0};
+  std::atomic<std::uint64_t> conversions_packed_objects_{0};
+  std::atomic<std::uint64_t> conversions_split_objects_{0};
+  std::atomic<std::uint64_t> conversion_failures_{0};
+  std::atomic<std::uint64_t> reclaimed_objects_{0};
+  std::atomic<std::uint64_t> reclaimed_copies_{0};
+  std::atomic<std::uint64_t> reclaimed_bytes_{0};
+  std::atomic<std::uint64_t> stale_publications_{0};
 };
 
 }  // namespace starfish::cache::design2::temporary_replica

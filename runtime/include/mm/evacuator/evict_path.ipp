@@ -270,7 +270,7 @@ retry:
                 ec_batch_candidate) {
               protection_profiles_.note_eviction(
                   behavior_group, reinterpret_cast<uintptr_t>(entry),
-                  obj.size, false);
+                  obj.size, false, profile_region_for_entry(*entry));
             }
             release_remote_backup_budget(obj.size);
             block->obj_meta_data.store(far_obj_t::null(),
@@ -373,7 +373,8 @@ retry:
             ? protection->use_batched_region_scan : true;
         const bool direct_source =
             ec_batch_candidate && !recipe_protection &&
-            buffer_set.direct_builder && use_direct &&
+            buffer_set.direct_builder &&
+            (use_direct || ft_config.ft_incremental_update) &&
             !uses_split && obj.size <= 4096 &&
             ::starfish::allocator::try_borrow_ec_write_source(
                 block, ft_config.ft_rmw_read_failure_fallback);
@@ -403,7 +404,8 @@ retry:
           return BUSY;
         }
         const bool replica_wanted = protection && !recipe_protection &&
-            wants_temporary_replica(behavior_group, obj.size);
+            wants_temporary_replica(
+                behavior_group, obj.size, profile_region_for_entry(*entry));
         const bool replica_only_source =
             replica_wanted && !direct_source && !split_direct_source &&
             ::starfish::allocator::try_borrow_ec_write_source(block, true);
@@ -445,8 +447,8 @@ retry:
         record_logical_object_eviction(*entry, obj.size, old_state.dirty);
         if (::starfish::behavior_group_runtime::enabled() && ec_batch_candidate) {
           protection_profiles_.note_eviction(
-              behavior_group, reinterpret_cast<uintptr_t>(entry), obj.size,
-              old_state.dirty);
+              behavior_group, 0, obj.size, old_state.dirty,
+              profile_region_for_entry(*entry));
         }
         // The object is staged only after the EVICTING transition, so the
         // entry already owns its write reference before the group that
@@ -458,7 +460,8 @@ retry:
             stage_ec_batch_object(buffer_set, block->get_object_ptr(), obj.size,
                                   entry, behavior_group, split_direct_source,
                                   recipe_protection, protection,
-                                  attempt_replication, replica_only_source);
+                                  attempt_replication, replica_only_source,
+                                  direct_source);
         // Diagnostics only: candidate true, but staging/grouping failed.
         if (ec_batch_candidate && !ec_batch_grouped) {
           ec_diag_stage_failed_.fetch_add(1, std::memory_order_relaxed);
@@ -595,7 +598,8 @@ retry:
           remote_addr = FarObjectEntry::RemoteAddrInvalid48;
         }
         const bool replica_wanted =
-            protection && wants_temporary_replica(behavior_group, obj.size);
+            protection && wants_temporary_replica(
+                behavior_group, obj.size, profile_region_for_entry(*entry));
         const bool replica_only_source =
             replica_wanted && !split_direct_source &&
             ::starfish::allocator::try_borrow_ec_write_source(block, true);
@@ -636,8 +640,8 @@ retry:
             ft_config.is_ec_batch_mode() && !recomputable;
         if (::starfish::behavior_group_runtime::enabled() && ec_batch_candidate) {
           protection_profiles_.note_eviction(
-              behavior_group, reinterpret_cast<uintptr_t>(entry), obj.size,
-              old_state.dirty);
+              behavior_group, 0, obj.size, old_state.dirty,
+              profile_region_for_entry(*entry));
         }
         // Diagnostics only: does this branch even evaluate the EC gate?
         if (ft_config.is_ec_batch_mode()) {

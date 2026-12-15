@@ -68,7 +68,8 @@ class EcSizeClassBuilderT {
   static constexpr bool kSupportsPacking = requires(
       Manager &manager, SlotGroupHandle *handle, const SlotGroupId &id,
       uint64_t *addr) {
-    manager.allocate_packed_group(uint32_t{}, uint32_t{}, uint32_t{}, handle);
+    manager.allocate_packed_group(uint32_t{}, uint32_t{}, uint32_t{}, handle,
+                                  uint32_t{});
     manager.reserve_packed_slot(id, uint32_t{}, uint32_t{}, addr);
     manager.seal_packed_group(id);
   };
@@ -329,12 +330,18 @@ class EcSizeClassBuilderT {
       return EcBatchStatus::kObjectTooLarge;
     last_behavior_group_ = behavior_group;
     const size_t member_stride = ::starfish::allocator::get_bin_size(bin);
+    const bool size_class_packed =
+        granularity == Granularity::SizeClassPacked &&
+        member_stride <= kEcSizeClassMaxSlotSize / 2;
+    const bool coarse_packed =
+        granularity == Granularity::CoarsePacked &&
+        member_stride <= kEcSizeClassMaxSlotSize / 4;
     const bool packed = kSupportsPacking &&
-                        granularity == Granularity::CoarsePacked &&
-                        member_stride <= kEcSizeClassMaxSlotSize / 2;
+                        (size_class_packed || coarse_packed);
     const bool fine = granularity == Granularity::Fine;
     const size_t index = lookup_index(behavior_group, bin) +
-        (packed ? 2 * kBaseKeyCount : fine ? kBaseKeyCount : 0);
+        (coarse_packed ? 2 * kBaseKeyCount
+                       : fine ? kBaseKeyCount : 0);
     OpenGroup *current = open_group_for(index);
 
     if (current == nullptr) {
@@ -344,17 +351,37 @@ class EcSizeClassBuilderT {
       profile::evict_breakdown::Scope allocation_scope(
           breakdown_, profile::evict_breakdown::Stage::GroupAllocate);
       size_t expected_slot_size = member_stride;
+      uint32_t packed_members_per_shard = 0;
+      uint32_t packed_fragment_stride = 0;
       SlotGroupHandle handle;
       bool allocated = false;
       std::shared_ptr<std::vector<PackedSource>> sources;
       if constexpr (kSupportsPacking) {
         if (packed) {
-          expected_slot_size = std::bit_ceil(
-              std::max<size_t>(4096, 2 * member_stride));
+          if (size_class_packed) {
+            packed_members_per_shard = 2;
+          } else {
+            const size_t coarse_fragment = std::bit_ceil(
+                std::max<size_t>(4096, 4 * member_stride));
+            packed_members_per_shard = static_cast<uint32_t>(
+                std::max<size_t>(4, coarse_fragment / member_stride));
+          }
+          const size_t requested_fragment =
+              static_cast<size_t>(packed_members_per_shard) * member_stride;
+          uint32_t packed_bin = 0;
+          if (requested_fragment > kEcSizeClassMaxSlotSize ||
+              !request_bin(requested_fragment, &packed_bin)) {
+            return EcBatchStatus::kObjectTooLarge;
+          }
+          expected_slot_size =
+              ::starfish::allocator::get_bin_size(packed_bin);
+          packed_fragment_stride =
+              static_cast<uint32_t>(requested_fragment);
           sources = std::make_shared<std::vector<PackedSource>>();
-          sources->reserve(kEcBatchDataSlots * (expected_slot_size / member_stride));
+          sources->reserve(kEcBatchDataSlots * packed_members_per_shard);
           allocated = manager_ != nullptr && manager_->allocate_packed_group(
-              expected_slot_size, member_stride, behavior_group, &handle);
+              packed_fragment_stride, member_stride, behavior_group, &handle,
+              packed_members_per_shard);
         }
       }
       if (!packed) {

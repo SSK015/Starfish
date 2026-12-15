@@ -179,6 +179,7 @@ inline bool alloc_scope_checkpoint_enabled() {
 
 class ConcurrentArrayCache {
   friend class DereferenceScope;
+  friend struct Design2Probe;
   friend struct detail::FullPopulationFrequencyTracker;
 
  public:
@@ -613,7 +614,12 @@ class ConcurrentArrayCache {
   void start_temporary_replica_conversion();
   void stop_temporary_replica_conversion();
   void convert_temporary_replicas();
-  bool wants_temporary_replica(uint32_t group, size_t size);
+  bool wants_temporary_replica(uint32_t group, size_t size, uintptr_t region);
+  static uintptr_t profile_region_for_entry(const FarObjectEntry &entry) {
+    auto *data = static_cast<::starfish::allocator::BlockHead *>(entry.local_addr());
+    return data ? reinterpret_cast<uintptr_t>(
+                      ::starfish::allocator::block_to_region(data - 1)) : 0;
+  }
   bool stage_temporary_replica(void *local_addr, size_t size,
                                FarObjectEntry *entry, uint32_t group);
   void read_temporary_replica(far_obj_t obj, size_t client_idx, void *local_addr,
@@ -4820,6 +4826,11 @@ class ConcurrentArrayCache {
     snapshot.add(
         remote_allocator.small_object_stripe_manager().metadata_usage());
     snapshot.add(::starfish::simple_region_heat::metadata_usage());
+    snapshot.group_bytes += protection_profiles_.metadata_bytes();
+    if (::starfish::get_config().temporary_replication_enabled()) {
+      snapshot.mapping_bytes += remote_allocator.temporary_replicas().metadata_bytes();
+      snapshot.mapping_bytes += remote_allocator.replica_slots().metadata_bytes();
+    }
     return snapshot;
   }
 
@@ -5403,6 +5414,18 @@ class ConcurrentArrayCache {
         diagnostics != nullptr && diagnostics[0] == '1' && diagnostics[1] == '\0') {
       ::starfish::allocator::global_heap.print_used_memory();
       print_design1_diagnostics();
+      if (::starfish::get_config().is_ec_batch_mode()) {
+        const auto &d = policy_counts_;
+        std::cout << "design2_dispatch fine=" << d.fine.load()
+                  << " regular=" << d.regular.load() << " coarse=" << d.coarse.load()
+                  << " split=" << d.split.load() << " scan=" << d.scan.load()
+                  << " update_attempts=" << d.update_attempts.load()
+                  << " update_admissions=" << d.updates.load()
+                  << " budget_fallbacks=" << d.budget_fallbacks.load() << std::endl;
+        protection_profiles_.print_stats(std::cout);
+        if (::starfish::get_config().temporary_replication_enabled())
+          remote_allocator.temporary_replicas().print_stats(std::cout);
+      }
     }
     ::starfish::allocator::global_heap.destroy();
     std::cout << "entry_frequency records_remaining="
@@ -6079,6 +6102,10 @@ class ConcurrentArrayCache {
   // encodes and submits its groups. Only that owner may flush its builder;
   // completion tokens retain posted leases after the invocation returns.
   bool ec_batch_staging_ready();
+  struct PolicyCounts {
+    std::atomic<uint64_t> fine{0}, regular{0}, coarse{0}, split{0}, scan{0};
+    std::atomic<uint64_t> update_attempts{0}, updates{0}, budget_fallbacks{0};
+  } policy_counts_;
   design2::behavior_group::ProtectionProfiles protection_profiles_;
   design2::FineEcBudget fine_ec_budget_{::starfish::get_config().max_thread_cnt};
   std::optional<design2::behavior_group::ProtectionDecision>
@@ -6092,7 +6119,7 @@ class ConcurrentArrayCache {
                              std::optional<design2::behavior_group::ProtectionDecision>
                                  protection,
                              bool attempt_replication,
-                             bool replica_only_source);
+                             bool replica_only_source, bool direct_source = false);
   static bool ec_batch_uses_split(size_t size) {
     // A permissive cutoff (e.g. legacy 8192) must not send >4 KiB objects
     // into the fixed-size small-object staging buffers.

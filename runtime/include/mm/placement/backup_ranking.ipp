@@ -364,6 +364,11 @@ inline bool ConcurrentArrayCache::try_reclaim_ranked_backup(
   }
 
   entry.set_remote_invalid();
+  if (::starfish::behavior_group_runtime::enabled()) {
+    protection_profiles_.note_invalidation(
+        current_behavior_group(entry), reinterpret_cast<uintptr_t>(&entry),
+        object.size, profile_region_for_entry(entry));
+  }
   entry.set_remote_backup_reservation(false);
   auto next = locked;
   next.dirty = 1;
