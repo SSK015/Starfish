@@ -74,6 +74,188 @@ void test_fast_demand_hit() {
   entry.set_free();
 }
 
+void test_demand_refetch_headroom() {
+  constexpr size_t region = 256 * 1024;
+  constexpr size_t heap = 16383 * region;
+  constexpr size_t resident = 3435973837ULL;
+  constexpr uint64_t budget = 1717986918ULL;
+  constexpr size_t hard = resident / region;
+  constexpr size_t streaming = heap - hard * region;
+  constexpr size_t spare =
+      DemandRefetch::headroom(heap, resident, budget, region);
+  static_assert(hard == 13107 && spare == 2621 && spare == hard / 5);
+  using Hint = DemandRefetch::Hint;
+  constexpr size_t floor = hard - spare;
+  constexpr size_t late = DemandRefetch::deferred_first(hard, spare, budget, region);
+  static_assert(late > 0 && late < floor);
+  static_assert(late + spare == budget / region);
+  static_assert(hard - spare - late == 6554);
+  // With no preloaded allocations, a protected floor used to strand its
+  // cold share until enough remote reads happened to populate it.
+  static_assert(DemandRefetch::fresh_limit(true, floor, hard, spare + late) ==
+                hard - spare - late);
+  static_assert(DemandRefetch::fresh_limit(false, floor, hard, spare + late) ==
+                hard - spare - late);
+  static_assert(!DemandRefetch::prefer_fresh(true, true, 0, 0, hard, spare));
+  static_assert(!DemandRefetch::prefer_fresh(true, true, hard, hard, hard, 0));
+  static_assert(DemandRefetch::fresh_limit(true, 0, hard, spare) == 0);
+  static_assert(DemandRefetch::fresh_limit(false, 0, hard, spare) == floor);
+  static_assert(DemandRefetch::fresh_limit(true, 1, 2, 3) == 0);
+  static_assert(DemandRefetch::fresh_limit(true, 1, 2, 2) == 0);
+  // Late refetch shrinks Streaming. Return part of the transient capacity
+  // to cold Resident without changing first-demand space or the hard cap.
+  constexpr size_t repeat =
+      DemandRefetch::repeat_reserve(spare, streaming, heap / 10, region);
+  static_assert(repeat == 1638 && hard - repeat - late == 7537);
+  static_assert(hard - repeat == 11469 && streaming + repeat * region <= budget);
+  static_assert(DemandRefetch::admit(Hint::First, hard - repeat - 1,
+                                     hard, hard - repeat));
+  static_assert(!DemandRefetch::admit(Hint::First, hard - repeat,
+                                      hard, hard - repeat));
+  static_assert(DemandRefetch::admit(Hint::Repeat, hard - repeat,
+                                     hard, hard - repeat));
+  static_assert(DemandRefetch::repeat_reserve(1, 0, 0, region) == 1);
+  static_assert(DemandRefetch::repeat_reserve(1, region, 0, region) == 1);
+  static_assert(DemandRefetch::repeat_reserve(1, region, 0, 0) == 1);
+  static_assert(DemandRefetch::repeat_reserve(0, 12, 2, 1) == 0);
+  static_assert(DemandRefetch::repeat_reserve(2, 12, 2, 1) == 2);
+  static_assert(DemandRefetch::repeat_reserve(6, 5, 7, 1) == 6);
+  static_assert(DemandRefetch::repeat_reserve(6, 5, 6, 1) == 2);
+  static_assert(DemandRefetch::repeat_reserve(6, 5, 0, 1) == 2);
+  static_assert(DemandRefetch::deferred_first(7, 3, 4 * region - 1, region) == 0);
+  static_assert(DemandRefetch::deferred_first(7, 3, 4 * region, region) == 1);
+  static_assert(DemandRefetch::deferred_first(7, 3, UINT64_MAX, region) == 4);
+  static_assert(DemandRefetch::deferred_first(2, 3, UINT64_MAX, region) == 0);
+  static_assert(DemandRefetch::deferred_first(7, 3, UINT64_MAX, 0) == 0);
+  static_assert(DemandRefetch::admit(Hint::First, floor - 1, hard, floor));
+  static_assert(!DemandRefetch::admit(Hint::First, floor, hard, floor));
+  static_assert(DemandRefetch::admit(Hint::Repeat, floor, hard, floor));
+  static_assert(!DemandRefetch::admit(Hint::Ignore, 0, hard, floor));
+  static_assert(!DemandRefetch::admit(Hint::Repeat, hard, hard, floor));
+  static_assert(heap - (hard - spare) * region <= budget);
+  // Fractional Resident bytes and fractional backup slack cannot fund
+  // another physical region, even at the exact coverage boundary.
+  static_assert(DemandRefetch::headroom(heap, resident, streaming - 1,
+                                        region) == 0);
+  static_assert(DemandRefetch::headroom(heap, resident, streaming,
+                                        region) == 0);
+  static_assert(DemandRefetch::headroom(heap, resident, streaming + region - 1,
+                                        region) == 0);
+  static_assert(DemandRefetch::headroom(heap, resident, streaming + region,
+                                        region) == 1);
+  static_assert(DemandRefetch::headroom(heap, 4 * region, heap, region) == 0);
+  static_assert(DemandRefetch::headroom(heap, 0, heap, region) == 0);
+  static_assert(DemandRefetch::headroom(heap, resident, UINT64_MAX,
+                                        region) == spare);
+
+  // Sweep small heaps independently of the workload and include a partial
+  // region in each credit window. The new reserve must never expand either
+  // budget or reduce the original first-demand allowance.
+  for (size_t cap = 5; cap <= 44; ++cap) {
+    for (size_t s = 1; s <= 31; ++s) {
+      for (size_t credits = s + 1; credits <= s + cap; ++credits) {
+        const size_t bytes = (s + cap) * region;
+        const size_t credit = credits * region + region - 1;
+        const auto covered = DemandRefetch::headroom(
+            bytes, cap * region + region / 2, credit, region);
+        const auto first =
+            DemandRefetch::deferred_first(cap, covered, credit, region);
+        const size_t old_window = (s + covered) * region;
+        for (size_t release : {size_t{0}, old_window / 2, old_window - 1}) {
+          const auto room = DemandRefetch::repeat_reserve(
+              covered, s * region, release, region);
+          const size_t new_window = (s + room) * region;
+          assert(room && room <= covered && room + first <= cap);
+          for (bool work : {false, true}) {
+            const auto cold = DemandRefetch::fresh_limit(
+                work, cap - room, cap, room + first);
+            assert(cold + first + room == cap);
+            for (bool dirty : {false, true}) {
+              const auto limit = work && dirty ? cap - room : cold;
+              auto prefer = [&](size_t n) {
+                return DemandRefetch::prefer_fresh(
+                    work, dirty, n, cap - room, cap, room + first);
+              };
+              assert(!prefer(limit) && !prefer(cap));
+              if (limit) assert(prefer(limit - 1));
+            }
+            assert((cold + first) * region + new_window == bytes);
+          }
+          assert((room + first) * region <= credit);
+          assert(new_window > release && new_window <= old_window &&
+                 old_window <= credit);
+          assert((cap - room - first) * region + first * region +
+                     new_window == bytes);
+          if (room < covered) assert(3 * room * region <= new_window);
+        }
+      }
+    }
+  }
+}
+
+void test_demand_refetch_history() {
+  using Hint = DemandRefetch::Hint;
+  FarObjectEntry entry;
+  constexpr uint64_t addr = 0x123400002000ULL;
+  entry.reset<true>(reinterpret_cast<void *>(0x8000), addr, 65537);
+  entry.set_simple_heat_hot(true);
+  entry.set_remote_backup_reservation(true);
+  auto remote = entry.load_state();
+  remote.state = REMOTE;
+  remote.hotness = 0;
+  entry.set_state(remote);
+  // Choosing a placement is read-only. Lost CASes do not advance history.
+  auto claim = remote;
+  claim.state = FETCHING;
+  claim.invalid = true;
+  for (unsigned retry = 0; retry < 3; ++retry) {
+    auto stale = remote;
+    stale.hotness = 1;
+    assert(entry.remote_demand_hint(true) == Hint::First);
+    assert(!entry.cas_state_strong(stale, claim));
+  }
+  // A speculative claim can win and complete without becoming demand.
+  auto publish = [&](bool demand, bool write) {
+    const auto hint = entry.remote_demand_hint(demand);
+    auto before = remote;
+    auto locked = claim;
+    locked.dirty = write;
+    assert(entry.cas_state_strong(before, locked));
+    auto published = locked;
+    published.invalid = false;
+    assert(entry.cas_state_strong(locked, published));
+    entry.record_remote_demand(hint);
+    assert(entry.load_state().state == FETCHING);
+    assert(entry.load_state().dirty == write);
+    entry.set_state(remote);  // next eviction, same logical object
+    return hint;
+  };
+  assert(publish(false, false) == Hint::Ignore);
+  assert(!DemandRefetch::admit(Hint::Ignore, 4, 5));
+  assert(publish(true, true) == Hint::First);
+  assert(!DemandRefetch::admit(Hint::First, 4, 5));
+  assert(publish(false, false) == Hint::Ignore);
+  assert(publish(true, false) == Hint::Repeat);
+  assert(!DemandRefetch::admit(Hint::Repeat, 5, 5));
+  assert(DemandRefetch::admit(publish(true, true), 4, 5));
+  assert(entry.simple_heat_hot() && entry.has_remote_backup_reservation());
+  assert(entry.size_bytes() == 65537 && entry.remote_addr() == addr);
+  assert(!entry.has_recompute_recipe());
+  entry.set_simple_heat_hot(false);
+  assert(entry.remote_demand_hint(true) == Hint::Repeat);
+  entry.set_remote_backup_reservation(false);
+  FarObjectEntry moved;
+  moved.take_six_metadata_from(entry);
+  assert(moved.remote_demand_hint(true) == Hint::Repeat);
+  assert(entry.remote_demand_hint(true) == Hint::First);
+  moved.set_free();
+  assert(moved.remote_demand_hint(true) == Hint::First);
+  entry.record_remote_demand(Hint::First);
+  entry.reset<true>(reinterpret_cast<void *>(0x9000), addr, 512);
+  assert(entry.remote_demand_hint(true) == Hint::First);
+  entry.set_free();
+}
+
 void test_prefetch_demand_accounting() {
   for (const auto kind : {LOCAL, PINNED, FETCHING, REMOTE, MARKED, EVICTING}) {
     EntryStateBits state{};
@@ -204,6 +386,20 @@ void test_retired_ec_hint() {
   unlock(moved, held);
   assert(take(moved) == 0 && take(moved) == none);
 
+  // A Resident fetch retires the remote state without withholding a
+  // vacancy. A later demotion cannot recover a stale address from it.
+  moved.set_resident_local(true);
+  held = lock_as(moved, FETCHING);
+  assert(!moved.remember_retired_ec_hint_locked(held, address));
+  assert(moved.remote_invalid() && moved.is_resident_local());
+  unlock(moved, held);
+  moved.set_resident_local(false);
+  assert(take(moved) == none);
+  held = lock_as(moved, FETCHING);
+  assert(moved.remember_retired_ec_hint_locked(held, address));
+  unlock(moved, held);
+  assert(take(moved) == address);
+
   // A move pin excludes the ordinary binding storage even under invalid.
   moved.pin();
   held = lock_as(moved, LOCAL);
@@ -333,6 +529,8 @@ int main() {
   static_assert(sizeof(FarObjectEntry) == 48);
   test_fast_demand_hit();
   test_prefetch_demand_accounting();
+  test_demand_refetch_headroom();
+  test_demand_refetch_history();
   test_free_during_publication(MARKED);
   test_free_during_publication(REMOTE);
   test_free_during_writeback();

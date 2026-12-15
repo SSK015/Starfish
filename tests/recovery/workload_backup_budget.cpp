@@ -5,6 +5,7 @@
 #include <thread>
 #include <vector>
 
+#include "mm/allocator/evacuation_window.hpp"
 #include "mm/placement/workload_backup_budget.hpp"
 
 #if __has_include(<infiniband/verbs.h>)
@@ -28,6 +29,69 @@ struct Checks {
   }
 };
 
+void check_evacuation_window(Checks &checks) {
+  using Window = starfish::allocator::EvacuationWindow;
+  constexpr Window::Percentages pct{20, 80, 10};
+  constexpr int64_t region = 256 * 1024;
+  constexpr int64_t heap = 16'383 * region;
+  constexpr int64_t low = heap / 5;
+  constexpr int64_t streaming = (16'383 - 13'107) * region;
+  constexpr Window global{low, low, heap * 4 / 5, heap / 10};
+  checks.check(global.should_start() && !global.need_evacuate(false) &&
+                   global.need_evacuate(true),
+               "whole-heap thresholds retain strict allocation wakeup");
+  auto pressure = [&](int64_t available, int64_t resident_holes = 0) {
+    return Window::streaming(available, resident_holes, 16'383, 13'107,
+                             region, pct);
+  };
+  const auto full = pressure(streaming);
+  checks.check(streaming < low && !full.should_start() && full.high_ready() &&
+                   full.need_evacuate(true),
+               "fully available Streaming sleeps even below global low");
+  checks.check(full.low == streaming / 5 && full.high == streaming * 4 / 5 &&
+                   full.release == streaming / 10,
+               "configured percentages apply to physically reachable supply");
+  checks.check(!pressure(full.low + 1).should_start() &&
+                   pressure(full.low).need_evacuate(false) &&
+                   pressure(full.low).should_start() &&
+                   pressure(full.low - 1).should_start(),
+               "allocation and background trigger meet exactly at low");
+  checks.check(!pressure(full.high - 1).high_ready() &&
+                   pressure(full.high).high_ready() &&
+                   pressure(full.high + 1).high_ready(),
+               "high target is reachable and inclusive");
+  checks.check(!pressure(full.release - 1).release_ready() &&
+                   pressure(full.release).release_ready(),
+               "release target is inclusive");
+  const auto partial = Window::streaming(0, 0, 16'383, 10'486, region, pct);
+  checks.check(partial.low == (heap - 10'486 * region) / 5 &&
+                   partial.low > full.low && partial.low < low,
+               "only reserved regions constrain a partially occupied heap");
+  checks.check(pressure(full.low + region, region).should_start() &&
+                   !pressure(full.low + region + 1, region).should_start(),
+               "Resident holes cannot mask Streaming exhaustion");
+  checks.check(pressure(-1).available == 0 &&
+                   pressure(heap).available == streaming &&
+                   pressure(0, region).should_start(),
+               "independent supply snapshots cannot wrap or exceed capacity");
+  const auto single = Window::streaming(0, 0, 5, 4, region, pct);
+  const auto restored = Window::streaming(region, 0, 5, 4, region, pct);
+  checks.check(single.should_start() && !single.release_ready() &&
+                   !restored.should_start() && restored.high_ready() &&
+                   restored.release_ready(),
+               "a whole-region allocation and return rearm and clear pressure");
+  const auto empty = Window::streaming(0, 0, 5, 5, region, pct);
+  checks.check(!empty.should_start() && !empty.release_ready() &&
+                   empty.high_ready() && empty.need_evacuate(true),
+               "no Streaming space suppresses background work only");
+  const auto custom =
+      Window::streaming(0, 0, 17, 7, region, Window::Percentages{17, 75, 6});
+  checks.check(custom.low == 10 * region * 17 / 100 &&
+                   custom.high == 10 * region * 75 / 100 &&
+                   custom.release == 10 * region * 6 / 100,
+               "non-default watermarks also follow the original configuration");
+}
+
 int run() {
   using starfish::cache::design1::BackupBudgetSource;
   using starfish::cache::design1::ObservedWorkloadFootprint;
@@ -35,6 +99,7 @@ int run() {
   using starfish::cache::design1::workload_percentage_budget;
 
   Checks checks;
+  check_evacuation_window(checks);
 #if __has_include(<infiniband/verbs.h>)
   const starfish::rdma::Configure defaults;
   checks.check(defaults.exclusive_cache && defaults.enable_selective_backup &&

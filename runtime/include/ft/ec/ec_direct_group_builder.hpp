@@ -38,6 +38,26 @@ class EcDirectGroupBuilder {
   }
   bool size_classed() const { return size_classed_; }
   size_t pending_count() const { return pending_count_; }
+  // Called only by this builder's owner, at a 2PC phase boundary.
+  // Open entries belong to reserved leases. Sealed entries must still be
+  // pending here and match the published generation, never a posted token.
+  bool holds_unposted(const void *source) const {
+    if (!source) return false;
+    const auto contains = [source](const Bank::Entry *entry) {
+      if (!entry) return false;
+      const auto &r = entry->record;
+      for (size_t i = 0; i < r.live_count; ++i)
+        if (r.objects[i] == source) return true;
+      return false;
+    };
+    for (size_t key = 0; key < active_open_count(); ++key)
+      if (contains(open_[key].entry)) return true;
+    for (size_t i = 0; i < pending_count_; ++i) {
+      const auto &p = pending_[(pending_head_ + i) % pending_.size()];
+      if (contains(bank_->get(p.token))) return true;
+    }
+    return false;
+  }
   uint64_t front_token() const {
     return pending_count_ ? pending_[pending_head_].token : 0;
   }

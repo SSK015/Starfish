@@ -12,6 +12,36 @@
 
 namespace starfish::cache::design2 {
 
+// Probe only. An available result never owns a permit. Retrying cannot
+// advance the CPU clock or enter the scheduler while holding an entry lock.
+struct FineEcProbe {
+  enum class State : std::uint8_t { Available, Busy, Debt };
+  // A short local spin can cover a finishing encoder's accounting
+  // and handoff. Always cap it, even for a preempted or reentrant caller.
+  // Actual CPU debt never enters this loop.
+  static constexpr std::uint8_t kMaxRetries = 128;
+
+  State state;
+  std::uint8_t retries = 0;
+
+  bool available() const { return state == State::Available; }
+
+  template <class Read>
+  static FineEcProbe bounded(Read read) {
+    FineEcProbe result{read()};
+    while (result.state == State::Busy && result.retries < kMaxRetries) {
+#if defined(__x86_64__) || defined(__i386__)
+      __builtin_ia32_pause();
+#else
+      std::atomic_signal_fence(std::memory_order_seq_cst);
+#endif
+      ++result.retries;
+      result.state = read();
+    }
+    return result;
+  }
+};
+
 // Shared 10%-of-application-CPU budget for Fine EC. Admission is a read-only
 // check. Encode guards reserve a bounded in-flight set before measuring thread
 // CPU time, so concurrent workers cannot all spend a stale allowance.
@@ -29,8 +59,12 @@ class FineEcBudget {
         max_concurrent_encoders_(std::max<std::size_t>(1, workers_ / 10)) {}
 
   bool allows_fine(Clock::time_point now = Clock::now()) const {
-    return now.time_since_epoch().count() >
-           blocked_through_.load(std::memory_order_acquire);
+    return admission(now) == FineEcProbe::State::Available;
+  }
+
+  FineEcProbe probe(Clock::time_point now = Clock::now()) const {
+    // Sample time once. Never spend a retry waiting out a debt deadline.
+    return FineEcProbe::bounded([this, now] { return admission(now); });
   }
 
   // Direct accounting hook retained for deterministic budget tests and
@@ -78,6 +112,19 @@ class FineEcBudget {
   };
 
  private:
+  FineEcProbe::State admission(Clock::time_point now) const {
+    using State = FineEcProbe::State;
+    const auto tick = now.time_since_epoch().count();
+    const auto cutoff = blocked_through_.load(std::memory_order_acquire);
+    // This is the only granting test, including on the last retry.
+    if (tick > cutoff) return State::Available;
+    if (cutoff != Clock::duration::max().count()) return State::Debt;
+    // The auxiliary value can only decide whether to pause. A racing
+    // publication can never grant a permit through this secondary read.
+    return tick > full_cpu_through_.load(std::memory_order_acquire)
+               ? State::Busy : State::Debt;
+  }
+
   // Publish one coherent answer to the read-only policy probe. A full set
   // of encoders blocks every time point. Otherwise now must be strictly past
   // the CPU debt and at or beyond the recovery deadline. Actual reservations
@@ -86,8 +133,14 @@ class FineEcBudget {
     const auto minimum = Clock::time_point::min();
     const auto before_resume = resume_after_ == minimum
         ? minimum : resume_after_ - Clock::duration{1};
+    const auto cpu = std::max(charged_until_, before_resume);
     const auto cutoff = in_flight_encoders_ >= max_concurrent_encoders_
-        ? Clock::time_point::max() : std::max(charged_until_, before_resume);
+        ? Clock::time_point::max() : cpu;
+    // Preserve the real CPU cutoff behind the full-set sentinel. A
+    // saturated CPU clock uses the same sentinel and must never spin.
+    if (cutoff == Clock::time_point::max())
+      full_cpu_through_.store(cpu.time_since_epoch().count(),
+                              std::memory_order_release);
     blocked_through_.store(cutoff.time_since_epoch().count(),
                            std::memory_order_release);
   }
@@ -169,6 +222,8 @@ class FineEcBudget {
   Clock::time_point resume_after_ = Clock::time_point::min();
   alignas(64) std::atomic<Clock::duration::rep> blocked_through_{
       Clock::duration::min().count()};
+  std::atomic<Clock::duration::rep> full_cpu_through_{
+      Clock::duration::max().count()};
 };
 
 }  // namespace starfish::cache::design2

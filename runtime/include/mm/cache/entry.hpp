@@ -111,6 +111,99 @@ struct PostedRead {
 };
 static_assert(std::atomic<EntryStateBits>::is_always_lock_free);
 
+// A one-time cold-allocation allowance. Count whole physical regions:
+// fractional Resident bytes cannot reduce the Streaming footprint.
+struct DemandRefetch {
+  enum class Hint : uint8_t { Ignore, First, Repeat };
+
+  // The non-legacy wait predicate can see public queues only. A real
+  // wakeup also permits the bounded owner-local retry in allocate_local().
+  static constexpr bool wait_for_supply(bool blocked, bool public_ready,
+                                        bool private_retry) {
+    return blocked || (!public_ready && !private_retry);
+  }
+
+  // A tentative Resident fetch must not queue behind Streaming credits.
+  // Absence of a credit makes the actual placement a pre-publication guard.
+  template <class TryCredit, class Reserve>
+  static bool reserve_fetch_credit(bool tentative, bool &resident_only,
+                                   TryCredit try_credit, Reserve reserve) {
+    resident_only = false;
+    if (!tentative) return reserve();
+    const bool acquired = try_credit();
+    resident_only = !acquired;
+    return acquired;
+  }
+
+  // A protected demand floor caps Streaming supply from the first
+  // allocation. Its cold Resident share must remain available even if
+  // allocation begins after Work starts. With no floor, keep the existing
+  // initialization-only policy (including explicitly configured planners).
+  static constexpr size_t fresh_limit(bool working, size_t demand_floor,
+                                      size_t hard, size_t headroom) {
+    if ((working && !demand_floor) || hard <= headroom) return 0;
+    return hard - headroom;
+  }
+
+  // New writes during work may use the same physical floor as first
+  // demand. Streaming cannot claim that space even when one of its own
+  // regions is recycled. Preloads and clean allocations stay cold. This
+  // is a placement preference only: it records no remote reference and
+  // leaves repeat preference and the allocator's hard cap unchanged.
+  static constexpr bool prefer_fresh(bool working, bool dirty, size_t used,
+                                     size_t floor, size_t hard, size_t headroom) {
+    return used < fresh_limit(working, floor, hard, headroom) ||
+           (working && dirty && admit(Hint::First, used, hard, floor));
+  }
+
+  static constexpr size_t headroom(size_t heap_bytes, size_t resident_bytes,
+                                   uint64_t backup_bytes, size_t region_bytes) {
+    if (!region_bytes || resident_bytes > heap_bytes) return 0;
+    const size_t hard = resident_bytes / region_bytes;
+    const size_t streaming = heap_bytes - hard * region_bytes;
+    if (backup_bytes <= streaming) return 0;
+    const uint64_t covered = (backup_bytes - streaming) / region_bytes;
+    return covered < hard / 5 ? static_cast<size_t>(covered) : hard / 5;
+  }
+
+  // When a late refetch fills Resident, the Streaming pool shrinks and
+  // can leave partially occupied remote groups. Limit this contraction
+  // to a third of the starting pool when there is room to do so. Keep
+  // the old allowance for tiny heaps or a binding release watermark.
+  static constexpr size_t repeat_reserve(size_t covered,
+                                         size_t steady_streaming,
+                                         size_t release_bytes, size_t region) {
+    if (!region) return covered;
+    const size_t limit = (steady_streaming / region) / 2;
+    if (!limit || limit >= covered) return covered;
+    if (steady_streaming <= release_bytes &&
+        limit <= (release_bytes - steady_streaming) / region)
+      return covered;
+    return limit;
+  }
+
+  // Leaving Resident entirely empty displaces too much live payload to
+  // remote storage before any demand has been observed. Bound the total
+  // unfilled space (first demand and refetch combined) by the configured
+  // backup byte window. This does not consume a backup credit. The full
+  // covered allowance is used here even when repeat_reserve() returns
+  // less: put the difference into cold Resident, never another request
+  // for first-demand space.
+  static constexpr size_t deferred_first(size_t hard, size_t covered,
+                                         uint64_t window, size_t region) {
+    if (!region || covered >= hard) return 0;
+    const uint64_t limit = window / region;
+    if (limit <= covered) return 0;
+    return limit < hard ? static_cast<size_t>(limit) - covered : hard - covered;
+  }
+
+  static constexpr bool admit(Hint hint, size_t reserved, size_t hard,
+                              size_t demand_floor = 0) {
+    return reserved < hard && (hint == Hint::Repeat ||
+           (hint == Hint::First && reserved < demand_floor));
+  }
+};
+
 class FarObjectEntry {
  private:
   mutable std::atomic<EntryStateBits> state;
@@ -136,6 +229,8 @@ class FarObjectEntry {
   enum RoutingFlag : uint8_t {
     SimpleHeatHot = 1u << 0,
     RecomputeRecipeBound = 1u << 1,
+    // Moves with the routing byte and resets with the logical object.
+    RemoteDemandSeen = 1u << 2,
   };
   std::atomic<uint8_t> routing_flags_{0};
   // Use the spare byte before logical_owner_id_. The move path
@@ -188,6 +283,21 @@ class FarObjectEntry {
   }
   void set_simple_heat_hot(bool hot) {
     update_routing_flag(SimpleHeatHot, hot);
+  }
+
+  DemandRefetch::Hint remote_demand_hint(bool track) const {
+    using Hint = DemandRefetch::Hint;
+    if (!track) return Hint::Ignore;
+    const auto flags = routing_flags_.load(std::memory_order_relaxed);
+    return flags & RemoteDemandSeen ? Hint::Repeat : Hint::First;
+  }
+
+  // A hint, never an ownership token. Only the winner of a demand
+  // REMOTE -> FETCHING transition records a first observation, after
+  // publication and before posting the read. A racing hint is harmless.
+  void record_remote_demand(DemandRefetch::Hint hint) {
+    if (hint == DemandRefetch::Hint::First)
+      routing_flags_.fetch_or(RemoteDemandSeen, std::memory_order_relaxed);
   }
 
   // The dirty dimension is a committed logical-eviction EWMA packed into
@@ -413,7 +523,12 @@ class FarObjectEntry {
   // The caller holds the entry's existing invalid lock. A hint may be
   // dropped at any time; only a fresh reservation can authorize a write.
   bool remember_retired_ec_hint_locked(EntryStateBits held, uint64_t addr) {
-    if (addr >= RemoteAddrInvalid48 || !can_use_ec_hint_locked(held))
+    // Only an evictable object can make near-term use of its old slot.
+    // A Resident fetch invalidates its backing just as before, but makes
+    // the vacancy visible to ordinary 2PC reuse immediately. A later
+    // demotion is still free to acquire any valid reservation.
+    if (addr >= RemoteAddrInvalid48 || is_resident_local() ||
+        !can_use_ec_hint_locked(held))
       return false;
     recompute_binding_.arg = addr + 1;
     return true;

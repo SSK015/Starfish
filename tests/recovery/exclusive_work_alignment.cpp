@@ -374,7 +374,64 @@ static void test_owned_batch_handoff() {
   CHECK(source.pop() == nullptr);
 }
 
+static void test_demand_region_budget() {
+  using namespace starfish::allocator;
+  GlobalHeap heap;
+  constexpr size_t bin = 20;
+  heap.region_placement_enabled = true;
+  heap.heap_size = heap.free_size = 16 * RegionSize;
+  heap.resident_region_budget = 12;
+  heap.memory_low_water_mark = 3 * RegionSize;
+  heap.memory_release_water_mark = 2 * RegionSize;
+  CHECK(!heap.demand_regions_enabled());
+  CHECK(heap.allocatable_free_bytes() == heap.get_free_bytes());
+  heap.reserve_demand_regions(10);
+  CHECK(heap.streaming_region_limit_ == 6);
+  CHECK(heap.allocatable_free_bytes() == 6 * RegionSize);
+  CHECK(heap.get_free_bytes() == 16 * RegionSize && heap.get_used_bytes() == 0);
+  // Many concurrent fresh claims compete for six physical regions.
+  std::atomic<size_t> admitted{0};
+  std::barrier start(12);
+  std::thread contenders[12];
+  for (auto &th : contenders) th = std::thread([&] {
+    start.arrive_and_wait();
+    if (!heap.try_claim_streaming_region()) return;
+    heap.sub_free_size(RegionSize);
+    ++admitted;
+  });
+  for (auto &th : contenders) th.join();
+  CHECK(admitted == 6 && heap.streaming_reserved_regions.load() == 6);
+  CHECK(!heap.try_claim_streaming_region());
+  CHECK(!heap.can_allocate_region_now(bin));
+  CHECK(!heap.can_allocate_region_directly_now(bin, RegionPlacement::Streaming));
+  CHECK(heap.can_allocate_region_directly_now(bin, RegionPlacement::Resident));
+  CHECK(heap.get_free_bytes() == 10 * RegionSize);
+  CHECK(heap.allocatable_free_bytes() == 0 && heap.need_evacuate(false));
+  for (size_t n = 0; n < 10; ++n) {
+    heap.account_region_claim(RegionPlacement::Resident);
+    heap.sub_free_size(RegionSize);
+    CHECK(heap.allocatable_free_bytes() == 0);
+  }
+  // Both refunds are needed. A vacant address without a Streaming
+  // credit cannot release a blocked Streaming allocation.
+  heap.account_region_release(RegionPlacement::Resident);
+  heap.add_free_size(RegionSize);
+  CHECK(heap.allocatable_free_bytes() == 0 && !heap.can_allocate_region_now(bin));
+  for (size_t n = 0; n < 3; ++n) {
+    heap.account_region_release(RegionPlacement::Streaming);
+    heap.add_free_size(RegionSize);
+  }
+  CHECK(heap.can_allocate_region_now(bin));
+  CHECK(heap.allocatable_free_bytes() == 3 * RegionSize);
+  CHECK(!heap.need_evacuate(false));
+  CHECK(heap.try_claim_streaming_region());
+  heap.account_region_release(RegionPlacement::Streaming);  // failed fresh claim
+  CHECK(heap.get_streaming_reserved_regions() == 3);
+  CHECK(heap.get_resident_reserved_regions() == 9);
+}
+
 int main() {
+  test_demand_region_budget();
   test_owned_batch_handoff();
   test_all_eligibility_is_not_legacy_concurrent();
   test_six_worker_evict_budget_resume_and_zero_guard();

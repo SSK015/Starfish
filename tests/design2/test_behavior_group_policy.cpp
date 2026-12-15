@@ -507,6 +507,67 @@ bool test_profile_lifetime_follows_entry_move() {
   return true;
 }
 
+bool test_bounded_fine_admission() {
+  using namespace std::chrono_literals;
+  using starfish::cache::design2::FineEcBudget;
+  using starfish::cache::design2::FineEcProbe;
+  using State = FineEcProbe::State;
+  using Time = FineEcBudget::Clock::time_point;
+  using Tick = FineEcBudget::Clock::duration;
+
+  unsigned reads = 0;
+  const auto ready = FineEcProbe::bounded([&] {
+    ++reads;
+    return State::Available;
+  });
+  CHECK(ready.available() && ready.retries == 0 && reads == 1);
+  reads = 0;
+  const auto released = FineEcProbe::bounded([&] {
+    return ++reads == FineEcProbe::kMaxRetries + 1 ? State::Available
+                                                   : State::Busy;
+  });
+  CHECK(released.available() && released.retries == FineEcProbe::kMaxRetries);
+  CHECK(reads == FineEcProbe::kMaxRetries + 1);
+  reads = 0;
+  const auto debt = FineEcProbe::bounded([&] {
+    if (++reads == 1) return State::Busy;
+    return reads == 2 ? State::Debt : State::Available;
+  });
+  CHECK(debt.state == State::Debt && debt.retries == 1 && reads == 2);
+  reads = 0;
+  const auto stuck = FineEcProbe::bounded([&] {
+    ++reads;
+    return State::Busy;
+  });
+  CHECK(stuck.state == State::Busy && stuck.retries == FineEcProbe::kMaxRetries);
+  CHECK(reads == FineEcProbe::kMaxRetries + 1);
+
+  // A reentrant policy probe on the same thread cannot wait for its
+  // enclosing guard. A direct charge may also close CPU while it is full.
+  FineEcBudget budget(4);
+  const auto now = Time{} + 1s;
+  {
+    FineEcBudget::EncodeCharge in_flight(&budget);
+    const auto full = budget.probe(now);
+    CHECK(full.state == State::Busy && full.retries == FineEcProbe::kMaxRetries);
+    CHECK(!budget.allows_fine(now));
+    budget.charge(8ms, now);
+    const auto blocked = budget.probe(now);
+    CHECK(blocked.state == State::Debt && blocked.retries == 0);
+    const auto recovering = budget.probe(now + 5ms - Tick{1});
+    CHECK(recovering.state == State::Debt && recovering.retries == 0);
+    CHECK(budget.probe(now + 5ms).state == State::Busy);
+  }
+  CHECK(budget.probe(Time::max()).available());
+  CHECK(budget.allows_fine(Time::max()));
+
+  FineEcBudget saturated(1);
+  saturated.charge(2s, Time::max() - 1ms);
+  const auto max = saturated.probe(Time::max());
+  CHECK(max.state == State::Debt && max.retries == 0);
+  return true;
+}
+
 bool test_shared_fine_ec_cpu_budget() {
   using namespace std::chrono_literals;
   using starfish::cache::design2::FineEcBudget;
@@ -571,7 +632,7 @@ int main() {
       !test_eviction_profile_snapshot() ||
       !test_region_size_bucket_and_split_conflict() ||
       !test_profile_lifetime_follows_entry_move() ||
-      !test_shared_fine_ec_cpu_budget()) {
+      !test_bounded_fine_admission() || !test_shared_fine_ec_cpu_budget()) {
     return 1;
   }
   std::cout << "BEHAVIOR_GROUP_POLICY_TEST_OK predicates=128\n";

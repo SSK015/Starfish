@@ -1632,6 +1632,16 @@ inline void ConcurrentArrayCache::evict_ready_worker_logic(
     if (buffer_set.server_count == 0)
       buffer_set.init(::starfish::get_config().server_count);
 
+    // Only this ready-task scan has an exclusive owner and an unconditional
+    // finish before local GC, handoff or mark-assist exit. Other paths keep
+    // the synchronous full-batch behavior.
+    auto *updates = ec_update_workers_ && buffer_set.direct_builder
+                        ? &ec_update_workers_[buffer_set.direct_owner]
+                        : nullptr;
+    if (updates) {
+      ASSERT(!updates->scanning && !updates->driving && !updates->queue.pending());
+      updates->scanning = true;
+    }
     while (true) {
       size_t task_idx = next_task_idx.fetch_add(1, std::memory_order_relaxed);
       if (task_idx >= ready_tasks.size()) break;
@@ -1667,8 +1677,15 @@ inline void ConcurrentArrayCache::evict_ready_worker_logic(
         continue;
       }
 
-      auto evict = [this, &buffer_set](::starfish::allocator::BlockHead *b) {
-        return this->try_evict(b, buffer_set);
+      auto evict = [this, &buffer_set, updates](::starfish::allocator::BlockHead *b) {
+        if (updates) updates->queue.set_staging_source(b->get_object_ptr());
+        const auto result = this->try_evict(b, buffer_set);
+        if (updates) updates->queue.set_staging_source(nullptr);
+        // No entry move lock, builder scratch or fine encoding charge is
+        // held across a network step or a failed transaction's restage.
+        if (updates && updates->queue.poll_due())
+          drive_ec_updates(buffer_set, rdma::thread_info.thread_id, 1);
+        return result;
       };
       region->evict(evict);
       task.epoch = region_epoch;
@@ -1676,6 +1693,10 @@ inline void ConcurrentArrayCache::evict_ready_worker_logic(
     }
 
     finish_eviction_batch(buffer_set);
+    if (updates) {
+      ASSERT(!updates->queue.pending() && !updates->driving);
+      updates->scanning = false;
+    }
     posted_wrs_total.fetch_add(tlpd.rdma_write_post_count - posted_start,
                                std::memory_order_relaxed);
     profile::get_tlpd().evac_evict_post_cycles +=
@@ -1996,7 +2017,10 @@ inline void ConcurrentArrayCache::on_demand_invoke_eviction(size_t alloc_bin) {
   bool blocked_alloc = mutator_can_not_allocate.load(std::memory_order_acquire);
   bool bin_ready = alloc_bin_ready(alloc_bin);
   uint64_t wait_loops = 0;
-  while (blocked_alloc || !bin_ready) {
+  // A completed sweep can leave this owner's private Resident bin as
+  // the only available supply. Do not inspect a ThreadHeap under this lock.
+  const bool private_retry = first_demand_regions_ && alloc_bin < kAnyAllocBin;
+  while (DemandRefetch::wait_for_supply(blocked_alloc, bin_ready, private_retry)) {
     ++wait_loops;
     uthread::wait_locked(&mutator_cond, &eviction_mutex);
     // FredCondition::wait returns without keeping the mutex acquired.

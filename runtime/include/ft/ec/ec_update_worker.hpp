@@ -6,6 +6,8 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <limits>
+#include <mutex>
 #include <ostream>
 #include <vector>
 
@@ -211,6 +213,9 @@ struct OverlapDiagnostics {
   uint64_t single = 0, dual = 0, polls = 0, dual_polls = 0, mixed_polls = 0;
   uint64_t no_transition = 0, posts = 0, short_posts = 0, fences = 0;
   uint64_t dead_drains = 0;
+  uint64_t ahead = 0, scan_polls = 0, scan_completions = 0, queued = 0;
+  uint64_t before_wait = 0, cancelled = 0;
+  uint64_t partial_wait_batches = 0, partial_wait_objects = 0;
   std::array<uint64_t, 4> starts{}, stalls{};
 
   OverlapDiagnostics &operator+=(const OverlapDiagnostics &other) {
@@ -224,6 +229,14 @@ struct OverlapDiagnostics {
     short_posts += other.short_posts;
     fences += other.fences;
     dead_drains += other.dead_drains;
+    ahead += other.ahead;
+    scan_polls += other.scan_polls;
+    scan_completions += other.scan_completions;
+    queued += other.queued;
+    before_wait += other.before_wait;
+    partial_wait_batches += other.partial_wait_batches;
+    partial_wait_objects += other.partial_wait_objects;
+    cancelled += other.cancelled;
     for (size_t i = 0; i < starts.size(); ++i) {
       starts[i] += other.starts[i];
       stalls[i] += other.stalls[i];
@@ -237,7 +250,13 @@ struct OverlapDiagnostics {
        << " dual_polls=" << s.dual_polls << " mixed_polls=" << s.mixed_polls
        << " no_transition=" << s.no_transition << " posts=" << s.posts
        << " short_posts=" << s.short_posts << " fence_passes=" << s.fences
-       << " dead_drains=" << s.dead_drains;
+       << " dead_drains=" << s.dead_drains << " ahead=" << s.ahead
+       << " scan_polls=" << s.scan_polls
+       << " scan_completions=" << s.scan_completions
+       << " queued_at_retire=" << s.queued << " before_wait=" << s.before_wait
+       << " cancelled_unsent=" << s.cancelled
+       << " partial_wait_batches=" << s.partial_wait_batches
+       << " partial_wait_objects=" << s.partial_wait_objects;
     constexpr const char *names[] = {"data", "parity", "commit", "abort"};
     for (size_t i = 0; i < s.starts.size(); ++i)
       os << ' ' << names[i] << "_starts=" << s.starts[i] << ' '
@@ -286,6 +305,8 @@ class UpdatePipeline {
 
  private:
   Window windows_[2];
+  size_t remaining_ = 0;
+  size_t running_count_ = 0;
 
  public:
   explicit UpdatePipeline(size_t endpoints)
@@ -303,16 +324,23 @@ class UpdatePipeline {
   // The transport-specific callbacks use absolute physical slot indices.
   // ack() accepts a fenced participant only when resolving ABORT. COMMIT
   // validation and publication stay in the caller after BOTH halves drain.
+  struct NoObserver {
+    void operator()() const noexcept {}
+  };
   template <class Dead, class Arm, class Post, class Poll, class Fence,
-            class Ack, class Encode, class Now>
-  void drain(std::array<Transaction, kSlots> &tx, size_t count,
+            class Ack, class Encode, class Now, class Observer = NoObserver>
+  // A zero budget issues the initial sends. A bounded call preserves both
+  // windows, including accepted prefixes and the original deadlines. Only
+  // this logical owner may resume the same transaction bank. No callback
+  // or stack address survives a call.
+  bool drain(std::array<Transaction, kSlots> &tx, size_t count,
              OverlapDiagnostics &stats, Dead dead, Arm arm, Post post,
-             Poll poll, Fence fence, Ack ack, Encode encode, Now now) {
-    if (!count) return;
-    ASSERT(count <= kSlots);
+             Poll poll, Fence fence, Ack ack, Encode encode, Now now,
+             size_t polls_left = std::numeric_limits<size_t>::max(),
+             Observer on_transition = {}) {
+    ASSERT(count <= kSlots && (!remaining_ || count == running_count_));
+    if (!count) return true;
     const size_t used = count > kWidth ? 2 : 1;
-    if (used == 2) ++stats.dual;
-    else ++stats.single;
 
     auto submit = [&](Window &w) {
       w.batch.submit(dead, [&](size_t ep, auto **pending, size_t n) {
@@ -330,21 +358,29 @@ class UpdatePipeline {
           if (tx[i].participates(op, p)) arm(w, i, p);
       ++stats.starts[static_cast<size_t>(op) - 1];
       w.start_deadline(now());
+      on_transition();
       submit(w);  // Do not wait for the other half to construct requests.
     };
 
-    size_t remaining = used;
-    for (size_t j = 0; j < used; ++j) {
-      auto &w = windows_[j];
-      w.first = j * kWidth;
-      w.limit = j + 1 == used ? count : kWidth;
-      w.done = false;
-      start(w, Op::DataPrepare);
+    if (!remaining_) {
+      if (used == 2) ++stats.dual;
+      else ++stats.single;
+      remaining_ = used;
+      running_count_ = count;
+      for (size_t j = 0; j < used; ++j) {
+        auto &w = windows_[j];
+        w.first = j * kWidth;
+        w.limit = j + 1 == used ? count : kWidth;
+        w.done = false;
+        start(w, Op::DataPrepare);
+      }
     }
-    while (remaining) {
+    while (remaining_) {
+      if (!polls_left) return false;
+      --polls_left;
       poll();
       ++stats.polls;
-      if (remaining == 2) {
+      if (remaining_ == 2) {
         ++stats.dual_polls;
         stats.mixed_polls += windows_[0].op != windows_[1].op;
       }
@@ -356,18 +392,25 @@ class UpdatePipeline {
         auto pending = w.batch.progress(dead);
         if (!pending.done()) {
           ++stats.stalls[static_cast<size_t>(w.op) - 1];
-          if (pending.dead_sends && w.observe_dead_send(timestamp))
+          if (pending.dead_sends && w.observe_dead_send(timestamp)) {
             ++stats.dead_drains;
+            on_transition();
+          }
           if (timestamp < w.deadline) {
             if (pending.live) submit(w);  // Retry only the unposted suffix.
             continue;
           }
           if (pending.live) {
+            // The live deadline expired. This phase must finish, enter
+            // bounded CQ drain or fail after this single fence attempt.
+            on_transition();
             if (fence(w)) ++stats.fences;
             // The final ACK or an external fence can race the timeout scan.
             pending = w.batch.progress(dead);
-            if (pending.dead_sends && w.observe_dead_send(timestamp))
+            if (pending.dead_sends && w.observe_dead_send(timestamp)) {
               ++stats.dead_drains;
+              on_transition();
+            }
           }
           if (!pending.done()) {
             if (pending.live || !w.may_drain(timestamp))
@@ -402,21 +445,212 @@ class UpdatePipeline {
           // A COMMIT decision is irrevocable, including after peer loss.
           ASSERT(w.op == Op::Commit);
           w.done = true;
-          --remaining;
+          --remaining_;
+          on_transition();
         }
       }
       stats.no_transition += !advanced;
     }
+    running_count_ = 0;
+    return true;
   }
 };
+
+// One transport bank and one reservation-only bank per logical evacuator.
+// Staging never writes a request, advances a transport generation or borrows
+// another owner's bank. A queued transaction already owns its group pending
+// bit and source. Promotion does not copy or reacquire either resource.
+class ReservationQueue {
+  static constexpr size_t kSize = rdma::ec_update::kSlots;
+  using Batch = std::array<Transaction, kSize>;
+  Batch banks_[2]{};
+  std::array<uint64_t, kSize> generations_{};
+  const void *staging_source_ = nullptr;
+  size_t active_ = 0, queued_ = 0;
+  unsigned front_ = 0;
+  unsigned until_poll_ = 0;
+
+ public:
+  size_t active() const { return active_; }
+  size_t queued() const { return queued_; }
+  size_t pending() const { return active_ + queued_; }
+  bool full() const { return queued_ == kSize; }
+  Batch &transactions() { return banks_[front_]; }
+
+  // During try_evict a borrowed direct, split or replica source can
+  // block behind this queue before it acquires its own reservation.
+  void set_staging_source(const void *data) { staging_source_ = data; }
+
+  // Inspected by the owner only, while both banks are stable.
+  bool holds(const void *source) const {
+    if (!source) return false;
+    if (staging_source_ == source) return true;
+    for (size_t i = 0; i < active_; ++i)
+      if (banks_[front_][i].source == source) return true;
+    for (size_t i = 0; i < queued_; ++i)
+      if (banks_[1 - front_][i].source == source) return true;
+    return false;
+  }
+  Transaction &append() {
+    ASSERT(!full());
+    return banks_[1 - front_][queued_++];
+  }
+
+  void promote() {
+    ASSERT(!active_ && queued_);
+    front_ = 1 - front_;
+    active_ = queued_;
+    queued_ = 0;
+    until_poll_ = 8;
+    for (size_t i = 0; i < active_; ++i) {
+      if (++generations_[i] == 0)
+        ERROR("ec_update: transaction generation exhausted");
+      transactions()[i].generation = generations_[i];
+    }
+  }
+  // Called after an unlocked object visit, including misses and clean
+  // objects. A sparse run therefore cannot starve a previous full batch.
+  bool poll_due() {
+    if (!active_ || --until_poll_) return false;
+    until_poll_ = 8;
+    return true;
+  }
+  // Exceptional path. All active reservations have already reached a
+  // terminal decision. Cancel only the NOT-YET-SENT reservations before any
+  // fresh writer can wait for space. No source borrow is dropped by cancel.
+  template <class Cancel, class Restage>
+  void fallback(Cancel cancel, Restage restage) {
+    auto &waiting = banks_[1 - front_];
+    for (size_t i = 0; i < queued_; ++i) cancel(waiting[i]);
+    for (size_t i = 0; i < active_; ++i) {
+      auto &tx = transactions()[i];
+      if (!tx.source) continue;  // committed and published
+      ASSERT(!tx.prepared);
+      restage(tx);
+      tx = {};
+    }
+    for (size_t i = 0; i < queued_; ++i) {
+      restage(waiting[i]);
+      waiting[i] = {};
+    }
+    queued_ = 0;
+  }
+  // At a blocking boundary the owner must finish BOTH banks. The first
+  // callback can cancel and restage the waiting bank on failure, so test
+  // queued() after it returns, not from a snapshot taken beforehand.
+  template <class Drive>
+  void drain_all(Drive drive) {
+    if (active_) drive();
+    if (queued_) drive();
+    ASSERT(!pending());
+  }
+  void retire() {
+    ASSERT(active_);
+    active_ = 0;
+  }
+};
+
+struct Flight {
+  size_t client = 0, qp = 0;
+  uint64_t bytes_before = 0, replies = 0;
+  size_t fine_count = 0;
+  bool in_work = false;
+  OverlapDiagnostics sample{};
+};
+
+// Polling the CQ at the deadline may itself release a borrowed source.
+// Recheck only on expiry. This neither extends the deadline nor clears a pin.
+template <class Borrowed>
+bool source_wait_expired(std::chrono::steady_clock::time_point now,
+                         std::chrono::steady_clock::time_point deadline,
+                         Borrowed borrowed) {
+  return now >= deadline && borrowed();
+}
+
+// Only a mutator blocked on a borrow registers a stack waiter. The
+// owner does not publish pointers into its transaction arrays. Both halves
+// and the queued bank retire in order, so a phase transition is progress
+// for every dependent source. Repeated polls, short posts, new reservations
+// and other owners cannot refresh the watchdog.
+class SourceWaiters {
+  using Clock = std::chrono::steady_clock;
+  static constexpr auto kTimeout = std::chrono::seconds(30);
+
+ public:
+  class Wait {
+    friend class SourceWaiters;
+    SourceWaiters *set_;
+    const void *source_;
+    Wait *next_{};
+    Clock::time_point last_;      // protected by the registry mutex
+    Clock::time_point deadline_;  // read and written by this waiter alone
+
+   public:
+    Wait(SourceWaiters *set, const void *source,
+         Clock::time_point now = Clock::now())
+        : set_(set), source_(source), last_(now), deadline_(now + kTimeout) {
+      if (!set_) return;
+      std::lock_guard lock(set_->mutex_);
+      next_ = set_->first_;
+      set_->first_ = this;
+      set_->active_.store(true, std::memory_order_release);
+    }
+    Wait(const Wait &) = delete;
+    Wait &operator=(const Wait &) = delete;
+    ~Wait() {
+      if (!set_) return;
+      std::lock_guard lock(set_->mutex_);
+      auto **p = &set_->first_;
+      while (*p != this) p = &(*p)->next_;
+      *p = next_;
+      if (!set_->first_) set_->active_.store(false, std::memory_order_release);
+    }
+
+    template <class Borrowed>
+    bool expired(Clock::time_point now, Borrowed borrowed) {
+      if (now < deadline_) return false;
+      if (!set_) return borrowed();
+      // Use the owner's actual event time, never the time when a
+      // descheduled waiter finally noticed it. Recheck the borrow after
+      // polling: that poll could itself have completed publication.
+      std::lock_guard lock(set_->mutex_);
+      deadline_ = last_ + kTimeout;
+      return source_wait_expired(now, deadline_, borrowed);
+    }
+  };
+
+  template <class Now>
+  void transition(const ReservationQueue &queue, Now now) {
+    transition(queue, now, [](const void *) { return false; });
+  }
+
+  template <class Now, class Unposted>
+  void transition(const ReservationQueue &queue, Now now, Unposted unposted) {
+    if (!active_.load(std::memory_order_acquire)) return;
+    const auto event = now();
+    // No I/O, yield or allocator entry while holding this mutex.
+    std::lock_guard lock(mutex_);
+    for (auto *w = first_; w; w = w->next_)
+      if (event > w->last_ &&
+          (queue.holds(w->source_) || unposted(w->source_)))
+        w->last_ = event;
+  }
+
+ private:
+  std::mutex mutex_;
+  Wait *first_ = nullptr;
+  std::atomic<bool> active_{false};
+};
+
 // Heap-allocated once per logical evacuator. No global assembly queue, per-
 // object allocation, shared candidate pool, or new scheduler yield is needed.
 struct Worker {
   UpdatePipeline pipeline{static_cast<size_t>(::starfish::get_config().server_count)};
   OverlapDiagnostics overlap;
-  std::array<Transaction, rdma::ec_update::kSlots> transactions{};
-  std::array<uint64_t, rdma::ec_update::kSlots> generations{};
-  size_t count = 0;
+  ReservationQueue queue;
+  Flight flight;
+  bool scanning = false;
+  bool driving = false;
   uint64_t committed = 0, aborted = 0, payload_bytes = 0;
   uint64_t request_bytes = 0, phases = 0;
   uint64_t work_request_bytes = 0, work_response_bytes = 0;
@@ -427,6 +661,19 @@ struct Worker {
   uint64_t work_data_saved = 0, work_parity_saved = 0;
   SmallObjectStripeManager::WholeProbeStats whole_probes{};
   uint64_t batched_fresh = 0, pressure_probes = 0;
+
+  // A split object may have spent part of its own retry budget before
+  // blocking behind a prior update. Exclude just that owner's actual drain,
+  // including any fault handling. Never restart the split timeout on retry.
+  template <class Drive, class Now>
+  void settle_before_wait(std::chrono::steady_clock::time_point *split_deadline,
+                          Drive drive, Now now) {
+    if (driving || !scanning || !queue.pending()) return;
+    if (!split_deadline) return queue.drain_all(drive);
+    const auto before = now();
+    queue.drain_all(drive);
+    *split_deadline += now() - before;
+  }
 
   // A probing writer returns false only on a capacity refusal *before*
   // consumption. Under pressure try a hole once, then let the ordinary

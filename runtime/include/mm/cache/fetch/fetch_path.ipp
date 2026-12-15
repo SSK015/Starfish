@@ -46,13 +46,17 @@ retry:
       record_access();
       return true;
     case REMOTE: {
-      auto placement =
-          prepare_remote_fetch_placement(entry, obj.size, scope, true);
+      auto placement = prepare_remote_fetch_placement(
+          entry, obj.size, scope, /*allow_backup=*/true, Demand);
       signal::disable_signal();
       auto allocation = this->allocate_local(
           obj.size, obj, scope, placement.requested_placement,
           placement.allocation_group_id,
-          local_behavior_group(entry, placement.requested_placement));
+          local_behavior_group(entry, placement.requested_placement),
+          placement.hint != DemandRefetch::Hint::Ignore);
+      if (placement.resident_only &&
+          rollback_unfunded_fetch(allocation, entry, scope)) [[unlikely]]
+        goto retry;
       void *local_ptr = allocation.get();
       new_state.state = FETCHING;
       // Every fetch publishes its address/client metadata under invalid,
@@ -85,6 +89,7 @@ retry:
       if (claim_state.invalid) {
         ASSERT(entry.cas_state_strong(claim_state, new_state));
       }
+      entry.record_remote_demand(placement.hint);
       auto *diag_fibre = fibre_self();
       scope_diag::set_pending(diag_fibre, reinterpret_cast<uintptr_t>(&entry));
       {
@@ -254,13 +259,21 @@ retry:
       }
       return true;
     case REMOTE: {
-      auto placement =
-          prepare_remote_fetch_placement(entry, obj.size, scope, !Mut);
+      // Both synchronous and asynchronous Lite accessors are demand.
+      // Speculative prefetch uses post_fetch<false>, never this path.
+      auto placement = prepare_remote_fetch_placement(
+          entry, obj.size, scope, !Mut, /*demand=*/true);
       signal::disable_signal();
       auto allocation = this->allocate_local(
           obj.size, obj, scope, placement.requested_placement,
           placement.allocation_group_id,
-          local_behavior_group(entry, placement.requested_placement));
+          local_behavior_group(entry, placement.requested_placement),
+          placement.hint != DemandRefetch::Hint::Ignore);
+      if (placement.resident_only &&
+          rollback_unfunded_fetch(allocation, entry, scope)) [[unlikely]] {
+        old_state = entry.load_state(std::memory_order_acquire);
+        goto retry;
+      }
       void *local_ptr = allocation.get();
       new_state.state = FETCHING;
       // Match post_fetch() for every object size: publish FETCHING with its
@@ -303,6 +316,7 @@ retry:
       if (claim_state.invalid) {
         ASSERT(entry.cas_state_strong(claim_state, new_state));
       }
+      entry.record_remote_demand(placement.hint);
       auto *diag_fibre = fibre_self();
       scope_diag::set_pending(diag_fibre, reinterpret_cast<uintptr_t>(&entry));
       {

@@ -9,6 +9,8 @@
 #endif
 
 #include <algorithm>
+#include <barrier>
+#include <thread>
 #include <array>
 #include <bit>
 #include <cassert>
@@ -29,6 +31,7 @@
 #include "ft/ec/ec_update_worker.hpp"
 #include "ft/ec/small_object_stripe.hpp"
 #include "ft/ec/small_object_stripe_codec.hpp"
+#include "mm/allocator/region_based_allocator.hpp"
 #include "transport/rdma/config.hpp"
 
 namespace starfish {
@@ -697,7 +700,7 @@ void test_update_pipeline(Checks &checks) {
   enum class Case {
     Normal, Skew, SharedFence, ExternalFence, LateReply, MixedFailure, MixedDrain
   };
-  auto run = [&](size_t count, Case mode) {
+  auto run = [&](size_t count, Case mode, bool sliced = false) {
     auto bank = std::make_unique<Exchange[]>(kSlots * kParticipantCount);
     auto tx = std::make_unique<std::array<Transaction, kSlots>>();
     std::array<std::array<uint8_t, 4>, kSlots> posted{};
@@ -708,6 +711,15 @@ void test_update_pipeline(Checks &checks) {
     bool valid = true, failed = false, short_posted = false, overtook = false;
     size_t ticks = 0, fences = 0;
     Clock::time_point time{};
+    // A direct/split/replica producer can already be lending bytes when
+    // its predecessor must enter fault handling, before the new source
+    // could possibly be present in either transaction array.
+    auto staging = std::make_unique<ReservationQueue>();
+    unsigned source = 0, independent = 0;
+    staging->set_staging_source(&source);
+    SourceWaiters registry;
+    SourceWaiters::Wait loan(&registry, &source, time);
+    SourceWaiters::Wait other(&registry, &independent, time);
     OverlapDiagnostics stats;
     auto arm = [&](Window &w, size_t i, size_t p) {
       auto &x = at(i, p);
@@ -786,6 +798,11 @@ void test_update_pipeline(Checks &checks) {
     };
     auto fence = [&](const Window &w) {
       ++fences;
+      if (mode == Case::SharedFence) {
+        const auto during_fence = time + std::chrono::milliseconds(5);
+        valid &= !loan.expired(during_fence, [] { return true; });
+        valid &= other.expired(during_fence, [] { return true; });
+      }
       if (mode == Case::MixedFailure || mode == Case::MixedDrain) {
         valid &= w.op == Op::ParityPrepare && ticks == 3 && !failed;
         if (mode == Case::MixedFailure)
@@ -827,8 +844,23 @@ void test_update_pipeline(Checks &checks) {
       for (size_t i = first; i < limit; ++i)
         if ((*tx)[i].prepared_mask) ++encoded[i];
     };
-    pipeline.drain(*tx, count, stats, dead, arm, post, poll, fence, ack,
-                   encode, [&] { return time; });
+    auto advance = [&](size_t budget) {
+      return pipeline.drain(*tx, count, stats, dead, arm, post, poll, fence,
+                            ack, encode, [&] { return time; }, budget, [&] {
+                              registry.transition(*staging, [&] { return time; });
+                            });
+    };
+    if (sliced) {
+      bool done = advance(0);
+      valid &= done == !count && ticks == 0 && (!count || stats.posts != 0);
+      while (!done) {
+        const auto prior = ticks;
+        done = advance(1);
+        valid &= ticks == prior + 1;
+      }
+    } else {
+      valid &= advance(std::numeric_limits<size_t>::max());
+    }
     valid &= stats.single == (count && count <= half) &&
              stats.dual == (count > half) && stats.polls == ticks;
     for (size_t i = 0; i < kSlots; ++i) {
@@ -891,6 +923,19 @@ void test_update_pipeline(Checks &checks) {
     checks.check(run(1, Case::MixedDrain),
                  "dead SEND grace never extends a live parity ACK deadline");
 
+  bool sliced = true;
+  for (size_t count : {size_t{0}, size_t{1}, half, half + 1, kSlots})
+    sliced &= run(count, Case::Normal, true);
+  sliced &= run(kSlots, Case::Skew, true);
+  sliced &= run(half + 1, Case::SharedFence, true);
+  sliced &= run(half + 1, Case::ExternalFence, true);
+  sliced &= run(1, Case::LateReply, true);
+  if constexpr (kParticipantCount > 1)
+    sliced &= run(half + 1, Case::MixedFailure, true);
+  if constexpr (kParticipantCount > 2)
+    sliced &= run(1, Case::MixedDrain, true);
+  checks.check(sliced, "single-poll resumes keep deadlines, prefixes and exact ACKs");
+
   Window limit(1);
   auto sec = [](int n) { return Clock::time_point{} + std::chrono::seconds(n); };
   limit.start_deadline(sec(0));
@@ -947,6 +992,394 @@ void test_update_pipeline(Checks &checks) {
   checks.check(late && copying && confirm_commit(*x, 0, live, record) &&
                    replies == 3,
                "COMMIT honors the CQ writer racing the final failure check");
+}
+
+void test_concurrent_source_waiters(Checks &checks) {
+  using namespace starfish::cache::ec_update_runtime;
+  using namespace std::chrono_literals;
+  using Clock = std::chrono::steady_clock;
+  const auto start = Clock::time_point{};
+  auto queue = std::make_unique<ReservationQueue>();
+  unsigned source = 0;
+  queue->append().source = &source;
+  SourceWaiters set;
+  std::barrier step(2);
+  auto notify = std::thread([&] {
+    for (unsigned i = 0; i < 128; ++i) {
+      step.arrive_and_wait();
+      set.transition(*queue, [&] { return start + 1s; });
+      step.arrive_and_wait();
+    }
+  });
+  for (unsigned i = 0; i < 128; ++i) {
+    SourceWaiters::Wait waiter(&set, &source, start);
+    step.arrive_and_wait();
+    step.arrive_and_wait();
+    checks.check(!waiter.expired(start + 30s, [] { return true; }) &&
+                     waiter.expired(start + 31s, [] { return true; }),
+                 "observe the event timestamp even after a scheduling pause");
+  }
+  notify.join();
+  SourceWaiters::Wait again(&set, &source, start);
+  auto unrelated = std::make_unique<ReservationQueue>();
+  unrelated->set_staging_source(&source);
+  unrelated->set_staging_source(nullptr);
+  set.transition(*unrelated, [&] { return start + 25s; });
+  SourceWaiters::Wait disabled(nullptr, &source, start);
+  checks.check(disabled.expired(start + 30s, [] { return true; }),
+               "plain source waits retain their original deadline");
+  checks.check(again.expired(start + 30s, [] { return true; }),
+               "an earlier borrow cannot leave stale progress on reuse");
+}
+
+void test_pending_split_waiters(Checks &checks) {
+  using namespace starfish::cache::ec_update_runtime;
+  using namespace starfish::cache::ec_batch;
+  using namespace std::chrono_literals;
+  using Clock = std::chrono::steady_clock;
+  auto queue = std::make_unique<ReservationQueue>();
+  auto split = std::make_unique<EcSplitPendingBuilder>();
+  unsigned direct = 0, copy = 0;
+  EcGroupSendRecord record{};
+  record.split_object = true;
+  record.sequence = 1;
+  record.objects[0] = &copy;
+  record.source_mode = EcGroupSourceMode::kStaging;
+  bool ok = true;
+  for (size_t i = 0; i + 1 < split->kCapacity; ++i)
+    ok &= split->push(record) && split->commit_pending(1);
+  ok &= split->push(record);
+  record.objects[0] = &direct;
+  record.source_mode = EcGroupSourceMode::kSplitDirect;
+  record.sequence = 2;
+  ok &= split->push(record);
+  const auto start = Clock::time_point{};
+  unsigned probes = 0;
+  auto owns = [&](const void *src) {
+    ++probes;
+    return split->holds_unposted(src);
+  };
+  auto pinned = [] { return true; };
+  SourceWaiters registry;
+  registry.transition(*queue, [&] { return start; }, owns);
+  checks.check(ok && !probes && !split->holds_unposted(nullptr),
+               "uncontended work does not inspect pending split records");
+  SourceWaiters::Wait a(&registry, &direct, start), b(&registry, &copy, start);
+  registry.transition(*queue, [&] { return start + 10s; }, owns);
+  checks.check(!a.expired(start + 30s, pinned) && b.expired(start + 30s, pinned),
+               "only unposted direct borrows survive wrapped split queue wait");
+  ok &= split->commit_pending(1) && split->commit_pending(2);
+  registry.transition(*queue, [&] { return start + 35s; }, owns);
+  checks.check(ok && !split->holds_unposted(&direct) &&
+                   a.expired(start + 40s, pinned),
+               "spent split records cannot refresh the source watchdog");
+}
+
+void test_update_ahead_queue(Checks &checks) {
+  using namespace starfish::rdma::ec_update;
+  using namespace starfish::cache::ec_update_runtime;
+  using Window = UpdatePipeline::Window;
+  using Exchange = ClientTransport::Exchange;
+  auto queue = std::make_unique<ReservationQueue>();
+  auto bank = std::make_unique<Exchange[]>(kSlots * kParticipantCount);
+  UpdatePipeline pipeline(kParticipantCount);
+  std::array<uint8_t, 2 * kSlots> borrowed{};
+  std::array<unsigned, kSlots> encodes{};
+  bool valid = true;
+  auto append = [&](size_t object) {
+    auto &tx = queue->append();
+    valid &= !tx.source && !tx.generation && !tx.prepared_mask;
+    borrowed[object] = 1;
+    tx.source = &borrowed[object];
+    tx.reservation.generation = 1000 + object;
+  };
+  for (size_t i = 0; i < kSlots; ++i) append(i);
+  queue->promote();
+  auto *first = &queue->transactions();
+  auto at = [&](size_t i, size_t p) -> Exchange & {
+    return bank[i * kParticipantCount + p];
+  };
+  size_t polls = 0;
+  uint64_t generation = 1;
+  OverlapDiagnostics stats;
+  auto arm = [&](Window &w, size_t i, size_t p) {
+    auto &x = at(i, p);
+    auto &tx = queue->transactions()[i];
+    valid &= x.send_done.load() && tx.generation == generation;
+    ClientTransport::begin(x);
+    x.request.owner = 0;
+    x.request.slot = i;
+    x.request.participant = p;
+    x.request.bytes = 8;
+    x.request.op = w.op;
+    x.request.generation = tx.generation;
+    ClientTransport::arm(x);
+    w.batch.add(p, x);
+  };
+  auto post = [&](size_t, Exchange **pending, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+      valid &= !pending[i]->posted;
+      pending[i]->posted = true;
+    }
+    return count;
+  };
+  auto poll = [&] {
+    if (++polls > 30) std::abort();
+    for (size_t i = 0; i < queue->active(); ++i) {
+      const auto &tx = queue->transactions()[i];
+      valid &= tx.source && *static_cast<uint8_t *>(tx.source) == 1;
+      for (size_t p = 0; p < kParticipantCount; ++p) {
+        auto &x = at(i, p);
+        if (!x.posted || x.send_done.load()) continue;
+        if (x.response_state.load() != 3) {
+          auto reply = x.request;
+          reply.response = 1;
+          valid &= ClientTransport::PendingReply(
+                       x, reply, wire_bytes(reply)).publish();
+        }
+        // The first bank's last accepted operation holds its source
+        // past the point at which a full successor is already reserved.
+        if (generation == 1 && i == 0 && p == 0 &&
+            x.request.op == Op::Commit && polls <= kSlots / 8)
+          continue;
+        ClientTransport::retire_send(&x, false);
+      }
+    }
+  };
+  auto dead = [](size_t) { return false; };
+  auto fence = [&](const Window &) { valid = false; return false; };
+  auto ack = [&](size_t i, size_t p, Op op) {
+    auto &x = at(i, p);
+    return x.send_done.load() && x.response_state.load() == 3 &&
+           x.reply.op == op && x.reply.generation == generation;
+  };
+  auto encode = [&](size_t first_slot, size_t limit) {
+    for (size_t i = first_slot; i < limit; ++i) ++encodes[i];
+  };
+  using namespace std::chrono_literals;
+  using Clock = std::chrono::steady_clock;
+  const auto origin = Clock::time_point{} + 1s;
+  SourceWaiters waits;
+  auto clock = origin;
+  auto advance = [&](size_t budget) {
+    return pipeline.drain(queue->transactions(), queue->active(), stats, dead,
+                          arm, post, poll, fence, ack, encode,
+                          [&] { return clock; },
+                          budget, [&] {
+                            waits.transition(*queue, [&] { return clock; });
+                          });
+  };
+  valid &= !advance(0) && polls == 0;
+  clock += 10s;
+  SourceWaiters::Wait front(&waits, &borrowed[0], origin);
+  SourceWaiters::Wait behind(&waits, &borrowed[kSlots], origin);
+  SourceWaiters::Wait duplicate(&waits, &borrowed[kSlots], origin);
+  uint8_t other = 1;
+  SourceWaiters::Wait unrelated(&waits, &other, origin);
+  for (size_t i = 0; i < kSlots; ++i) {
+    append(kSlots + i);
+    if (queue->poll_due()) valid &= !advance(1);
+    valid &= first == &queue->transactions() &&
+             (*first)[i].reservation.generation == 1000 + i &&
+             (*first)[i].source == &borrowed[i];
+  }
+  valid &= queue->pending() == 2 * kSlots && polls == kSlots / 8 &&
+           at(0, 0).response_state.load() == 3 && !at(0, 0).send_done.load();
+  checks.check(valid, "full queued bank cannot overwrite an unretired SEND");
+  // At +10s a mutator has observed the DATA -> PARITY -> COMMIT
+  // transitions. A second source is still queued behind the last SEND.
+  // The original +30s deadline must not preempt the owner's own fence.
+  const auto held = [] { return true; };
+  checks.check(queue->holds(&borrowed[0]) && queue->holds(&borrowed[kSlots]) &&
+                   !queue->holds(nullptr) && !queue->holds(&other),
+               "the owner alone identifies both borrowed banks");
+  checks.check(!front.expired(origin + 10s, held) &&
+                   !behind.expired(origin + 10s, held) &&
+                   !duplicate.expired(origin + 10s, held),
+               "both mutators can observe a shared phase transition");
+  checks.check(!front.expired(origin + 30s, held) &&
+                   !behind.expired(origin + 30s, held) &&
+                   unrelated.expired(origin + 30s, held),
+               "only sources held by this owner receive progress");
+  checks.check(!behind.expired(origin + 40s - Clock::duration{1}, held) &&
+                   behind.expired(origin + 40s, held) &&
+                   !duplicate.expired(origin + 40s, [] { return false; }),
+               "no new phase keeps the same idle limit and rechecks the borrow");
+  clock = origin + 40s;
+  auto publish = [&](size_t base) {
+    for (size_t i = 0; i < queue->active(); ++i) {
+      auto &tx = queue->transactions()[i];
+      valid &= tx.source == &borrowed[base + i] && borrowed[base + i] == 1 &&
+               tx.prepared && tx.reservation.generation == 1000 + base + i;
+      for (size_t p = 0; p < kParticipantCount; ++p)
+        valid &= confirm_commit(at(i, p), p, dead, [](const Message &) {});
+      borrowed[base + i] = 0;
+      tx = {};
+    }
+    queue->retire();
+  };
+  valid &= advance(64);
+  publish(0);
+  valid &= !queue->active() && queue->full() && queue->pending() == kSlots;
+  checks.check(!queue->holds(&borrowed[0]) && queue->holds(&borrowed[kSlots]),
+               "retired sources are not mistaken for queued work");
+  ++generation;
+  queue->promote();
+  valid &= first != &queue->transactions() && advance(64);
+  publish(kSlots);
+  for (const auto flag : borrowed) valid &= flag == 0;
+  for (const auto n : encodes) valid &= n == 2;
+  // Deliberately leave a non-full tail. A batch boundary must see and
+  // drain it, even without a subsequent object visit or a full bank.
+  for (size_t i = 0; i < 5; ++i) append(i);
+  valid &= queue->pending() == 5 && !queue->active() && !queue->poll_due();
+  size_t drives = 0;
+  queue->drain_all([&] {
+    ++drives;
+    ++generation;
+    queue->promote();
+    valid &= first == &queue->transactions() && advance(64);
+    publish(0);
+  });
+  checks.check(valid && drives == 1 && !queue->pending() && stats.dual == 2 &&
+                   stats.single == 1 && encodes[0] == 3 && encodes[5] == 2,
+               "successor and partial tail use new generations and retire once");
+
+  // Exercise the same drain used before a credited replica or a fresh
+  // send chain. Neither a running half nor a partial waiting bank may
+  // rely on a future scan to return the source borrow.
+  for (size_t i = 0; i < 5; ++i) append(i);
+  ++generation;
+  queue->promote();
+  valid &= !advance(0);
+  for (size_t i = 0; i < 3; ++i) append(kSlots + i);
+  drives = 0;
+  queue->drain_all([&] {
+    if (!queue->active()) {
+      valid &= drives == 1 && queue->queued() == 3;
+      ++generation;
+      queue->promote();
+    }
+    valid &= advance(64);
+    publish(drives == 0 ? 0 : kSlots);
+    ++drives;
+  });
+  queue->drain_all([&] { valid = false; });
+  for (const auto flag : borrowed) valid &= flag == 0;
+  checks.check(valid && drives == 2 && !queue->pending(),
+               "blocking boundary drains active and queued sources exactly once");
+
+  // Simulate a mixed outcome. One earlier COMMIT is already published.
+  // The restaged sources must remain borrowed, and all speculative holes
+  // must be unreserved before the very first fallback can wait for space.
+  for (size_t i = 0; i < kSlots; ++i) append(i);
+  queue->promote();
+  queue->transactions()[0] = {};
+  borrowed[0] = 0;
+  for (size_t i = 0; i < kSlots; ++i) append(kSlots + i);
+  size_t cancellations = 0, restaged = 0;
+  auto cancel = [&](const Transaction &tx) {
+    valid &= !tx.generation && !tx.prepared && tx.source &&
+             tx.source == &borrowed[kSlots + cancellations] && !restaged;
+    ++cancellations;
+  };
+  auto restage = [&](const Transaction &tx) {
+    valid &= cancellations == kSlots && tx.source == &borrowed[1 + restaged] &&
+             borrowed[1 + restaged] == 1;
+    borrowed[1 + restaged++] = 0;
+  };
+  drives = 0;
+  queue->drain_all([&] {
+    ++drives;
+    queue->fallback(cancel, restage);
+    queue->retire();
+  });
+  for (const auto flag : borrowed) valid &= !flag;
+  checks.check(valid && drives == 1 && !queue->pending() &&
+                   restaged == 2 * kSlots - 1,
+               "cancel only unposted holes before any ordered fallback");
+}
+
+void test_update_wait_deadlines(Checks &checks) {
+  using namespace std::chrono_literals;
+  using namespace starfish::cache::ec_update_runtime;
+  using Clock = std::chrono::steady_clock;
+  auto worker = std::make_unique<Worker>();
+  auto &queue = worker->queue;
+  auto time = Clock::time_point{};
+  auto deadline = time + 30s;
+  unsigned samples = 0, drives = 0, cancelled = 0, restaged = 0;
+  auto now = [&] {
+    ++samples;
+    return time;
+  };
+
+  // A fault in an already posted predecessor takes a whole phase to fence.
+  // Its queued successor gets restaged, not promoted into a second drive.
+  uint8_t sources[2]{};
+  queue.append().source = sources;
+  queue.promote();
+  queue.append().source = sources + 1;
+  auto fault = [&] {
+    ++drives;
+    time += 30s;
+    queue.fallback([&](const Transaction &) { ++cancelled; },
+                   [&](const Transaction &) { ++restaged; });
+    queue.retire();
+  };
+  time += 7s;
+  worker->settle_before_wait(&deadline, fault, now);
+  worker->scanning = worker->driving = true;
+  worker->settle_before_wait(&deadline, fault, now);
+  checks.check(!samples && !drives && queue.pending() == 2,
+               "non-scan and reentrant waits leave the owner's clock alone");
+  worker->driving = false;
+  worker->settle_before_wait(&deadline, fault, now);
+  checks.check(drives == 1 && cancelled == 1 && restaged == 2 &&
+                   !queue.pending() && deadline - time == 23s,
+               "split retains only its remaining budget after fault drain");
+  time += 23s;
+  worker->settle_before_wait(&deadline, fault, now);
+  checks.check(samples == 2 && drives == 1 && time == deadline,
+               "an empty retry at expiry cannot renew the local deadline");
+
+  queue.append();
+  queue.promote();
+  queue.append();
+  auto success = [&] {
+    if (!queue.active()) queue.promote();
+    ++drives;
+    time += 2s;
+    queue.retire();
+  };
+  time += 1s;
+  worker->settle_before_wait(&deadline, success, now);
+  checks.check(samples == 4 && drives == 3 && time - deadline == 1s,
+               "settling both banks cannot revive an expired split");
+  queue.append();
+  worker->settle_before_wait(nullptr, success, now);
+  checks.check(samples == 4 && drives == 4 && !queue.pending(),
+               "ordinary settlement does not sample the split clock");
+
+  starfish::allocator::BlockHead source{};
+  checks.check(starfish::allocator::try_borrow_ec_write_source(&source),
+               "mutable wait starts with an owned source");
+  unsigned rechecks = 0;
+  auto borrowed = [&] {
+    ++rechecks;
+    return starfish::allocator::ec_write_source_borrowed(&source);
+  };
+  checks.check(!source_wait_expired(deadline - Clock::duration{1}, deadline,
+                                    borrowed) && !rechecks,
+               "a pre-deadline poll does not reread the source pin");
+  checks.check(source_wait_expired(deadline, deadline, borrowed) &&
+                   rechecks == 1,
+               "a still-borrowed source times out at the original deadline");
+  // Model the final CQ poll retiring the WRITE before the timeout check.
+  starfish::allocator::release_ec_write_source(&source);
+  checks.check(!source_wait_expired(deadline, deadline, borrowed) &&
+                   rechecks == 2,
+               "completion on the final poll prevents a false timeout");
 }
 
 void test_batch_capacity_retry(Checks &checks, BufferPools &pools) {
@@ -1399,6 +1832,9 @@ int run() {
   test_batch_cost(checks);
   test_phase_batches();
   test_update_pipeline(checks);
+  test_concurrent_source_waiters(checks);
+  test_pending_split_waiters(checks);
+  test_update_ahead_queue(checks);
   checks.check(configure_fixture(), "size-class EC fixture configured");
   const auto &config = starfish::g_ec_size_class_config;
   SmallObjectStripeManager manager;
@@ -1411,6 +1847,7 @@ int run() {
   checks.check(pools.init(&registration, allocate_chunk, release_chunk),
                "fake registered BufferPools initialized");
   checks.check(pools.valid(), "fake registered BufferPools valid");
+  test_update_wait_deadlines(checks);
   test_batch_capacity_retry(checks, pools);
 
   for (const auto requested :

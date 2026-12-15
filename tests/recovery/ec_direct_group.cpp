@@ -247,6 +247,11 @@ void add_four_4072(EcDirectGroupBuilder &builder,
                  "direct probe only sees the partial group before sealing");
     checks.check(address != starfish::allocator::remote::InvalidRemoteAddr,
                  "direct group returns a valid remote data address");
+    checks.check(builder.holds_unposted(objects[0].data()) &&
+                     builder.holds_unposted(objects[i].data()) &&
+                     !builder.holds_unposted(nullptr) &&
+                     !builder.holds_unposted(&address),
+                 "only open or sealed unposted direct sources depend on drain");
   }
 }
 
@@ -283,6 +288,9 @@ void test_four_object_group(SmallObjectStripeManager &manager, Checks &checks) {
   builder.commit_pending();
   checks.equal(builder.pending_count(), size_t{0},
                "direct group leaves the builder after post handoff");
+  for (const auto &object : objects)
+    checks.check(!builder.holds_unposted(object.data()),
+                 "handed-off direct source cannot receive owner progress");
   finish_group(bank, manager, token, checks,
                "six terminal completions are required before reuse");
 }

@@ -83,8 +83,8 @@ inline void ConcurrentArrayCache::wait_ec_write_source(FarObjectEntry &entry) {
   auto *block = static_cast<::starfish::allocator::BlockHead *>(address) - 1;
   if (!::starfish::allocator::ec_write_source_borrowed(block)) return;
   ec_direct_write_waits_.fetch_add(1, std::memory_order_relaxed);
-  const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  ec_update_runtime::SourceWaiters::Wait wait(ec_update_workers_ ? &ec_source_waiters_ : nullptr,
+                                               address);
   size_t passes = 0;
   while (::starfish::allocator::ec_write_source_borrowed(block)) {
     auto state = entry.load_state(std::memory_order_acquire);
@@ -104,8 +104,10 @@ inline void ConcurrentArrayCache::wait_ec_write_source(FarObjectEntry &entry) {
       // A logical producer can migrate before posting a partial group.
       // Its original entry client hint then need not name the sender CQ.
       (void)ec_batch_poll_all_cqs_once();
-      if (std::chrono::steady_clock::now() >= deadline)
-        ERROR("ec_direct: mutable source wait exceeded 30s");
+      if (wait.expired(std::chrono::steady_clock::now(), [&] {
+            return ::starfish::allocator::ec_write_source_borrowed(block);
+          }))
+        ERROR("ec_direct: mutable source made no progress for 30s");
       // A producer can still own an unsealed group. In a shared fibre
       // pool it must be allowed to run; never spin all workers forever.
       uthread::yield();
@@ -143,6 +145,7 @@ inline bool ConcurrentArrayCache::stage_ec_direct_object(
   size_t progress_passes = 0;
   std::chrono::steady_clock::time_point deadline;
   auto progress = [&] {
+    settle_ec_before_wait(buffers);
     (void)post_ec_direct_pending(buffers, client_idx, qp_idx);
     {
       profile::evict_breakdown::Scope polling(
@@ -206,6 +209,9 @@ inline bool ConcurrentArrayCache::stage_ec_direct_object(
     return true;
   }
   if (++buffers.ec_objects_since_post >= EvictBatchSize) {
+    // Normal threshold posts can hit SQ pressure without calling progress().
+    // Settle before acquiring tokens or building any endpoint WR chain.
+    if (builder.pending_count()) settle_ec_before_wait(buffers);
     (void)post_ec_direct_pending(buffers, client_idx, qp_idx);
     buffers.ec_objects_since_post = 0;
   }
@@ -335,6 +341,8 @@ inline void ConcurrentArrayCache::flush_ec_direct_groups(
   auto &builder = *buffers.direct_builder;
   const size_t qp = rdma::get_client(client_idx)->get_qp_idx();
   while (builder.group_open() || builder.pending_count()) {
+    // A scan-region boundary also posts directly, not via progress().
+    settle_ec_before_wait(buffers);
     const auto status = builder.flush();
     if (status != ec_batch::EcBatchStatus::kOk &&
         status != ec_batch::EcBatchStatus::kPendingQueueFull)

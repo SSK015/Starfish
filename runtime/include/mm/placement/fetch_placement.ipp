@@ -65,7 +65,8 @@ inline void ConcurrentArrayCache::record_region_fetch_actual(
 }
 
 inline ::starfish::allocator::RegionPlacement
-ConcurrentArrayCache::region_fetch_placement(const FarObjectEntry &entry) {
+ConcurrentArrayCache::region_fetch_placement(const FarObjectEntry &entry,
+                                             DemandRefetch::Hint hint) {
   const bool count_placement = region_fetch_diagnostics_enabled() &&
                                region_resident_placement_enabled() &&
                                profile::is_working();
@@ -78,6 +79,16 @@ ConcurrentArrayCache::region_fetch_placement(const FarObjectEntry &entry) {
       }
     }
   } placement_cycle_guard{count_placement, count_placement ? get_cycles() : 0};
+  if (hint != DemandRefetch::Hint::Ignore) {
+    // This is only a preference. The allocator's existing region-budget
+    // CAS remains authoritative if several callers see the last free unit.
+    auto &heap = ::starfish::allocator::global_heap;
+    if (DemandRefetch::admit(hint, heap.get_resident_reserved_regions(),
+                             heap.get_resident_region_budget(),
+                             first_demand_regions_))
+      return record_region_fetch_request(
+          ::starfish::allocator::RegionPlacement::Resident);
+  }
   if (region_hotness_placement_enabled()) {
     if (!region_fetch_hotness_placement_enabled() ||
         !resident_region_fetch_plan_ready.load(std::memory_order_acquire)) {
@@ -124,33 +135,62 @@ inline ConcurrentArrayCache::RemoteFetchPlacement
 ConcurrentArrayCache::prepare_remote_fetch_placement(FarObjectEntry &entry,
                                                      size_t size,
                                                      DereferenceScope &scope,
-                                                     bool allow_backup) {
+                                                     bool allow_backup,
+                                                     bool demand) {
   using ::starfish::allocator::RegionPlacement;
 
+  const auto hint = entry.remote_demand_hint(
+      demand && demand_refetch_headroom_regions_ != 0);
   RemoteFetchPlacement placement{
-      .requested_placement = region_fetch_placement(entry),
+      .requested_placement = region_fetch_placement(entry, hint),
       .allocation_group_id = 0,
       .backup_policy_admitted = false,
       .backup_reserved = false,
+      .hint = hint,
   };
   placement.backup_policy_admitted =
       allow_backup && profiled_backup_should_admit(entry, size);
   const bool requested_placement_allows_backup =
       !region_resident_placement_enabled() ||
       placement.requested_placement != RegionPlacement::Resident;
+  // Never wait for speculative fallback credit. Try before allocating,
+  // while holding neither an entry claim nor an unpublished local block.
+  const bool needs_fallback_credit =
+      all_nonresident_backup_mode && hint != DemandRefetch::Hint::Ignore;
   if (segmented_backup_enabled() && placement.backup_policy_admitted &&
-      requested_placement_allows_backup) {
-    placement.backup_reserved =
-        reserve_segmented_remote_backup(size, scope, entry);
-    if (!profiled_backup_enabled()) {
-      ASSERT(placement.backup_reserved);
-    }
+      (requested_placement_allows_backup || needs_fallback_credit)) {
+    placement.backup_reserved = DemandRefetch::reserve_fetch_credit(
+        needs_fallback_credit && !requested_placement_allows_backup,
+        placement.resident_only,
+        [&] { return try_reserve_remote_backup(size, true); },
+        [&] { return reserve_segmented_remote_backup(size, scope, entry); });
+    if (!profiled_backup_enabled())
+      ASSERT(placement.backup_reserved || placement.resident_only);
   }
   if (placement.requested_placement == RegionPlacement::Resident &&
       region_group_binding_enabled()) {
     placement.allocation_group_id = entry.resident_group_id();
   }
   return placement;
+}
+
+inline bool ConcurrentArrayCache::rollback_unfunded_fetch(
+    ::starfish::allocator::PendingLocalAllocation &allocation,
+    FarObjectEntry &entry, DereferenceScope &scope) {
+  if (!allocation.cancel_unless_resident(
+          [&](void *ptr) { deallocate_local(ptr, entry); }))
+    return false;
+  // No credit was acquired. There is no entry lock, visible local
+  // address, RDMA request or pending publication to carry into a wait.
+  // Return the current owner's private supply before it can migrate.
+  ::starfish::allocator::release_current_thread_heap_regions();
+  signal::enable_signal();
+  const bool suspended = profile::suspend_work();
+  scope.begin_eviction();
+  on_demand_invoke_eviction(kAnyAllocBin);
+  scope.end_eviction();
+  profile::resume_work(suspended);
+  return true;  // Re-read state and placement, including a racing fetch.
 }
 
 inline ::starfish::allocator::RegionPlacement
@@ -163,6 +203,7 @@ ConcurrentArrayCache::finalize_remote_fetch_placement(
   auto *local_block = static_cast<BlockHead *>(local_ptr) - 1;
   auto *actual_region = ::starfish::allocator::block_to_region(local_block);
   const RegionPlacement actual_placement = actual_region->load_placement();
+  ASSERT(!placement.resident_only || actual_placement == RegionPlacement::Resident);
   if (region_resident_placement_enabled()) {
     if (actual_placement == RegionPlacement::Resident &&
         placement.backup_reserved) {

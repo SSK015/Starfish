@@ -211,7 +211,8 @@ class ConcurrentArrayCache {
       ::starfish::allocator::RegionPlacement requested_placement =
           ::starfish::allocator::RegionPlacement::Unclassified,
       uint32_t requested_group_id = 0,
-      uint32_t requested_behavior_group_id = 0) {
+      uint32_t requested_behavior_group_id = 0,
+      bool optional_resident_fetch = false) {
     scope_diag::Guard sd_alloc_guard(fibre_self(), scope_diag::ALLOC);
     if (alloc_scope_checkpoint_enabled()) {
       update_scope(scope);
@@ -227,6 +228,20 @@ class ConcurrentArrayCache {
             requested_behavior_group_id,
             ::starfish::allocator::six_group::enabled() ||
                 ::starfish::simple_region_budget::six_enabled());
+    // A refetch may take currently available Resident space but must
+    // never wait for it. Retry immediately as Streaming, including any
+    // later allocation retries. Finalize against the actual Region below.
+    if (block == nullptr && optional_resident_fetch &&
+        requested_placement == ::starfish::allocator::RegionPlacement::Resident) {
+      requested_placement = ::starfish::allocator::RegionPlacement::Streaming;
+      requested_behavior_group_id =
+          local_behavior_group(get_entry_of(obj), requested_placement);
+      block = ::starfish::allocator::thread_local_allocate(
+          size, obj, &scope, requested_placement, requested_group_id,
+          requested_behavior_group_id,
+          ::starfish::allocator::six_group::enabled() ||
+              ::starfish::simple_region_budget::six_enabled());
+    }
     if (block == nullptr) [[unlikely]] {
       // can not allocate, evict
 #ifdef ASSERT_ALL_LOCAL
@@ -257,6 +272,23 @@ class ConcurrentArrayCache {
             requested_behavior_group_id,
             ::starfish::allocator::six_group::enabled() ||
                 ::starfish::simple_region_budget::six_enabled());
+        // All covered Streaming regions can be partially filled and
+        // private to paused owners. After a real failed refill and sweep,
+        // do not strand a requester behind the demand reservation. Let it
+        // use the existing Resident allocator with its usual hard cap.
+        // A later fetch or allocation sees the actual placement.
+        if (!block && first_demand_regions_ &&
+            requested_placement ==
+                ::starfish::allocator::RegionPlacement::Streaming) {
+          constexpr auto resident =
+              ::starfish::allocator::RegionPlacement::Resident;
+          block = ::starfish::allocator::thread_local_allocate(
+              size, obj, nullptr, resident, requested_group_id,
+              ::starfish::simple_region_heat::class_for_placement(
+                  true, static_cast<uint8_t>(requested_behavior_group_id % 3)),
+              ::starfish::allocator::six_group::enabled() ||
+                  ::starfish::simple_region_budget::six_enabled());
+        }
         retry_count++;
         log_cache_progress(
             block == nullptr ? "alloc_retry_fail" : "alloc_retry_succ",
@@ -428,6 +460,8 @@ class ConcurrentArrayCache {
   bool ranked_backup_mode{false};
   bool backup_covers_transient_window{false};
   bool logical_object_profile_enabled_flag{false};
+  size_t demand_refetch_headroom_regions_{0};
+  size_t first_demand_regions_{0};
   size_t logical_object_profile_sample_shift{0};
   size_t backup_profile_window_events{4096};
   size_t backup_profile_min_score_pct{50};
@@ -623,7 +657,8 @@ class ConcurrentArrayCache {
                       ::starfish::allocator::block_to_region(data - 1)) : 0;
   }
   bool stage_temporary_replica(void *local_addr, size_t size,
-                               FarObjectEntry *entry, uint32_t group);
+                               FarObjectEntry *entry, uint32_t group,
+                               size_t update_owner);
   void read_temporary_replica(far_obj_t obj, size_t client_idx, void *local_addr,
                               uint64_t alias);
   bool temporary_replica_io(bool write, uint64_t address, void *buffer,
@@ -669,9 +704,10 @@ class ConcurrentArrayCache {
   }
 
   bool alloc_bin_ready(size_t alloc_bin) {
-    return alloc_bin >= kAnyAllocBin ||
-           ::starfish::allocator::global_heap.can_allocate_region_now(
-               alloc_bin);
+    auto &heap = ::starfish::allocator::global_heap;
+    return alloc_bin >= kAnyAllocBin || heap.can_allocate_region_now(alloc_bin) ||
+           (first_demand_regions_ && heap.can_allocate_region_directly_now(
+               alloc_bin, ::starfish::allocator::RegionPlacement::Resident));
   }
 
   bool mutator_waiters_need_progress() {
@@ -731,17 +767,23 @@ class ConcurrentArrayCache {
       ::starfish::allocator::RegionPlacement actual_placement, size_t size,
       ::starfish::allocator::RegionHead *actual_region);
   ::starfish::allocator::RegionPlacement region_fetch_placement(
-      const FarObjectEntry &entry);
+      const FarObjectEntry &entry, DemandRefetch::Hint hint);
   struct RemoteFetchPlacement {
     ::starfish::allocator::RegionPlacement requested_placement;
     uint32_t allocation_group_id;
     bool backup_policy_admitted;
     bool backup_reserved;
+    DemandRefetch::Hint hint;
+    bool resident_only = false;
   };
   RemoteFetchPlacement prepare_remote_fetch_placement(FarObjectEntry &entry,
                                                       size_t size,
                                                       DereferenceScope &scope,
-                                                      bool allow_backup);
+                                                      bool allow_backup,
+                                                      bool demand);
+  bool rollback_unfunded_fetch(
+      ::starfish::allocator::PendingLocalAllocation &allocation,
+      FarObjectEntry &entry, DereferenceScope &scope);
   ::starfish::allocator::RegionPlacement finalize_remote_fetch_placement(
       FarObjectEntry &entry, size_t size, void *local_ptr,
       RemoteFetchPlacement &placement);
@@ -3943,34 +3985,7 @@ class ConcurrentArrayCache {
       ibv_send_wr wrs[EvictBatchSize];
       size_t count = 0;
     };
-    // Optional worker-private FIFO for large split objects.  Each record
-    // already owns an encoded snapshot and a staging lease; the sender
-    // consumes it only after acquiring its completion token.  Capacity is
-    // the largest supported FARLIB_EC_SPLIT_WRITE_BATCH setting.
-    struct EcSplitPendingBuilder {
-      static constexpr size_t kCapacity = 32;
-      using Record = ec_batch::EcGroupSendRecord;
-      std::array<Record, kCapacity> records{};
-      size_t head = 0;
-      size_t count = 0;
-
-      size_t pending_count() const { return count; }
-      const Record *peek_private_pending() const {
-        return count == 0 ? nullptr : &records[head];
-      }
-      bool push(const Record &record) {
-        if (count >= kCapacity) return false;
-        records[(head + count) % kCapacity] = record;
-        ++count;
-        return true;
-      }
-      bool commit_pending(uint64_t sequence) {
-        if (count == 0 || records[head].sequence != sequence) return false;
-        head = (head + 1) % kCapacity;
-        --count;
-        return true;
-      }
-    };
+    using EcSplitPendingBuilder = ec_batch::EcSplitPendingBuilder;
     struct EcSplitGroupBatch {
       static constexpr size_t kCapacity = 8;
       std::array<SmallObjectStripeManager::SlotGroupHandle, kCapacity> groups{};
@@ -4116,7 +4131,7 @@ class ConcurrentArrayCache {
         total += direct_builder->pending_count();
         total += direct_builder->group_open() ? 1 : 0;
         if (ec_cache && ec_cache->ec_update_workers_)
-          total += ec_cache->ec_update_workers_[direct_owner].count;
+          total += ec_cache->ec_update_workers_[direct_owner].queue.pending();
         if (ec_cache && ec_cache->ec_rmw_workers_ &&
             direct_owner < ec_cache->ec_persistent_owner_count_)
           total += ec_cache->ec_rmw_workers_[direct_owner].pending_count();
@@ -5123,11 +5138,63 @@ class ConcurrentArrayCache {
                 << ec_geometry::kData * stripes.shard_table().shard_size()
                 << " policy=dead_slot_first_bounded_full_stripe" << std::endl;
     }
-    const uint64_t max_transient_local_bytes =
+    uint64_t max_transient_local_bytes =
         local_buf_size - resident_local_budget_bytes;
     backup_covers_transient_window =
         segmented_backup_mode && !dynamic_backup_budget() &&
         current_backup_budget_bytes() >= max_transient_local_bytes;
+    // Leave room for demand refetches only within an already fully
+    // covered Streaming window. Preserve both the hard R cap and any
+    // explicit planner or fetch policy.
+    if (backup_covers_transient_window && config.is_ec_batch_mode() &&
+        config.enable_region_resident_placement &&
+        config.enable_region_hotness_placement &&
+        !config.region_placement_bind_groups &&
+        !config.enable_resident_profile_planner &&
+        !config.enable_region_fetch_hotness_placement &&
+        config.region_fetch_placement_policy == "hotness" &&
+        config.region_fetch_resident_headroom_pct == 0) {
+      constexpr size_t region = ::starfish::allocator::RegionSize;
+      const uint64_t budget = current_backup_budget_bytes();
+      const size_t hard = resident_local_budget_bytes / region;
+      const size_t covered = DemandRefetch::headroom(
+          local_buf_size, resident_local_budget_bytes, budget, region);
+      const size_t steady_streaming = local_buf_size - hard * region;
+      const size_t initial_streaming = steady_streaming + covered * region;
+      if (covered && initial_streaming <= budget) {
+        size_t spare = covered;
+        const size_t release = local_buf_size *
+            std::min<size_t>(99, config.evacuate_release_watermark_pct) / 100;
+        // A known working set larger than this heap will require eviction.
+        // If the allocator can isolate the two bands, prefer observed
+        // demand over allocation order for the initial Resident population.
+        // Leave the last portion to objects that were really refetched.
+        if (explicit_workload_memory_bytes > local_buf_size &&
+            ::starfish::simple_region_heat::local_resident_enabled() &&
+            config.exclusive_cache && ranked_backup_mode &&
+            initial_streaming > release) {
+          spare = DemandRefetch::repeat_reserve(covered, steady_streaming,
+                                                 release, region);
+          first_demand_regions_ = hard - spare;
+        }
+        max_transient_local_bytes = steady_streaming + spare * region;
+        // The fresh Streaming cap protects the entire first-demand
+        // floor. Fill part of the floor at allocation time when a fully
+        // deferred start would displace more than one backup window.
+        const size_t deferred = first_demand_regions_
+            ? DemandRefetch::deferred_first(hard, covered, budget, region)
+            : 0;
+        demand_refetch_headroom_regions_ = spare + deferred;
+        std::cout << "demand_refetch initial_resident_regions="
+                  << hard - spare - deferred
+                  << " first_demand_regions=" << deferred
+                  << " first_demand_limit_regions=" << first_demand_regions_
+                  << " headroom_regions=" << spare
+                  << " hard_resident_regions=" << hard
+                  << " initial_streaming_bytes=" << max_transient_local_bytes
+                  << " backup_budget_bytes=" << budget << std::endl;
+      }
+    }
     if (ranked_backup_mode && !backup_covers_transient_window) {
       ranked_backup_candidates =
           std::make_unique<RankedBackupCandidateRegistry>();
@@ -5214,7 +5281,11 @@ class ConcurrentArrayCache {
       resident_profile_active.store(!resident_profile_manual_trigger_flag,
                                     std::memory_order_release);
     }
-    ::starfish::allocator::global_heap.register_heap(local_buf, local_buf_size);
+    ::starfish::allocator::global_heap.register_heap(
+        local_buf, local_buf_size, demand_refetch_headroom_regions_ != 0);
+    if (first_demand_regions_)
+      ::starfish::allocator::global_heap.reserve_demand_regions(
+          first_demand_regions_);
     if (::starfish::simple_dirty_observer::enabled()) {
       // The two-byte trace handle has one owner. Do not combine this
       // observer with the legacy fixed-six object's registry/tracer.
@@ -5407,7 +5478,7 @@ class ConcurrentArrayCache {
       uint64_t data_saved = 0, parity_saved = 0;
       for (size_t owner = 0; owner < ec_persistent_owner_count_; ++owner) {
         const auto &worker = ec_update_workers_[owner];
-        ASSERT(worker.count == 0);
+        ASSERT(!worker.queue.pending() && !worker.driving && !worker.scanning);
         commits += worker.committed;
         aborts += worker.aborted;
         bytes += worker.payload_bytes;
@@ -5522,7 +5593,10 @@ class ConcurrentArrayCache {
                   << " split=" << d.split.load() << " scan=" << d.scan.load()
                   << " update_attempts=" << d.update_attempts.load()
                   << " update_admissions=" << d.updates.load()
-                  << " budget_fallbacks=" << d.budget_fallbacks.load() << std::endl;
+                  << " budget_fallbacks="
+                  << d.work.fallbacks() + d.non_work.fallbacks() << std::endl;
+        d.work.print("work");
+        d.non_work.print("non_work includes=load_and_drain");
         protection_profiles_.print_stats(std::cout);
         if (::starfish::get_config().temporary_replication_enabled())
           remote_allocator.temporary_replicas().print_stats(std::cout);
@@ -5925,33 +5999,20 @@ class ConcurrentArrayCache {
         ::starfish::allocator::RegionPlacement::Unclassified;
     if (region_resident_placement_enabled()) {
       if (region_hotness_placement_enabled()) {
-        // Cold start fills R in allocation order while leaving an
-        // optional one-time headroom for later metadata-guided
-        // fetches. During measured work, new groups default to S;
-        // physical Region exchange remains the planner's migration
-        // mechanism for already-local data.
-        if (!profile::is_working()) {
-          const size_t hard_budget =
-              ::starfish::allocator::global_heap.get_resident_region_budget();
-          const size_t headroom =
-              region_fetch_hotness_placement_enabled()
-                  ? hard_budget *
-                        std::min<size_t>(
-                            100, ::starfish::get_config()
-                                     .region_fetch_resident_headroom_pct) /
-                        100
-                  : 0;
-          const size_t initial_budget =
-              hard_budget > headroom ? hard_budget - headroom : 0;
-          requested_placement =
-              ::starfish::allocator::global_heap
-                          .get_resident_reserved_regions() < initial_budget
-                  ? ::starfish::allocator::RegionPlacement::Resident
-                  : ::starfish::allocator::RegionPlacement::Streaming;
-        } else {
-          requested_placement =
-              ::starfish::allocator::RegionPlacement::Streaming;
-        }
+        // Work writes can share the first-demand floor. Placement remains
+        // subject to the allocator's hard Resident budget.
+        auto &heap = ::starfish::allocator::global_heap;
+        const size_t hard = heap.get_resident_region_budget();
+        const size_t headroom = region_fetch_hotness_placement_enabled()
+            ? hard * std::min<size_t>(100, ::starfish::get_config()
+                                              .region_fetch_resident_headroom_pct) /
+                  100
+            : demand_refetch_headroom_regions_;
+        requested_placement = DemandRefetch::prefer_fresh(
+            profile::is_working(), dirty, heap.get_resident_reserved_regions(),
+            first_demand_regions_, hard, headroom)
+            ? ::starfish::allocator::RegionPlacement::Resident
+            : ::starfish::allocator::RegionPlacement::Streaming;
       } else if (resident_group_id == 0) {
         requested_placement = ::starfish::allocator::RegionPlacement::Resident;
       } else {
@@ -6195,6 +6256,12 @@ class ConcurrentArrayCache {
                                    uint64_t preferred_addr =
                                        FarObjectEntry::RemoteAddrInvalid48);
   void flush_ec_incremental_objects(EvictBufferSet &, size_t client_idx);
+  void settle_ec_before_wait(
+      EvictBufferSet &,
+      std::chrono::steady_clock::time_point *split_deadline = nullptr);
+  void drive_ec_updates(EvictBufferSet &, size_t client_idx,
+                        size_t poll_budget = std::numeric_limits<size_t>::max(),
+                        bool before_wait = false);
   bool handle_ec_incremental_complete(const ibv_wc &);
   bool stage_ec_rmw_object(EvictBufferSet &, void *, size_t, FarObjectEntry *,
                            uint32_t);
@@ -6224,7 +6291,48 @@ class ConcurrentArrayCache {
   bool ec_batch_staging_ready();
   struct PolicyCounts {
     profile::ShardedDiagnosticCounter fine{}, regular{}, coarse{}, split{}, scan{};
-    profile::ShardedDiagnosticCounter update_attempts{}, updates{}, budget_fallbacks{};
+    profile::ShardedDiagnosticCounter update_attempts{}, updates{};
+    struct FineStage {
+      // Entry zero is a blocked probe that did not need Fine. Entry one
+      // retains the existing frequent-lifecycle budget_fallbacks definition.
+      profile::ShardedDiagnosticCounter debt[2], busy[2], retry_debt[2];
+      profile::ShardedDiagnosticCounter recovered[2], early_steps{};
+
+      void note(design2::FineEcProbe grant, bool frequent) {
+        using State = design2::FineEcProbe::State;
+        if (grant.state == State::Busy) {
+          busy[frequent].fetch_add(1, std::memory_order_relaxed);
+        } else if (grant.retries == 0) {
+          debt[frequent].fetch_add(1, std::memory_order_relaxed);
+        } else {
+          (grant.available() ? recovered[frequent] : retry_debt[frequent])
+              .fetch_add(1, std::memory_order_relaxed);
+          early_steps.fetch_add(grant.retries, std::memory_order_relaxed);
+        }
+      }
+
+      uint64_t fallbacks() const {
+        return busy[1].load() + debt[1].load() + retry_debt[1].load();
+      }
+
+      void print(const char *stage) const {
+        const auto exhausted = busy[0].load() + busy[1].load();
+        const auto charged = retry_debt[0].load() + retry_debt[1].load();
+        const auto released = recovered[0].load() + recovered[1].load();
+        std::cout << "design2_fine_admission stage=" << stage
+                  << " initial_busy=" << exhausted + charged + released
+                  << " initial_debt=" << debt[0].load() + debt[1].load()
+                  << " retry_granted=" << released
+                  << " retry_granted_frequent=" << recovered[1].load()
+                  << " retry_debt=" << charged
+                  << " retry_exhausted=" << exhausted
+                  << " retry_steps=" << early_steps.load() +
+                         exhausted * design2::FineEcProbe::kMaxRetries
+                  << " busy_fallbacks=" << busy[1].load()
+                  << " debt_fallbacks=" << debt[1].load() + retry_debt[1].load()
+                  << " stage_fallbacks=" << fallbacks() << std::endl;
+      }
+    } work, non_work;
   } policy_counts_;
   design2::behavior_group::ProtectionProfiles protection_profiles_;
   design2::FineEcBudget fine_ec_budget_{::starfish::get_config().max_thread_cnt};
@@ -6479,6 +6587,7 @@ class ConcurrentArrayCache {
   profile::ShardedDiagnosticCounter ec_copy_data_bytes_{};
   profile::ShardedDiagnosticCounter ec_direct_groups_{};
   profile::ShardedDiagnosticCounter ec_direct_write_waits_{};
+  ec_update_runtime::SourceWaiters ec_source_waiters_;
   // Work-gated, never reset while producers run; one update per endpoint
   // batch. Retain an independent accepted-payload ledger for audit closure.
   profile::ShardedDiagnosticCounter ec_direct_work_write_posts_{};

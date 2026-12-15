@@ -719,6 +719,10 @@ template <class Builder, class Pool>
 inline size_t ConcurrentArrayCache::post_ec_pending_impl(
     EvictBufferSet &buffers, Builder &builder, Pool &pool, size_t client_idx,
     size_t qp_idx, bool split_batch_observe) {
+  // All size-class, copy and batched-split submissions converge here.
+  // On SQ pressure a partially accepted list owns ec_writes until its
+  // suffix is handled. Drain before taking a record or constructing WRs.
+  if (builder.pending_count()) settle_ec_before_wait(buffers);
   profile::evict_breakdown::Scope prepare_scope(
       buffers.breakdown, profile::evict_breakdown::Stage::SendPrepare);
   if (!ec_batch::EcBatchTokenTable::valid_owner(client_idx)) {
@@ -1013,7 +1017,10 @@ ConcurrentArrayCache::choose_eviction_ec(
   using namespace design2::behavior_group;
   profile::evict_breakdown::Scope policy_scope(
       buffers.breakdown, profile::evict_breakdown::Stage::ProtectionPolicy);
-  const bool fine_cpu_available = fine_ec_budget_.allows_fine();
+  // Select the budget context before reading regional predicates. A later
+  // change to the grant would also require recomputing the replica context.
+  const auto grant = fine_ec_budget_.probe();
+  const bool fine_cpu_available = grant.available();
   const bool slack = config.temporary_replication_enabled() &&
       remote_allocator.temporary_replicas().budget_slack();
   const auto key = reinterpret_cast<uintptr_t>(
@@ -1025,8 +1032,11 @@ ConcurrentArrayCache::choose_eviction_ec(
       fine_cpu_available, replica_wanted);
   if (size == 0 || size > ec_split::kMaxObjectBytes) replica_wanted = false;
   predicates.large_object = ec_batch_uses_split(size);
-  if (predicates.frequent_lifecycle && !fine_cpu_available)
-    policy_counts_.budget_fallbacks.fetch_add(1, std::memory_order_relaxed);
+  if (!fine_cpu_available || grant.retries != 0) [[unlikely]] {
+    auto &stage = profile::is_working() ? policy_counts_.work
+                                        : policy_counts_.non_work;
+    stage.note(grant, predicates.frequent_lifecycle);
+  }
   // The direct builder owns one source per data shard. Both packed routes
   // need a gather into a shard, even if a run happens to be contiguous.
   if (region_walk && buffers.direct_builder && !predicates.large_object &&
@@ -1079,7 +1089,8 @@ inline bool ConcurrentArrayCache::stage_ec_batch_object(
   auto stage_replica = [&] {
     profile::evict_breakdown::Scope replica_scope(
         buffers.breakdown, profile::evict_breakdown::Stage::ReplicaWrite);
-    return stage_temporary_replica(local_addr, size, entry, behavior_group);
+    return stage_temporary_replica(local_addr, size, entry, behavior_group,
+                                   buffers.direct_owner);
   };
   if (attempt_replication && stage_replica()) {
     if (direct_split_write)
@@ -1344,6 +1355,7 @@ inline bool ConcurrentArrayCache::stage_ec_size_class_object(
   const size_t qp_idx = client->get_qp_idx();
   std::chrono::steady_clock::time_point deadline{};
   auto progress = [&] {
+    settle_ec_before_wait(buffers);
     if (deadline == std::chrono::steady_clock::time_point{})
       deadline = std::chrono::steady_clock::now() +
                  std::chrono::milliseconds(kEcBatchStageRetryTimeoutMs);
@@ -1440,9 +1452,10 @@ inline bool ConcurrentArrayCache::stage_ec_split_object(
   }
   const size_t qp_idx = client->get_qp_idx();
   const size_t split_batch_limit = ec_split_write_batch_limit();
-  const auto deadline = std::chrono::steady_clock::now() +
-                        std::chrono::milliseconds(kEcBatchStageRetryTimeoutMs);
+  auto deadline = std::chrono::steady_clock::now() +
+                  std::chrono::milliseconds(kEcBatchStageRetryTimeoutMs);
   auto progress = [&] {
+    settle_ec_before_wait(buffers, &deadline);
     if (split_batch_limit != 0)
       (void)post_ec_batch_pending(buffers, client_idx, qp_idx);
     {
@@ -1463,6 +1476,8 @@ inline bool ConcurrentArrayCache::stage_ec_split_object(
     while (buffers.ec_split_builder->pending_count() >= split_batch_limit) {
       // The normal threshold hit is a direct submit.  Yield/global poll
       // is reserved for a provider/token backpressure retry.
+      // The nested post helper would otherwise settle without this clock.
+      settle_ec_before_wait(buffers, &deadline);
       (void)post_ec_batch_pending(buffers, client_idx, qp_idx);
       if (buffers.ec_split_builder->pending_count() < split_batch_limit) break;
       progress();
@@ -1602,6 +1617,9 @@ inline bool ConcurrentArrayCache::stage_ec_split_object(
   // split group, not a contiguous single-node copy of this large object.
   entry->set_remote_addr(group.segments[0].addr);
   if (split_batch_limit == 0) {
+    // A successful token reservation can still block in the per-segment
+    // post loop. Do not call back into the owner from inside that loop.
+    settle_ec_before_wait(buffers, &deadline);
     while (!post_ec_batch_group(record, client_idx, qp_idx)) progress();
   } else {
     ASSERT(buffers.ec_split_builder != nullptr);

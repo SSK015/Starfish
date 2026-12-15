@@ -93,7 +93,8 @@ inline GlobalHeap::GlobalHeap()
       resident_region_budget(0),
       region_placement_enabled(false) {}
 
-inline void GlobalHeap::register_heap(void *buffer, size_t size) {
+inline void GlobalHeap::register_heap(void *buffer, size_t size,
+                                      bool demand_window) {
   ASSERT(heap == nullptr);
   if (simple_region_budget::enabled() ||
       simple_region_heat::local_resident_enabled()) {
@@ -173,9 +174,11 @@ inline void GlobalHeap::register_heap(void *buffer, size_t size) {
   size_t release_pct = starfish::get_config().evacuate_release_watermark_pct;
   if (release_pct > 99) release_pct = 99;
   if (release_pct < 1) release_pct = 1;
-  // Watermark percentages are defined over the entire local heap. R/S
-  // placement changes which regions can be evicted, not the meaning of the
-  // configured global memory-pressure thresholds.
+  // Keep the configured whole-heap watermarks intact for diagnostics and
+  // all existing policies. Demand refetch uses the same percentages for
+  // pressure on the space the background workers can actually replenish.
+  pressure_pct_ = {low_pct, high_pct, release_pct};
+  use_demand_window_ = demand_window && region_placement_enabled;
   memory_low_water_mark = (int64_t)((heap_size * low_pct) / 100);
   memory_high_water_mark = (int64_t)((heap_size * high_pct) / 100);
   memory_release_water_mark = (int64_t)((heap_size * release_pct) / 100);
@@ -361,9 +364,58 @@ inline void GlobalHeap::set_on_memory_low(std::function<void(void)> fn) {
   on_memory_low = std::move(fn);
 }
 
+// Called at setup, after register_heap and before the first allocation.
+// No actual bytes are allocated here. Keep physical free/used/committed
+// counters unchanged, including when the application stops before filling R.
+inline void GlobalHeap::reserve_demand_regions(size_t floor) {
+  ASSERT(region_placement_enabled && floor <= resident_region_budget);
+  ASSERT(unallocated_offset.load(std::memory_order_relaxed) == 0);
+  ASSERT(floor < heap_size / RegionSize);
+  demand_region_floor_ = floor;
+  streaming_region_limit_ = heap_size / RegionSize - floor;
+}
+
+inline bool GlobalHeap::streaming_supply_open() const {
+  return !demand_regions_enabled() ||
+         streaming_reserved_regions.load(std::memory_order_acquire) <
+             streaming_region_limit_;
+}
+
+inline bool GlobalHeap::try_claim_streaming_region() {
+  size_t n = streaming_reserved_regions.load(std::memory_order_relaxed);
+  while (n < streaming_region_limit_) {
+    if (streaming_reserved_regions.compare_exchange_weak(
+            n, n + 1, std::memory_order_acq_rel, std::memory_order_relaxed))
+      return true;
+  }
+  return false;
+}
+
+inline int64_t GlobalHeap::allocatable_free_bytes() const {
+  const auto physical = free_size.load(std::memory_order_relaxed);
+  if (!demand_regions_enabled()) return physical;
+  const size_t used = resident_reserved_regions.load(std::memory_order_relaxed);
+  if (used >= demand_region_floor_) return physical;
+  const auto held = (demand_region_floor_ - used) * RegionSize;
+  return std::max<int64_t>(0, physical - static_cast<int64_t>(held));
+}
+
+inline EvacuationWindow GlobalHeap::evacuation_window() const {
+  const int64_t available = allocatable_free_bytes();
+  const size_t protected_regions =
+      use_demand_window_ ? std::max(get_resident_reserved_regions(),
+                                    demand_region_floor_) : 0;
+  if (protected_regions == 0)
+    return {available, memory_low_water_mark, memory_high_water_mark,
+            memory_release_water_mark};
+
+  return EvacuationWindow::streaming(
+      available, resident_counted_free_size.load(std::memory_order_relaxed),
+      heap_size / RegionSize, protected_regions, RegionSize, pressure_pct_);
+}
+
 inline bool GlobalHeap::need_evacuate(bool evacuator_waiting) {
-  bool low = free_size.load(std::memory_order_relaxed) < memory_low_water_mark;
-  return low || evacuator_waiting;
+  return evacuation_window().need_evacuate(evacuator_waiting);
 }
 
 inline uint64_t GlobalHeap::allocate_placement_epoch() {
@@ -660,6 +712,12 @@ inline RegionHead *GlobalHeap::allocate_region_impl(
     active_fallback_direction = -1;
   }
 
+  // All usable alternatives have been tried. Reserve before either
+  // fresh source: racing a free-list pop and a bump must consume only
+  // one final Streaming credit. The normal empty-region path refunds it.
+  const bool streaming_claim =
+      demand_regions_enabled() && actual_placement == RegionPlacement::Streaming;
+  if (streaming_claim && !try_claim_streaming_region()) return nullptr;
   region = static_cast<RegionHead *>(free_region_list.pop());
   if (region != nullptr) {
 #ifdef STARFISH_ALLOC_DEBUG
@@ -694,7 +752,7 @@ inline RegionHead *GlobalHeap::allocate_region_impl(
           actual_placement == RegionPlacement::Resident);
     if (!list_only_six::enabled())
       region->ensure_six_group(requested_behavior_group_id);
-    if (!reserved_new_resident_region) {
+    if (!reserved_new_resident_region && !streaming_claim) {
       account_region_claim(actual_placement);
     }
     if (active_fallback_direction >= 0) {
@@ -733,7 +791,7 @@ retry_alloc:
           actual_placement == RegionPlacement::Resident);
     if (!list_only_six::enabled())
       region->ensure_six_group(requested_behavior_group_id);
-    if (!reserved_new_resident_region) {
+    if (!reserved_new_resident_region && !streaming_claim) {
       account_region_claim(actual_placement);
     }
     if (active_fallback_direction >= 0) {
@@ -745,6 +803,9 @@ retry_alloc:
         unallocated_offset.load(std::memory_order::relaxed), heap_size);
     return region;
   }
+  if (streaming_claim) account_region_release(RegionPlacement::Streaming);
+  if (demand_regions_enabled() && actual_placement == RegionPlacement::Streaming)
+    return nullptr;
   if (simple_region_budget::six_enabled() &&
       simple_region_heat::local_routing_enabled()) {
     const uint8_t requested_class =
@@ -3021,19 +3082,23 @@ inline size_t GlobalHeap::evict(Fn &&fn, uint32_t timestamp,
 }
 
 inline bool GlobalHeap::memory_low() {
-  return free_size.load(std::memory_order_relaxed) < memory_low_water_mark;
+  return evacuation_window().need_evacuate(false);
 }
 inline bool GlobalHeap::evacuator_continue() {
-  return free_size.load(std::memory_order_relaxed) >= memory_high_water_mark;
+  return evacuation_window().high_ready();
 }
 inline bool GlobalHeap::evacuator_should_start() {
-  return free_size.load(std::memory_order_relaxed) <= memory_low_water_mark;
+  return evacuation_window().should_start();
 }
 inline bool GlobalHeap::mutator_release_ready() {
-  return free_size.load(std::memory_order_relaxed) >= memory_release_water_mark;
+  return evacuation_window().release_ready();
 }
 inline bool GlobalHeap::can_allocate_region_now(size_t bin) const {
   assert(bin < RegionBinCount);
+  // Unused demand capacity is not regular Streaming supply. The cache
+  // may still request Resident explicitly after a failed pressure retry.
+  if (demand_regions_enabled())
+    return can_allocate_region_directly_now(bin, RegionPlacement::Streaming);
   for (size_t placement = 0; placement < RegionPlacementCount; ++placement) {
     if (usable_region_list[placement][bin].nonempty()) return true;
   }
@@ -3056,6 +3121,9 @@ inline bool GlobalHeap::can_allocate_region_directly_now(
           resident_region_budget) {
     return false;
   }
+  if (requested_placement != RegionPlacement::Resident &&
+      !streaming_supply_open())
+    return false;
   if (free_region_list.nonempty()) {
     return true;
   }

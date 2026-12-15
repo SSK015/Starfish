@@ -121,7 +121,8 @@ inline bool ConcurrentArrayCache::wants_temporary_replica(
 }
 
 inline bool ConcurrentArrayCache::stage_temporary_replica(
-    void *local_addr, size_t size, FarObjectEntry *entry, uint32_t group) {
+    void *local_addr, size_t size, FarObjectEntry *entry, uint32_t group,
+    size_t update_owner) {
   using namespace design2::temporary_replica;
   const auto &config = ::starfish::get_config();
   auto &directory = remote_allocator.temporary_replicas();
@@ -152,6 +153,11 @@ inline bool ConcurrentArrayCache::stage_temporary_replica(
     return false;
   }
 
+  // The synchronous replica I/O below can yield and wait on a single
+  // endpoint. Quota rejection above is nonblocking. Never hold the slot
+  // pool lock or an accepted replica WR while draining this owner's 2PC.
+  if (ec_update_workers_ && update_owner < ec_persistent_owner_count_)
+    settle_ec_before_wait(ec_persistent_buffers_[update_owner]);
   CopyList copies{};
   size_t count = 0;
   const size_t endpoints = static_cast<size_t>(config.server_count);

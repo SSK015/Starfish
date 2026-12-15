@@ -22,6 +22,7 @@
 #include "lib/debug.hpp"
 #include "profiling/stats.hpp"
 #include "mm/allocator/bounded_return_queue.hpp"
+#include "mm/allocator/evacuation_window.hpp"
 #include "profiling/runtime_metadata.hpp"
 
 // Debug (compile-time opt-in; zero cost when disabled)
@@ -940,6 +941,9 @@ class GlobalHeap {
   int64_t memory_low_water_mark;
   int64_t memory_high_water_mark;
   int64_t memory_release_water_mark;
+  EvacuationWindow::Percentages pressure_pct_{};
+  bool use_demand_window_ = false;
+  EvacuationWindow evacuation_window() const;
   void *heap;
   std::atomic_bool is_dead;
   std::atomic_int64_t free_size;
@@ -960,6 +964,14 @@ class GlobalHeap {
       placement_fallback_capacity_bytes[RegionFallbackDirectionCount]
                                        [RegionBinCount]{};
   size_t resident_region_budget;
+  // Before demand fills Resident, Streaming may only claim regions whose
+  // entire payload would fit the backup window. This is a limit on fresh
+  // ownership, never a reservation of handles or an object reclassification.
+  size_t demand_region_floor_ = 0;
+  size_t streaming_region_limit_ = 0;
+  bool try_claim_streaming_region();
+  bool streaming_supply_open() const;
+  int64_t allocatable_free_bytes() const;
   bool region_placement_enabled;
 
   uint64_t allocate_placement_epoch();
@@ -975,7 +987,7 @@ class GlobalHeap {
  public:
   GlobalHeap();
 
-  void register_heap(void *buffer, size_t size);
+  void register_heap(void *buffer, size_t size, bool demand_window = false);
   size_t reclassify_simple_heat();
 
   void destroy();
@@ -1029,6 +1041,8 @@ class GlobalHeap {
 
   bool region_placement_is_enabled() const;
   size_t get_resident_region_budget() const;
+  void reserve_demand_regions(size_t floor);
+  bool demand_regions_enabled() const { return demand_region_floor_ != 0; }
   size_t get_resident_reserved_regions() const;
   size_t get_streaming_reserved_regions() const;
   void get_region_placement_group_snapshots(
@@ -1198,6 +1212,18 @@ class PendingLocalAllocation {
     ASSERT(previous != 0);
   }
   void *get() const { return static_cast<void *>(block_ + 1); }
+
+  // No entry was published. Retire the block while the marker still
+  // sees its publication pin, then release that pin before any wait.
+  template <class Retire>
+  bool cancel_unless_resident(Retire retire) {
+    if (block_to_region(block_)->load_placement() == RegionPlacement::Resident)
+      return false;
+    PendingLocalAllocation canceled(std::move(*this));
+    block_ = nullptr;
+    retire(canceled.get());
+    return true;
+  }
 };
 
 BlockHead *thread_local_allocate(

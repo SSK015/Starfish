@@ -642,4 +642,42 @@ using EcGroupBuilder =
 using EcGroupSendRecord = typename EcGroupBuilderT<
     ::starfish::cache::SmallObjectStripeManager>::SealedGroup;
 
+// Worker-private FIFO of encoded split writes, consumed as each completion
+// token is acquired. Only direct entries retain a borrowed data source.
+// Capacity matches the largest supported FARLIB_EC_SPLIT_WRITE_BATCH.
+struct EcSplitPendingBuilder {
+  static constexpr size_t kCapacity = 32;
+  using Record = EcGroupSendRecord;
+  std::array<Record, kCapacity> records{};
+  size_t head = 0;
+  size_t count = 0;
+
+  size_t pending_count() const { return count; }
+  const Record *peek_private_pending() const {
+    return count == 0 ? nullptr : &records[head];
+  }
+  bool holds_unposted(const void *source) const {
+    if (!source) return false;
+    for (size_t i = 0; i < count; ++i) {
+      const auto &r = records[(head + i) % kCapacity];
+      if (r.source_mode == EcGroupSourceMode::kSplitDirect &&
+          r.objects[0] == source)
+        return true;
+    }
+    return false;
+  }
+  bool push(const Record &record) {
+    if (count >= kCapacity) return false;
+    records[(head + count) % kCapacity] = record;
+    ++count;
+    return true;
+  }
+  bool commit_pending(uint64_t sequence) {
+    if (count == 0 || records[head].sequence != sequence) return false;
+    head = (head + 1) % kCapacity;
+    --count;
+    return true;
+  }
+};
+
 }  // namespace starfish::cache::ec_batch

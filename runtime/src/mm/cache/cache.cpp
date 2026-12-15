@@ -986,6 +986,8 @@ class ThreadHeap {
       std::array<RegionPlacement, 2> order{requested, requested};
       size_t count = 1;
       if (global_heap.region_placement_is_enabled() &&
+          (requested == RegionPlacement::Resident ||
+           !global_heap.demand_regions_enabled()) &&
           !global_heap.can_allocate_region_directly_now(bin, requested)) {
         order[count++] = requested == RegionPlacement::Resident
                              ? RegionPlacement::Streaming
