@@ -40,3 +40,6 @@ set_tests_properties(design2_temporary_replica PROPERTIES TIMEOUT 30)
 # Real memory servers and an external fail-stop controller are required.
 add_executable(test_design2_rdma test_design2_rdma.cpp)
 target_link_libraries(test_design2_rdma PRIVATE ${COMMON_LIBS})
+
+add_executable(test_mixed_object_rdma test_mixed_object_rdma.cpp)
+target_link_libraries(test_mixed_object_rdma PRIVATE ${COMMON_LIBS})

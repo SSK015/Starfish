@@ -31,6 +31,9 @@ set(RECOVERY_CPU_TESTS
     entry_frequency_oom
     recovery_stats_wordcount
     recomputable_entry
+    far_object_length
+    ec_entry_publication
+    region_owner_reclaim
     recompute_recipe
     evict_retry_lock)
 

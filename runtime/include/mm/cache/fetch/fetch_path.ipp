@@ -4,11 +4,16 @@
 
 namespace starfish::cache {
 
-template <bool IncreaseRefCount>
+template <bool Demand>
 inline bool ConcurrentArrayCache::post_fetch(far_obj_t obj,
                                              DereferenceScope &scope,
                                              bool sync_batch_eligible) {
   auto &entry = get_entry_of(obj);
+  auto record_access = [&] {
+    PostedRead<Demand>::accepted([&] {
+      record_non_fast_path_access(entry, profile::ReferenceKind::Read);
+    });
+  };
 retry:
   auto old_state = entry.load_state();
   if (old_state.invalid) [[unlikely]] {
@@ -17,20 +22,16 @@ retry:
     profile::count_excl_move_lock_spin_cycles(get_cycles() - spin_start);
     goto retry;
   }
-  auto new_state = old_state;
-  if (IncreaseRefCount) {
-    new_state.inc_ref_cnt();
-  }
-  new_state.inc_hotness();
+  auto new_state = PostedRead<Demand>::prepare(old_state);
   switch (new_state.state) {
     case LOCAL:
     case PINNED:
       if (!entry.cas_state_weak(old_state, new_state)) goto retry;
-      record_non_fast_path_access(entry, profile::ReferenceKind::Read);
+      record_access();
       return true;
     case FETCHING:
       if (!entry.cas_state_weak(old_state, new_state)) goto retry;
-      record_non_fast_path_access(entry, profile::ReferenceKind::Read);
+      record_access();
       return false;
     case MARKED:
     case EVICTING:
@@ -42,7 +43,7 @@ retry:
       }
       new_state.state = LOCAL;
       if (!entry.cas_state_weak(old_state, new_state)) goto retry;
-      record_non_fast_path_access(entry, profile::ReferenceKind::Read);
+      record_access();
       return true;
     case REMOTE: {
       auto placement =
@@ -97,7 +98,7 @@ retry:
         scope_diag::posted(diag_fibre);
       }
       signal::enable_signal();
-      record_non_fast_path_access(entry, profile::ReferenceKind::Read);
+      record_access();
       return false;
     }
     case BUSY:
@@ -188,7 +189,7 @@ retry:
     if (invalidate_retained_backup_for_write(entry, obj.size)) {
       if (::starfish::behavior_group_runtime::enabled()) {
         protection_profiles_.note_invalidation(
-            current_behavior_group(entry), reinterpret_cast<uintptr_t>(&entry), entry.load_state().size, profile_region_for_entry(entry));
+            current_behavior_group(entry), reinterpret_cast<uintptr_t>(&entry), entry.size_bytes(), profile_region_for_entry(entry));
       }
       old_state = entry.load_state(std::memory_order::relaxed);
       // The helper released the move lock before returning. A Resident

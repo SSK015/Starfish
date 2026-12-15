@@ -53,8 +53,7 @@ struct UniqueFarPtrBase {
     }
   }
   far_obj_t obj() const {
-    return {.size = get_impl()->size(),
-            .obj_id = reinterpret_cast<uint64_t>(&entry)};
+    return far_obj_t::for_entry(&entry, get_impl()->size());
   }
 
   bool is_null() const { return entry.load_state().state == FREE; }
@@ -168,7 +167,7 @@ struct UniqueFarPtr<T[]> : public UniqueFarPtrBase<T[], UniqueFarPtr<T[]>> {
   using Base::entry;
 
  public:
-  size_t size() const { return entry.load_state().size; }
+  size_t size() const { return entry.size_bytes(); }
   size_t element_count() const { return size() / sizeof(T); }
 
   template <bool Mut = false>
@@ -182,7 +181,7 @@ struct UniqueFarPtr<void> : public UniqueFarPtrBase<void, UniqueFarPtr<void>> {
   using Base::entry;
 
  public:
-  size_t size() const { return entry.load_state().size; }
+  size_t size() const { return entry.size_bytes(); }
 
   template <bool Mut = false>
   LiteAccessor<void, Mut> allocate_lite(size_t nbytes, DereferenceScope &scope);

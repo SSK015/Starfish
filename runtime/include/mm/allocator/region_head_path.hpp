@@ -318,18 +318,31 @@ inline bool RegionHead::is_empty() const {
   return active_list == nullptr && marked_list == nullptr;
 }
 
+// FREE is an observation about an entry, not permission to overwrite
+// its physical block. A move publishes a new owner before retiring the
+// old entry. Completion can also set REMOTE before clearing the token.
+// Only the final release of the block token permits physical reclamation.
+inline std::atomic<uint64_t> live_owner_reclaim_deferrals{0};
+
+inline bool block_ready_for_reuse(const BlockHead *block,
+                                  bool observed_free = false) {
+  if (!block->obj_meta_data.load(std::memory_order_acquire).is_null()) {
+    if (observed_free)
+      live_owner_reclaim_deferrals.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
+  return block->pending_rdma_reads.load(std::memory_order_acquire) == 0 &&
+         !block_has_completion_owner(block);
+}
+
 inline bool RegionHead::has_deallocated_blocks() const {
   for (BlockHead *block = active_list; block != nullptr; block = block->next) {
-    if (block->obj_meta_data.load(std::memory_order_acquire).is_null() &&
-        block->pending_rdma_reads.load(std::memory_order_acquire) == 0 &&
-        !block_has_completion_owner(block)) {
+    if (block_ready_for_reuse(block)) {
       return true;
     }
   }
   for (BlockHead *block = marked_list; block != nullptr; block = block->next) {
-    if (block->obj_meta_data.load(std::memory_order_acquire).is_null() &&
-        block->pending_rdma_reads.load(std::memory_order_acquire) == 0 &&
-        !block_has_completion_owner(block)) {
+    if (block_ready_for_reuse(block)) {
       return true;
     }
   }
@@ -347,9 +360,7 @@ inline size_t RegionHead::reclaim_deallocated_blocks(bool force) {
   BlockHead *new_free_list = free_list;
   for (BlockHead *block = active_list; block != nullptr;) {
     BlockHead *next = block->next;
-    if (block->obj_meta_data.load(std::memory_order_acquire).is_null() &&
-        block->pending_rdma_reads.load(std::memory_order_acquire) == 0 &&
-        !block_has_completion_owner(block)) {
+    if (block_ready_for_reuse(block)) {
       block->next = new_free_list;
       new_free_list = block;
       ASSERT(used_count != 0);
@@ -365,9 +376,7 @@ inline size_t RegionHead::reclaim_deallocated_blocks(bool force) {
   BlockHead *new_marked_list = nullptr;
   for (BlockHead *block = marked_list; block != nullptr;) {
     BlockHead *next = block->next;
-    if (block->obj_meta_data.load(std::memory_order_acquire).is_null() &&
-        block->pending_rdma_reads.load(std::memory_order_acquire) == 0 &&
-        !block_has_completion_owner(block)) {
+    if (block_ready_for_reuse(block)) {
       block->next = new_free_list;
       new_free_list = block;
       ASSERT(used_count != 0);
@@ -397,12 +406,8 @@ inline void RegionHead::mark(Fn &&fn) {
   for (BlockHead *block = active_list; block;) {
     BlockHead *next_block = block->next;
     const auto result = fn(block);
-    // A block with a posted READ cannot be returned to free_list even if
-    // its cache entry has otherwise become FREE.  Keep it active until
-    // the completion path drops the final read pin.
-    if (result == cache::FREE &&
-        (block->pending_rdma_reads.load(std::memory_order_acquire) != 0 ||
-         block_has_completion_owner(block))) {
+    // Preserve the current owner or the final pending I/O pin.
+    if (result == cache::FREE && !block_ready_for_reuse(block, true)) {
       block->next = new_active_list;
       new_active_list = block;
       block = next_block;
@@ -444,11 +449,8 @@ inline void RegionHead::evict(Fn &&fn) {
   for (BlockHead *block = marked_list; block;) {
     BlockHead *next_block = block->next;
     const auto result = fn(block);
-    // See the active-list guard above.  Marked blocks are retained on the
-    // marked list while a late READ completion can still reference them.
-    if (result == cache::FREE &&
-        (block->pending_rdma_reads.load(std::memory_order_acquire) != 0 ||
-         block_has_completion_owner(block))) {
+    // Keep deferred blocks visible to the next eviction pass.
+    if (result == cache::FREE && !block_ready_for_reuse(block, true)) {
       block->next = new_marked_list;
       new_marked_list = block;
       block = next_block;
@@ -462,8 +464,9 @@ inline void RegionHead::evict(Fn &&fn) {
         profile::trace_dealloc(block, bin);
         break;
       case cache::PINNED:
-        std::cout << "pinned object, skip" << std::endl;
-        break;
+        // A pin interrupts eviction but does not remove the block from
+        // this region. The next mark pass must be able to find it.
+        [[fallthrough]];
       case cache::LOCAL:
       case cache::FETCHING:
       case cache::REMOTE:

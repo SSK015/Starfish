@@ -24,6 +24,10 @@ retry:
     state = other->load_state();
     goto retry;
   }
+  if (state.ec_write_pending) [[unlikely]] {
+    state = cache->wait_for_movable_ec_entry(*other);
+    goto retry;
+  }
   if (replica_write_blocks_entry_move(*other, state)) {
     // The posting fibre still owns the source and will publish its backing
     // before releasing the borrow. Leave the entry in place until then.
@@ -40,7 +44,7 @@ retry:
       entry.store_placement_flags(other->load_placement_flags());
       entry.set_logical_owner_id(other->logical_owner_id());
       entry.set_resident_group_id(other->resident_group_id());
-      entry.set_state(state);
+      entry.set_moved_state(state, *other);
       entry.set_local_addr(nullptr);
       entry.set_remote_addr(other->remote_addr());
       entry.copy_frequency_profile_from(*other);
@@ -66,7 +70,7 @@ retry:
       entry.store_placement_flags(other->load_placement_flags());
       entry.set_logical_owner_id(other->logical_owner_id());
       entry.set_resident_group_id(other->resident_group_id());
-      entry.set_state(unpin_state);
+      entry.set_moved_state(unpin_state, *other);
       entry.set_local_addr(local_addr);
       entry.set_remote_addr(other->remote_addr());
       entry.copy_frequency_profile_from(*other);
@@ -74,8 +78,8 @@ retry:
       entry.take_recompute_recipe_from(*other);
       auto block = static_cast<allocator::BlockHead *>(local_addr) - 1;
       far_obj_t obj = block->obj_meta_data.load(std::memory_order::relaxed);
-      obj.obj_id = reinterpret_cast<uint64_t>(this);
-      block->obj_meta_data.store(obj, std::memory_order::relaxed);
+      obj.obj_id = far_obj_t::entry_id(&entry);
+      block->obj_meta_data.store(obj, std::memory_order::release);
       break;
     }
     case BUSY:
@@ -108,6 +112,10 @@ retry:
   if (::starfish::get_config().exclusive_cache && prev_state.invalid) {
     goto retry;
   }
+  if (prev_state.ec_write_pending) [[unlikely]] {
+    cache->wait_for_movable_ec_entry(entry);
+    goto retry;
+  }
   if (replica_write_blocks_entry_move(entry, prev_state)) {
     uthread::yield();
     goto retry;
@@ -125,7 +133,7 @@ retry:
       to.entry.store_placement_flags(entry.load_placement_flags());
       to.entry.set_logical_owner_id(entry.logical_owner_id());
       to.entry.set_resident_group_id(entry.resident_group_id());
-      to.entry.set_state(prev_state);
+      to.entry.set_moved_state(prev_state, entry);
       to.entry.set_local_addr(nullptr);
       to.entry.set_remote_addr(entry.remote_addr());
       to.entry.copy_frequency_profile_from(entry);
@@ -141,7 +149,7 @@ retry:
       to.entry.store_placement_flags(entry.load_placement_flags());
       to.entry.set_logical_owner_id(entry.logical_owner_id());
       to.entry.set_resident_group_id(entry.resident_group_id());
-      to.entry.set_state(prev_state);
+      to.entry.set_moved_state(prev_state, entry);
       to.entry.set_local_addr(local_addr);
       to.entry.set_remote_addr(entry.remote_addr());
       to.entry.copy_frequency_profile_from(entry);
@@ -149,8 +157,8 @@ retry:
       to.entry.take_recompute_recipe_from(entry);
       auto block = static_cast<allocator::BlockHead *>(local_addr) - 1;
       far_obj_t obj = block->obj_meta_data.load(std::memory_order::relaxed);
-      obj.obj_id = reinterpret_cast<uint64_t>(&to);
-      block->obj_meta_data.store(obj, std::memory_order::relaxed);
+      obj.obj_id = far_obj_t::entry_id(&to.entry);
+      block->obj_meta_data.store(obj, std::memory_order::release);
       break;
     }
     case BUSY:

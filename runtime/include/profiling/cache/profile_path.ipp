@@ -306,7 +306,7 @@ inline void ConcurrentArrayCache::record_local_fast_path_reference(
     const auto state = entry.load_state(std::memory_order_relaxed);
     const_cast<ConcurrentArrayCache *>(this)->protection_profiles_.note_demand(
         current_behavior_group(entry), reinterpret_cast<uintptr_t>(&entry),
-        state.size, kind == profile::ReferenceKind::Write, 64,
+        entry.size_bytes(state), kind == profile::ReferenceKind::Write, 64,
         profile_region_for_entry(entry));
   }
   const_cast<ConcurrentArrayCache *>(this)->record_resident_profile_reference(
@@ -327,7 +327,7 @@ inline void ConcurrentArrayCache::record_non_fast_path_reference(
     const auto state = entry.load_state(std::memory_order_relaxed);
     const_cast<ConcurrentArrayCache *>(this)->protection_profiles_.note_demand(
         current_behavior_group(entry), reinterpret_cast<uintptr_t>(&entry),
-        state.size, kind == profile::ReferenceKind::Write, 64,
+        entry.size_bytes(state), kind == profile::ReferenceKind::Write, 64,
         profile_region_for_entry(entry));
   }
   const_cast<ConcurrentArrayCache *>(this)->record_resident_profile_reference(
@@ -342,7 +342,7 @@ inline void ConcurrentArrayCache::record_local_fast_path_access(
     const auto state = entry.load_state(std::memory_order_relaxed);
     const_cast<ConcurrentArrayCache *>(this)->protection_profiles_.note_demand(
         current_behavior_group(entry), reinterpret_cast<uintptr_t>(&entry),
-        state.size, kind == profile::ReferenceKind::Write, 64,
+        entry.size_bytes(state), kind == profile::ReferenceKind::Write, 64,
         profile_region_for_entry(entry));
   }
   const_cast<ConcurrentArrayCache *>(this)->record_resident_profile_reference(
@@ -367,7 +367,7 @@ inline void ConcurrentArrayCache::record_non_fast_path_access(
     const auto state = entry.load_state(std::memory_order_relaxed);
     const_cast<ConcurrentArrayCache *>(this)->protection_profiles_.note_demand(
         current_behavior_group(entry), reinterpret_cast<uintptr_t>(&entry),
-        state.size, kind == profile::ReferenceKind::Write, 64,
+        entry.size_bytes(state), kind == profile::ReferenceKind::Write, 64,
         profile_region_for_entry(entry));
   }
   const_cast<ConcurrentArrayCache *>(this)->record_resident_profile_reference(

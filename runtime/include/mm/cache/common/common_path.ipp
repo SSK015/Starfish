@@ -235,7 +235,7 @@ inline void ConcurrentArrayCache::mark_dirty(far_obj_t obj) {
   if (invalidate_retained_backup_for_write(entry, obj.size)) {
     if (::starfish::behavior_group_runtime::enabled()) {
       protection_profiles_.note_invalidation(
-          current_behavior_group(entry), reinterpret_cast<uintptr_t>(&entry), entry.load_state().size, profile_region_for_entry(entry));
+          current_behavior_group(entry), reinterpret_cast<uintptr_t>(&entry), entry.size_bytes(), profile_region_for_entry(entry));
     }
     return;
   }
@@ -265,10 +265,10 @@ inline void ConcurrentArrayCache::release_cache(FarObjectEntry *entry,
   if (dirty) {
     wait_ec_write_source(*entry);
     if (invalidate_retained_backup_for_write(
-            *entry, entry->load_state(std::memory_order_relaxed).size) &&
+            *entry, entry->size_bytes(std::memory_order_relaxed)) &&
         ::starfish::behavior_group_runtime::enabled()) {
       protection_profiles_.note_invalidation(
-          current_behavior_group(*entry), reinterpret_cast<uintptr_t>(entry), entry->load_state().size, profile_region_for_entry(*entry));
+          current_behavior_group(*entry), reinterpret_cast<uintptr_t>(entry), entry->size_bytes(), profile_region_for_entry(*entry));
     }
   }
   for (;;) {

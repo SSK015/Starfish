@@ -261,9 +261,7 @@ retry:
             remote_state.state = REMOTE;
             update_remote_backup_reservation(*entry, false, obj.size);
             six_commit_evict(*entry, obj.size, false);
-            auto expected = lock_state;
-            ASSERT(entry->cas_state_strong(expected, remote_state));
-
+            // Finish all entry reads before REMOTE allows a vector move.
             record_backup_group_eviction(obj.size, false);
             record_logical_object_eviction(*entry, obj.size, false);
             if (::starfish::behavior_group_runtime::enabled() &&
@@ -272,6 +270,8 @@ retry:
                   behavior_group, reinterpret_cast<uintptr_t>(entry),
                   obj.size, false, profile_region_for_entry(*entry));
             }
+            auto expected = lock_state;
+            ASSERT(entry->cas_state_strong(expected, remote_state));
             release_remote_backup_budget(obj.size);
             block->obj_meta_data.store(far_obj_t::null(),
                                        std::memory_order_relaxed);
@@ -415,9 +415,7 @@ retry:
           ::starfish::allocator::begin_temporary_replica_write(block);
         auto evict_state = lock_state;
         evict_state.invalid = 0;
-        evict_state.dirty = 0;
-        evict_state.state = EVICTING;
-        evict_state.inc_ref_cnt();  // dec on rdma work completed
+        evict_state.begin_writeback(ec_batch_candidate);
         entry->set_client_idx(rdma::thread_info.thread_id);
         if (six_dirty_routing_enabled())
           entry->set_six_pending_evict(old_state.dirty);
@@ -608,9 +606,8 @@ retry:
         if (attempt_replication)
           ::starfish::allocator::begin_temporary_replica_write(block);
         new_state = transition_state;
-        new_state.dirty = 0;
-        new_state.state = EVICTING;
-        new_state.inc_ref_cnt();  // dec on rdma work completed
+        new_state.begin_writeback(inclusive_ft_config.is_ec_batch_mode() &&
+                                  !recomputable);
         entry->set_client_idx(rdma::thread_info.thread_id);
         if (inclusive_ft_config.is_ec_batch_mode() && !recomputable &&
             ::starfish::simple_region_heat::grouping_enabled()) {

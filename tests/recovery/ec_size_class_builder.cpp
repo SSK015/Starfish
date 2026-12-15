@@ -430,6 +430,131 @@ void run_granularity_case(Checks &checks, SmallObjectStripeManager &manager,
                "granularity group releases after completion");
 }
 
+void run_granularity_interleave_case(Checks &checks,
+                                     SmallObjectStripeManager &manager,
+                                     BufferPools &pools,
+                                     bool size_class_first, size_t owner,
+                                     size_t requested) {
+  constexpr uint32_t behavior = 2;
+  const size_t pool_baseline = pools.in_use();
+  const size_t bin = bin_for_size(requested);
+  const size_t stride = ::starfish::allocator::get_bin_size(bin);
+  const size_t max_slot = starfish::cache::ec_batch::kEcSizeClassMaxSlotSize;
+  const size_t packed_bytes = 2 * stride;
+  const size_t packed_slot =
+      ::starfish::allocator::get_bin_size(bin_for_size(packed_bytes));
+  checks.check(stride <= max_slot / 2 && stride > max_slot / 4 &&
+                   packed_slot <= max_slot,
+               "size-class fits two objects where coarse falls back to one");
+
+  std::array<std::vector<uint8_t>, 4> objects;
+  for (size_t i = 0; i < objects.size(); ++i) {
+    objects[i].resize(requested);
+    std::memset(objects[i].data(), static_cast<int>(0x21 + i), requested);
+  }
+  const std::array<size_t, 4> order =
+      size_class_first ? std::array<size_t, 4>{0, 2, 1, 3}
+                       : std::array<size_t, 4>{2, 0, 3, 1};
+  EcSizeClassBuilder builder(&manager, &pools, owner);
+  std::array<uint64_t, 4> addresses{};
+  addresses.fill(::starfish::allocator::remote::InvalidRemoteAddr);
+  for (size_t object : order) {
+    const auto mode = object < 2 ? EcGranularity::SizeClassPacked
+                                 : EcGranularity::CoarsePacked;
+    checks.check(builder.add_object(objects[object].data(), requested,
+                                    &addresses[object], behavior, mode) ==
+                     EcBatchStatus::kOk &&
+                     addresses[object] !=
+                         ::starfish::allocator::remote::InvalidRemoteAddr,
+                 "interleaved semantic keys stage and publish independently");
+  }
+  checks.equal(builder.open_group_count(), size_t{2},
+               "same behavior/bin retain separate granularity groups");
+  checks.equal(builder.staged_count(behavior, bin), objects.size(),
+               "staged count includes both layouts");
+  checks.check(builder.flush() == EcBatchStatus::kOk,
+               "both interleaved groups flush");
+  checks.equal(builder.pending_count(), size_t{2},
+               "interleaving yields two physical records");
+  checks.equal(builder.sealed_count_for_key(behavior, static_cast<uint32_t>(bin)),
+               uint64_t{2}, "records retain their shared behavior/bin key");
+  for (size_t i = 0; i < addresses.size(); ++i)
+    for (size_t j = i + 1; j < addresses.size(); ++j)
+      checks.check(addresses[i] != addresses[j],
+                   "interleaved members have distinct addresses");
+
+  auto zero = [](const uint8_t *data, size_t size) {
+    return std::all_of(data, data + size, [](uint8_t byte) { return byte == 0; });
+  };
+  auto member_ok = [&](const uint8_t *data, size_t offset, size_t object) {
+    return std::memcmp(data + offset, objects[object].data(), requested) == 0 &&
+           zero(data + offset + requested, stride - requested);
+  };
+  size_t records_seen = 0;
+  while (builder.pending_count() != 0 && records_seen < 2) {
+    EcSizeClassBuilder::SealedGroup record{};
+    const bool has_record = builder.peek_pending(&record);
+    checks.check(has_record, "sealed record is readable");
+    if (!has_record) break;
+    const bool packed = record.packed_objects != nullptr;
+    checks.check(record.behavior_group == behavior &&
+                     record.slot_size == (packed ? packed_slot : stride) &&
+                     record.live_mask == (packed ? 1 : 3) &&
+                     record.live_count == (packed ? 1 : 2) &&
+                     (!packed || record.packed_objects->size() == 2),
+                 "record keeps the selected physical layout and live set");
+    bool data_ok = true;
+    for (size_t member = 0; member < 2; ++member) {
+      const size_t object = packed ? member : member + 2;
+      const size_t shard = packed ? 0 : member;
+      const size_t offset = packed ? member * stride : 0;
+      const uint64_t expected = record.group.segments[shard].addr + offset;
+      const bool metadata_ok = packed
+          ? record.packed_objects->at(member).object == objects[object].data() &&
+                record.packed_objects->at(member).size == requested
+          : record.object_sizes[member] == requested;
+      checks.check(metadata_ok && addresses[object] == expected,
+                   "record preserves each member's source and address");
+      data_ok = data_ok && member_ok(
+          static_cast<const uint8_t *>(record.staging.data[shard]), offset,
+          object);
+    }
+    const size_t first_unused = packed ? 1 : 2;
+    for (size_t shard = first_unused; shard < 4; ++shard) {
+      const auto *data = static_cast<const uint8_t *>(record.staging.data[shard]);
+      data_ok = data_ok && zero(data, record.slot_size);
+    }
+    if (packed) {
+      const auto *data = static_cast<const uint8_t *>(record.staging.data[0]);
+      data_ok = data_ok && zero(data + packed_bytes, record.slot_size - packed_bytes);
+    }
+    checks.check(data_ok, "records isolate payloads and zero unused bytes");
+    const auto id = record.group.id;
+    checks.check(cleanup_group(manager, builder, record),
+                 "record commits and releases staging");
+    SmallObjectStripeManager::SlotGroupState state{};
+    uint8_t live_mask = 0xff;
+    checks.check(manager.get_slot_group_state(id, &state, &live_mask) &&
+                     state == SmallObjectStripeManager::kSlotGroupDead &&
+                     live_mask == 0,
+                 "reclaimed group clears its live metadata");
+    ++records_seen;
+    checks.equal(pools.in_use(), pool_baseline + builder.pending_count(),
+                 "each record returns one staging lease");
+  }
+  checks.equal(records_seen, size_t{2}, "both physical records are consumed");
+  checks.equal(builder.pending_count(), size_t{0}, "record ring is empty");
+  EcSizeClassBuilder::SealedGroup empty{};
+  checks.check(!builder.peek_pending(&empty), "consumed record is cleared");
+  if (builder.pending_count() != 0 || builder.open_group_count() != 0) {
+    (void)builder.abandon_unposted([&](const auto &record) {
+      (void)manager.mark_dead_group(record.group.id);
+    });
+  }
+  checks.equal(builder.staging_in_use(), pool_baseline,
+               "interleaved staging leases are reclaimed");
+}
+
 void run_backpressure_case(Checks &checks, SmallObjectStripeManager &manager,
                            BufferPools &pools) {
   std::array<uint8_t, 128> object{};
@@ -591,6 +716,12 @@ int run() {
                        EcGranularity::Fine, false);
   run_granularity_case(checks, manager, pools, 65536, 3, 707,
                        EcGranularity::CoarsePacked, false);
+  // Largest Friendster adjacency (two 8-byte headers + 5214 neighbors)
+  // and a larger bin where the paired shard reaches its exact limit.
+  for (const size_t bytes : {16u + 5214u * 4u, 30u * 1024u}) {
+    run_granularity_interleave_case(checks, manager, pools, true, 708, bytes);
+    run_granularity_interleave_case(checks, manager, pools, false, 709, bytes);
+  }
   run_hole_case(checks, manager, pools);
   run_backpressure_case(checks, manager, pools);
   run_rejection_case(checks, manager, pools);

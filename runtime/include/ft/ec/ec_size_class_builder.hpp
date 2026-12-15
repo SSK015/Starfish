@@ -303,8 +303,12 @@ class EcSizeClassBuilderT {
     if (behavior_group >= kEcSizeClassBehaviorGroupCount || bin >= kBinCount) {
       return 0;
     }
-    const auto *entry = open_group_for(lookup_index(behavior_group, bin));
-    return entry != nullptr ? entry->staged_count : 0;
+    size_t count = 0;
+    for (size_t index = lookup_index(behavior_group, bin);
+         index < kLookupCount; index += kBaseKeyCount) {
+      if (const auto *entry = open_group_for(index)) count += entry->staged_count;
+    }
+    return count;
   }
 
   // Stages one complete object.  The output address is written immediately
@@ -333,16 +337,24 @@ class EcSizeClassBuilderT {
     const bool size_class_packed =
         granularity == Granularity::SizeClassPacked &&
         member_stride <= kEcSizeClassMaxSlotSize / 2;
+    const bool coarse = granularity == Granularity::CoarsePacked;
     const bool coarse_packed =
-        granularity == Granularity::CoarsePacked &&
-        member_stride <= kEcSizeClassMaxSlotSize / 4;
+        coarse && member_stride <= kEcSizeClassMaxSlotSize / 4;
     const bool packed = kSupportsPacking &&
                         (size_class_packed || coarse_packed);
     const bool fine = granularity == Granularity::Fine;
+    // Key by the decision even if a coarse shard cannot hold four
+    // members. For 16 KiB < stride <= 32 KiB the regular path can still
+    // pack two, so sharing an open group would mix incompatible offsets.
+    if (!coarse && !fine && granularity != Granularity::SizeClassPacked)
+      return EcBatchStatus::kInvalidArgument;
     const size_t index = lookup_index(behavior_group, bin) +
-        (coarse_packed ? 2 * kBaseKeyCount
-                       : fine ? kBaseKeyCount : 0);
+        (coarse ? 2 * kBaseKeyCount : fine ? kBaseKeyCount : 0);
     OpenGroup *current = open_group_for(index);
+    if (current && (current->fine != fine ||
+                    static_cast<bool>(current->packed) != packed ||
+                    current->member_stride != member_stride))
+      return EcBatchStatus::kInvalidArgument;
 
     if (current == nullptr) {
       if (open_count_ >= kEcSizeClassOpenGroupLimit) {

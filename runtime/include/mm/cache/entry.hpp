@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <limits>
 
+#include "mm/cache/base/object.hpp"
 #include "mm/placement/entry_frequency.hpp"
 #include "ft/recompute/recompute_recipe.hpp"
 
@@ -30,13 +31,28 @@ struct EntryStateBits {
   uint32_t invalid : 1;
   uint32_t dirty : 1;
   EntryState state : 3;
-  uint32_t hotness : 3;
+  uint32_t hotness : 2;
+  // A writer may still use this entry after a demand fetch rescues
+  // EVICTING as LOCAL. Relocation must wait for its last publication.
+  uint32_t ec_write_pending : 1;
   uint32_t ref_cnt : 8;
-  uint32_t size : 16;
+  uint32_t size_low : 16;  // decode with FarObjectEntry::size_bytes
 
   static constexpr uint32_t HOTNESS_MAX = 3;
   static constexpr uint32_t COLD = 0;
-  static_assert(COLD < HOTNESS_MAX);
+  static_assert(COLD < HOTNESS_MAX && HOTNESS_MAX < (1u << 2));
+
+  void begin_writeback(bool ec) {
+    dirty = 0;
+    state = EVICTING;
+    ec_write_pending = ec;
+    inc_ref_cnt();
+  }
+
+  void finish_writeback() {
+    dec_ref_cnt();
+    ec_write_pending = 0;
+  }
 
   void inc_hotness() { hotness = HOTNESS_MAX; }
 
@@ -71,6 +87,27 @@ struct EntryStateBits {
 };
 
 static_assert(sizeof(EntryStateBits) == sizeof(uint32_t));
+
+// post_fetch() has two callers: a demand read acquires a reference,
+// while a speculative read only initiates transport. Keep the choice
+// local to the operation even if allocation moves the fibre to another CPU.
+template <bool Demand>
+struct PostedRead {
+  static EntryStateBits prepare(EntryStateBits state) {
+    if constexpr (Demand) {
+      state.inc_ref_cnt();
+      state.inc_hotness();
+    }
+    return state;
+  }
+
+  // Only call this after the state transition succeeds. A retried CAS
+  // and a prefetch must not advance the demand sampling sequence.
+  template <class NoteDemand>
+  static void accepted(NoteDemand note) {
+    if constexpr (Demand) note();
+  }
+};
 static_assert(std::atomic<EntryStateBits>::is_always_lock_free);
 
 class FarObjectEntry {
@@ -80,7 +117,9 @@ class FarObjectEntry {
   uint32_t remote_addr_low;
   uint16_t local_addr_high;
   uint16_t remote_addr_high;
-  uint8_t client_idx = 0;
+  // A deallocator can help poll a CQ while its owner publishes a new
+  // client under the move lock. This is a polling hint, not ownership.
+  std::atomic<uint8_t> client_idx{0};
   enum PlacementFlag : uint8_t {
     ResidentLocal = 1u << 0,
     RemoteBackupReserved = 1u << 1,
@@ -98,6 +137,9 @@ class FarObjectEntry {
     RecomputeRecipeBound = 1u << 1,
   };
   std::atomic<uint8_t> routing_flags_{0};
+  // Use the spare byte before logical_owner_id_. The move path
+  // initializes the destination before publishing its state.
+  std::atomic<uint8_t> size_high_{0};
   uint32_t logical_owner_id_{0};
   uint32_t resident_group_id_{0};
   std::atomic<uint8_t> six_pending_evict_{0};
@@ -238,9 +280,13 @@ class FarObjectEntry {
       std::numeric_limits<uint32_t>::max();
 
   // tell poller which client to poll from
-  inline uint8_t get_client_idx() const { return client_idx; }
+  inline uint8_t get_client_idx() const {
+    return client_idx.load(std::memory_order_relaxed);
+  }
 
-  inline void set_client_idx(uint8_t idx) { client_idx = idx; }
+  inline void set_client_idx(uint8_t idx) {
+    client_idx.store(idx, std::memory_order_relaxed);
+  }
 
   inline void *local_addr() const {
     return reinterpret_cast<void *>(((uint64_t)(local_addr_high) << 32) |
@@ -569,6 +615,33 @@ class FarObjectEntry {
     return state.load(order);
   }
 
+  // A successful move CAS must use the fresh snapshot. Checking just the
+  // state or ref count would miss a rescued writer or wait on normal pins.
+  template <class Progress>
+  EntryStateBits wait_for_ec_publication(Progress progress) const {
+    auto bits = load_state(std::memory_order_acquire);
+    while (bits.ec_write_pending) {
+      progress();
+      bits = load_state(std::memory_order_acquire);
+    }
+    return bits;
+  }
+
+  size_t size_bytes(EntryStateBits bits) const {
+    return (static_cast<size_t>(size_high_.load(std::memory_order_relaxed))
+            << 16) | bits.size_low;
+  }
+
+  size_t size_bytes(std::memory_order order = std::memory_order_seq_cst) const {
+    return size_bytes(load_state(order));
+  }
+
+  void set_moved_state(EntryStateBits bits, const FarObjectEntry &source) {
+    size_high_.store(source.size_high_.load(std::memory_order_relaxed),
+                     std::memory_order_relaxed);
+    state.store(bits);
+  }
+
   void set_state(EntryStateBits bits) { state.store(bits); }
 
   bool cas_state_weak(EntryStateBits &expected, EntryStateBits desired) {
@@ -579,20 +652,38 @@ class FarObjectEntry {
     return state.compare_exchange_strong(expected, desired);
   }
 
+  // A failed CAS can observe a move lock or a new writer. Never feed its
+  // replacement snapshot into another FREE transition without revalidation.
+  // Pass the original snapshot by value so only the winner can free storage.
+  bool try_publish_free(EntryStateBits observed) {
+    if (observed.invalid || observed.ref_cnt || observed.ec_write_pending)
+      return false;
+    if (observed.state != LOCAL && observed.state != MARKED &&
+        observed.state != PINNED && observed.state != REMOTE)
+      return false;
+    auto freed = observed;
+    freed.state = FREE;
+    return cas_state_strong(observed, freed);
+  }
+
   bool is_local() const { return state.load().state <= EVICTING; }
 
   template <bool Lite>
   void reset(void *local_ptr, size_t remote_ptr, size_t size,
              bool dirty = false, bool resident_local = false,
              uint32_t logical_owner_id = 0, uint32_t resident_group_id = 0) {
+    if (size > FarObject::kMaxSize) [[unlikely]]
+      throw std::length_error("far object entry size exceeds token capacity");
     release_recompute_recipe();
+    size_high_.store(static_cast<uint8_t>(size >> 16),
+                     std::memory_order_relaxed);
     EntryStateBits reset_state = {
         .invalid = 0,
         .dirty = dirty ? 1u : 0u,
         .state = LOCAL,
         .hotness = 1,
         .ref_cnt = Lite ? 0 : 1,
-        .size = static_cast<uint32_t>(size),
+        .size_low = static_cast<uint16_t>(size),
     };
     placement_flags.store(resident_local ? ResidentLocal : 0,
                           std::memory_order_release);
@@ -618,9 +709,10 @@ class FarObjectEntry {
         .state = FREE,
         .hotness = 0,
         .ref_cnt = 0,
-        .size = 0,
+        .size_low = 0,
     };
     state.store(free_state);
+    size_high_.store(0, std::memory_order_relaxed);
     placement_flags.store(0, std::memory_order_release);
     routing_flags_.store(0, std::memory_order_release);
     logical_owner_id_ = 0;
@@ -679,6 +771,7 @@ class FarObjectEntry {
 // sidecar state, while D2's routing/pending/trace metadata occupies the
 // otherwise unused bytes before the 16B recompute Binding.
 static_assert(sizeof(FarObjectEntry) == 48);
+static_assert(alignof(FarObjectEntry) >= (1u << FarObject::kAlignmentShift));
 
 class DereferenceScope;
 

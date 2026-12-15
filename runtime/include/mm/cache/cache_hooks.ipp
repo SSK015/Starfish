@@ -132,7 +132,7 @@ inline void ConcurrentArrayCache::six_free(FarObjectEntry& entry, size_t size) {
   if (::starfish::behavior_group_runtime::enabled() &&
       !entry.is_recomputable()) {
     protection_profiles_.note_free(current_behavior_group(entry),
-                                    reinterpret_cast<uintptr_t>(&entry), entry.load_state().size, profile_region_for_entry(entry));
+                                    reinterpret_cast<uintptr_t>(&entry), entry.size_bytes(), profile_region_for_entry(entry));
   }
   if (::starfish::simple_dirty_observer::objects_enabled()) {
     ::starfish::simple_dirty_observer::monitor().free_object(

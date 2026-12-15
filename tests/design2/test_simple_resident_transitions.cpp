@@ -37,11 +37,7 @@ ObjectBlock add_object(allocator::RegionHead *region, bool resident,
   object.entry->reset<true>(nullptr, 0x1000 + id, bytes, false, resident);
   object.entry->set_remote_backup_reservation(true);
   assert(object.entry->has_remote());
-  const far_obj_t token{
-      .size = static_cast<std::uint16_t>(bytes),
-      .obj_id = static_cast<obj_id_t>(
-          reinterpret_cast<std::uintptr_t>(object.entry.get())),
-  };
+  const auto token = far_obj_t::for_entry(object.entry.get(), bytes);
   object.block = region->allocate(token);
   assert(object.block != nullptr);
   object.entry->set_local_addr(object.block + 1);

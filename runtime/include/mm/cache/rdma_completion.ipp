@@ -144,9 +144,10 @@ retry:
         current_behavior_group(entry), reinterpret_cast<uintptr_t>(&entry),
         obj.size, profile_region_for_entry(entry));
   }
-  // each RDMA write will increase the reference count
-  // to avoid deallocating the local buffer while RDMA write is not done
-  new_state.dec_ref_cnt();
+  // Clear the relocation barrier in the very same CAS that retires the
+  // write reference. For interrupted writes the move lock covers the rest
+  // of the backup decision until the final address has been published.
+  new_state.finish_writeback();
   switch (new_state.state) {
     case EntryState::EVICTING:
       if (new_state.ref_cnt == 0) {
@@ -231,7 +232,7 @@ retry:
           if (::starfish::behavior_group_runtime::enabled()) {
             protection_profiles_.note_invalidation(
                 current_behavior_group(entry),
-                reinterpret_cast<uintptr_t>(&entry), entry.load_state().size, profile_region_for_entry(entry));
+                reinterpret_cast<uintptr_t>(&entry), entry.size_bytes(), profile_region_for_entry(entry));
           }
           remote_allocator.deallocate(old_remote);
           profile::count_excl_interrupted_evict_free(obj.size);
@@ -404,7 +405,7 @@ retry:
       entry.set_remote_invalid();
       if (::starfish::behavior_group_runtime::enabled()) {
         protection_profiles_.note_invalidation(
-            current_behavior_group(entry), reinterpret_cast<uintptr_t>(&entry), entry.load_state().size, profile_region_for_entry(entry));
+            current_behavior_group(entry), reinterpret_cast<uintptr_t>(&entry), entry.size_bytes(), profile_region_for_entry(entry));
       }
       remote_allocator.deallocate(old_remote);
     }
@@ -597,7 +598,7 @@ retry:
 
     const bool remote_endpoint_dead =
         source_is_recompute ||
-        reuse_ec_recovery_endpoint_is_dead(old_remote, old_state.size);
+        reuse_ec_recovery_endpoint_is_dead(old_remote, entry.size_bytes(old_state));
     bool retain_backup = entry.has_remote_backup_reservation();
     const bool placement_allows_backup =
         local_placement_allows_remote_backup(entry);
@@ -640,7 +641,7 @@ retry:
       entry.set_remote_invalid();
       if (::starfish::behavior_group_runtime::enabled()) {
         protection_profiles_.note_invalidation(
-            current_behavior_group(entry), reinterpret_cast<uintptr_t>(&entry), entry.load_state().size, profile_region_for_entry(entry));
+            current_behavior_group(entry), reinterpret_cast<uintptr_t>(&entry), entry.size_bytes(), profile_region_for_entry(entry));
       }
     }
 
@@ -664,7 +665,7 @@ retry:
       const bool retryable = expected.invalid &&
                              expected.state == EntryState::FETCHING &&
                              expected.dirty == lock_state.dirty &&
-                             expected.size == lock_state.size;
+                             expected.size_low == lock_state.size_low;
       if (!retryable || finalize_retry_count >= 64) {
         std::cerr << "FETCH_FINALIZE_STATE_CONFLICT"
                   << " obj=" << obj.obj_id

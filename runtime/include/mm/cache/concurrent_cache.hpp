@@ -463,7 +463,6 @@ class ConcurrentArrayCache {
   uint8_t resident_region_fetch_low_efficiency_streak{0};
   uint64_t resident_region_fetch_disabled_deficit_bytes{0};
   uint8_t resident_region_fetch_retry_cooldown_windows{0};
-  inline static thread_local bool resident_profile_prefetch_active = false;
   std::thread resident_profile_thread;
   std::mutex resident_profile_mutex;
   std::condition_variable resident_profile_cond;
@@ -1368,9 +1367,7 @@ class ConcurrentArrayCache {
   // pointer about to be returned to the application. Never inspect an
   // entry's moving remote/local address at fetch submission or CQ polling.
   void record_simple_local_access(const void *local_ptr) const {
-    if (!::starfish::simple_region_heat::enabled() ||
-        resident_profile_prefetch_active)
-      return;
+    if (!::starfish::simple_region_heat::enabled()) return;
     auto &heat = ::starfish::simple_region_heat::monitor();
     if (heat.select()) heat.add(reinterpret_cast<uintptr_t>(local_ptr));
   }
@@ -1378,15 +1375,13 @@ class ConcurrentArrayCache {
  private:
   void record_resident_profile_reference(const FarObjectEntry &entry,
                                          profile::ReferenceKind kind) {
-    if (::starfish::simple_dirty_observer::objects_enabled() &&
-        !resident_profile_prefetch_active) {
+    if (::starfish::simple_dirty_observer::objects_enabled()) {
       const auto slot = entry.object_trace_slot();
       if (slot)
         ::starfish::simple_dirty_observer::monitor().access(
             slot, kind == profile::ReferenceKind::Write);
     }
-    if (::starfish::allocator::six_group::enabled() &&
-        !resident_profile_prefetch_active) {
+    if (::starfish::allocator::six_group::enabled()) {
       trace_object_event(entry,
                          kind == profile::ReferenceKind::Write
                              ? ::starfish::object_group_trace::Kind::Write
@@ -1396,8 +1391,7 @@ class ConcurrentArrayCache {
     }
     if (!resident_profile_active.load(std::memory_order_relaxed) ||
         !resident_profile_planner_enabled_flag ||
-        !resident_profile_work_phase_active() ||
-        resident_profile_prefetch_active) {
+        !resident_profile_work_phase_active()) {
       return;
     }
     profile::count_resident_profile_reference_check();
@@ -1407,7 +1401,7 @@ class ConcurrentArrayCache {
         !entry.is_resident_local()) {
       const auto state = entry.load_state(std::memory_order_relaxed);
       try_promote_profiled_resident(const_cast<FarObjectEntry &>(entry),
-                                    state.size);
+                                    entry.size_bytes(state));
     }
     const uint64_t weight = uint64_t{1} << resident_profile_sample_shift;
     const uint64_t mask = weight - 1;
@@ -3893,8 +3887,8 @@ class ConcurrentArrayCache {
   struct EvictBuffer {
     struct EvictRequest {
       void *local_addr;
-      uint64_t remote_addr : 48;
-      uint64_t size : 16;
+      uint64_t remote_addr;
+      uint64_t size;
     };
     EvictRequest requests[EvictBatchSize];
     size_t count = 0;
@@ -4568,7 +4562,7 @@ class ConcurrentArrayCache {
         1, std::memory_order_release);
   }
 
-  template <bool IncreaseRefCount>
+  template <bool Demand>
   bool post_fetch(far_obj_t obj, DereferenceScope &scope,
                   bool sync_batch_eligible = false);
   template <bool Mut>
@@ -4586,8 +4580,7 @@ class ConcurrentArrayCache {
     int invalid_spin = 0;
   retry_load:
     auto old_state = entry.load_state();
-    if (::starfish::get_config().exclusive_cache && old_state.invalid)
-        [[unlikely]] {
+    if (old_state.invalid) [[unlikely]] {
       auto spin_start = get_cycles();
       profile::count_excl_move_lock_spin();
       this->check_cq_idx_with_client_idx(0, entry.get_client_idx());
@@ -4687,7 +4680,6 @@ class ConcurrentArrayCache {
       }
       goto retry_load;
     }
-  retry:
     auto new_state = old_state;
     if constexpr (OldAccessor) {
       new_state.ref_cnt--;
@@ -4739,9 +4731,8 @@ class ConcurrentArrayCache {
           }
           goto retry_load;
         }
-        new_state.state = FREE;
-        if (!entry.cas_state_weak(old_state, new_state)) [[unlikely]] {
-          goto retry;
+        if (!entry.try_publish_free(old_state)) [[unlikely]] {
+          goto retry_load;
         }
         assert(new_state.ref_cnt == 0);
         six_free(entry, size);
@@ -4780,12 +4771,11 @@ class ConcurrentArrayCache {
         break;
       }
       case REMOTE:
+        if (!entry.try_publish_free(old_state)) [[unlikely]] {
+          goto retry_load;
+        }
         ASSERT(!entry.is_resident_local());
         ASSERT(!entry.has_remote_backup_reservation());
-        new_state.state = FREE;
-        if (!entry.cas_state_weak(old_state, new_state)) [[unlikely]] {
-          goto retry;
-        }
         six_free(entry, size);
         // REMOTE teardown also publishes FREE directly; make recipe
         // lifetime independent of the eventual entry destructor.
@@ -5414,6 +5404,10 @@ class ConcurrentArrayCache {
         diagnostics != nullptr && diagnostics[0] == '1' && diagnostics[1] == '\0') {
       ::starfish::allocator::global_heap.print_used_memory();
       print_design1_diagnostics();
+      std::cout << "allocator.live_owner_reclaim_deferrals="
+                << ::starfish::allocator::live_owner_reclaim_deferrals.load(
+                       std::memory_order_relaxed)
+                << std::endl;
       if (::starfish::get_config().is_ec_batch_mode()) {
         const auto &d = policy_counts_;
         std::cout << "design2_dispatch fine=" << d.fine.load()
@@ -5565,6 +5559,16 @@ class ConcurrentArrayCache {
   }
 
   static ConcurrentArrayCache *get_default() { return default_instance.get(); }
+
+  EntryStateBits wait_for_movable_ec_entry(const FarObjectEntry &entry) {
+    // The current producer may still be filling a partial group. Let it
+    // run, and help harvest completions even if the posting fibre migrated.
+    size_t passes = 0;
+    return entry.wait_for_ec_publication([&] {
+      if ((passes++ & 63u) == 0) (void)ec_batch_poll_all_cqs_once();
+      uthread::yield();
+    });
+  }
 
   static void quiesce_default() {
     if (default_instance != nullptr) {
@@ -5796,7 +5800,16 @@ class ConcurrentArrayCache {
   std::pair<far_obj_t, void *> allocate(FarObjectEntry *entry, size_t size,
                                         bool dirty, DereferenceScope &scope,
                                         uint32_t logical_owner_id = 0) {
-    far_obj_t obj = {.size = size, .obj_id = reinterpret_cast<uint64_t>(entry)};
+    // The largest bin spans an entire region and leaves no room for its
+    // RegionHead. Reject an impossible request before selecting a bin.
+    namespace alloc = ::starfish::allocator;
+    constexpr auto largest = alloc::get_bin_size(alloc::RegionBinCount - 2);
+    static_assert(alloc::get_bin_size(alloc::RegionBinCount - 1) ==
+                  alloc::RegionSize);
+    static_assert(largest + sizeof(alloc::RegionHead) <= alloc::RegionSize);
+    if (size > largest - alloc::BlockHeadSize) [[unlikely]]
+      throw std::length_error("object does not fit a local region");
+    const auto obj = far_obj_t::for_entry(entry, size);
     const size_t resident_footprint = local_allocation_footprint(size);
     const uint32_t resident_group_id = register_resident_placement_group(
         logical_owner_id, size, resident_footprint);
@@ -5961,11 +5974,6 @@ class ConcurrentArrayCache {
 
   bool prefetch(far_obj_t obj, DereferenceScope &scope) {
     profile::start_prefetch();
-    struct PrefetchProfileGuard {
-      bool previous = resident_profile_prefetch_active;
-      PrefetchProfileGuard() { resident_profile_prefetch_active = true; }
-      ~PrefetchProfileGuard() { resident_profile_prefetch_active = previous; }
-    } prefetch_profile_guard;
     bool at_local = post_fetch<false>(obj, scope);
     profile::end_prefetch();
     return at_local;

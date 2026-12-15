@@ -455,7 +455,7 @@ ConcurrentArrayCache::post_ec_degraded_read_entry(FarObjectEntry *entry,
   // for both the context owner and RDMA submissions, not that stale argument.
   if (ec_split::direct_read_enabled() &&
       ec_remote_is_split(entry->remote_addr(),
-                         entry->load_state(std::memory_order_relaxed).size)) {
+                         entry->size_bytes(std::memory_order_relaxed))) {
     client_idx = entry->get_client_idx();
   }
   void *local_addr = entry->local_addr();
@@ -508,7 +508,7 @@ ConcurrentArrayCache::post_ec_degraded_read_entry(FarObjectEntry *entry,
     return Result::kInFlight;
   }
   const uint32_t byte_count =
-      static_cast<uint32_t>(entry->load_state(std::memory_order_relaxed).size);
+      static_cast<uint32_t>(entry->size_bytes(std::memory_order_relaxed));
   profile_post_attempt.set_byte_count(byte_count);
   EcRecoveryGroupView view;
   {
@@ -1137,7 +1137,7 @@ inline bool ConcurrentArrayCache::ec_recovery_assist_wait(
   bool recovery_needed = ec_recovery_endpoint_is_dead(endpoint_idx);
   if (!recovery_needed) {
     const uint32_t object_bytes = static_cast<uint32_t>(
-        entry->load_state(std::memory_order_relaxed).size);
+        entry->size_bytes(std::memory_order_relaxed));
     // A split object's public address is data-0, so its anchor endpoint
     // can be healthy even while another fragment endpoint is unavailable.
     // The manager bit is sufficient to identify this path; do not require
@@ -1155,7 +1155,7 @@ inline bool ConcurrentArrayCache::ec_recovery_assist_wait(
     // the next wait round can retry the split request.  Small-object
     // behavior remains the legacy dead-endpoint fallback.
     const uint32_t object_bytes = static_cast<uint32_t>(
-        entry->load_state(std::memory_order_relaxed).size);
+        entry->size_bytes(std::memory_order_relaxed));
     const bool split_object = ec_remote_is_split(remote_addr, object_bytes);
     if (!split_object) return false;
   }
