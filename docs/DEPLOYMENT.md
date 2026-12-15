@@ -132,6 +132,174 @@ Resident budget at zero and region-based placement disabled. Set
 higher-ranked fetch takes budget from an existing lower-ranked backup,
 then verifies both payloads after another eviction.
 
+## Behavior-guided protection and incremental updates
+
+For six active memory servers on independent hosts, configure the client
+with six distinct addresses in `server_addrs`, six entries in `server_ports`,
+and these settings.
+
+```text
+server_count 6
+remote_mapping range
+exclusive_cache 1
+enable_eager_evict 1
+ft_method ec_batch
+behavior_group 1
+enable_region_resident_placement 1
+region_placement_bind_groups 0
+ft_incremental_update 1
+ft_incremental_one_sided 0
+ft_reclaim_dead_ratio_bp 2500
+qp_send_cap 128
+qp_recv_cap 128
+cq_entries 16384
+ft_replica_memory_budget_bytes 1073741824
+ft_replica_bandwidth_budget_bytes_per_sec 2147483648
+ft_replica_message_budget_per_sec 1000000
+ft_replica_failure_domains 0,1,2,3,4,5
+```
+
+Each server needs its own address, device and port, a matching buffer size,
+`ft_incremental_update 1`, and the same QP and CQ settings. The server
+participates in the prepare and commit protocol. A server configured only
+for one-sided traffic cannot acknowledge these requests. Leave
+`FARLIB_EC_BENCHMARK_PHASED` unset and keep behavior routing enabled.
+
+The dead-slot threshold is in basis points. The default 2500 means 25%.
+An eviction may reuse a hole in a durable group when the threshold is met
+or the corresponding size class needs space. Each evacuator estimates
+how many consecutive objects can share a fresh group using their behavior,
+size class and encoding granularity. The estimate resets at a flush and is
+capped at the group capacity. When a fresh group slot is available and its
+wire cost is no higher than the estimated batch of partial updates, the
+writer skips the hole search. If that allocation fails before the writer
+consumes the object, it retries with the original source through the usual
+per-hole cost comparison and two-phase commit. The `ec_update`
+counters `batched_fresh` and
+`pressure_probes` distinguish these two outcomes for dense runs.
+Other live members retain their addresses. Admission stops after an endpoint
+failure. Use `FARLIB_RUNTIME_DIAGNOSTICS=1` to inspect dispatch counters,
+committed updates, profile refinements and replica statistics on exit.
+
+### Temporary replicas
+
+Temporary replication is optional. Omit all replica options to use EC alone.
+Assign a different physical failure-domain ID to every endpoint, including
+each standby, in the same order as `server_addrs`. The IDs describe deployment
+topology. Two addresses on a single machine cannot provide independent
+failure domains.
+
+The memory cap accounts for rounded replica slots. A transient group can
+use temporary copies while at least half the memory and bandwidth budgets
+remain and the message budget can cover the writes. Replica maintenance
+shares the transfer budgets. These are replica-specific budgets. They
+do not limit total NIC traffic. A background worker repairs lost copies
+and converts temporary protection to EC when the group stabilizes or the
+budgets tighten. Conversion requires a healthy endpoint per shard and
+enough space for the replacement group. Existing readers retain the previous
+placement until their leases end.
+
+### External servers
+
+Copy `scripts/reproduce.design2.site.example.json` into a site file and
+replace the documentation-only IPv4 addresses and device names. For the
+default layout, use six physical hosts in the order of `memory.servers`. Each entry accepts its own
+`device` and `ib_port` overrides. The full profile requests 16 GiB per host.
+The command below prints the client plan and the six server configurations
+without launching a process.
+
+```sh
+python3 scripts/reproduce.py --site site.json --profile full --design2 --app mg --dry-run
+```
+
+On each memory host, unset `SERVER_PORT` to preserve the endpoint mapping.
+Start the server built from the same revision with its corresponding
+configuration. Then run the client without `--dry-run`. The operator owns
+the lifetime of the external servers. Use `--runtime-diagnostics` for the
+policy counters. A full Wordcount run uses recipes by default.
+
+The full profile accepts `wordcount`, `mg`, `llama`, `bfs`, `nq`, `kvb`, `kva`
+and `kvs`. NQ uses the same 32 Friendster shards as BFS. It runs 2,000,000
+queries and checks 4,096 answers against the original adjacency lists.
+The KV workloads initialize 50,331,648 records of 512 bytes each and issue
+1,000,000,000 operations at Zipf 0.99. Update shares are 5% for KV-B, 50% for
+KV-A and 95% for KV-S. Reproduction sets `FARLIB_KVS_VERIFY_LATEST=1` in queue
+mode. The driver checks each GET against the latest acknowledged value in a
+host reference, checks every PUT result and validates 4,096 stored values
+after draining the queues. It compares generated, accepted, completed and
+checked counts by operation. The timed run includes the checks and key-based
+locking that orders a table operation with its reference update. Use a
+multiple of three application workers for KV. NQ requires a worker count
+that divides 48 query fibres.
+
+```sh
+python3 scripts/reproduce.py --site site.json --profile full --design2 --app nq --runtime-diagnostics
+python3 scripts/reproduce.py --site site.json --profile full --design2 --app kvb --runtime-diagnostics
+```
+
+### Hardware acceptance test
+
+Build `test_design2_rdma` with tests enabled. Run the client with
+`FARLIB_SEPARATE_BACKGROUND_CLUSTER=1`, separate application and evacuation
+CPUs, and an empty control directory. Use a 16 MiB client cache and at
+least 256 MiB per server for the fixture. Set `ft_background_rebuild 1`.
+For one failure, use seven endpoints and standby index 6. For two failures,
+use eight endpoints, standby index 7 and `ft_background_rebuild_failures 2`.
+Dual mode also reserves the last remaining endpoint before the first failure.
+Expand the domain list to match the deployment.
+
+```sh
+build/tests/design2/test_design2_rdma "$CLIENT_CONFIG" "$CONTROL_DIR" ec
+```
+
+The test creates `request` containing zero-based endpoint indices. The
+external controller must stop only the dedicated test server processes at
+those indices and create `injected` in the same directory. The test checks
+foreground recovery, background progress, redirected reads and the payload
+of every live object. Repeat with `rep` to exercise surviving-copy reads and
+conversion. With two failures and `rep`, the first request lists one
+endpoint. Once a previously exposed alias converts to EC, stop the second
+server named in `request2` and create `injected2`. This exercises recovery of
+that exact converted alias after its data endpoint fails. The `ec` case
+requests both failures together.
+
+To test ordinary EC durability, disable incremental updates on
+both sides and omit replica options. Use a new control directory for each
+attempt. Hardware tests are separate from CPU-only CTest runs.
+
+For an exact closed-loop NQ workload, set `NHOP_QUERY_COUNT=2000000`. This
+also compares 4096 queries with answers computed from the input graph
+outside the timed query phase.
+
+### RS layouts
+
+The default build uses RS(4,2). Choose a separate build directory for each
+layout. Build the server and compute program from the same checkout. For
+example, the following command builds the server and Llama for RS(6,2).
+
+```sh
+bash scripts/build.sh --build-dir build-62 --targets server,run_chat_far -- -DSTARFISH_EC_LAYOUT=6+2
+```
+
+| Build option and site `design2.ec_layout` | Active domains | Copies for temporary protection | Recoverable domain losses |
+| --- | ---: | ---: | ---: |
+| `4+1` | 5 | 2 | 1 |
+| `4+2` | 6 | 3 | 2 |
+| `6+2` | 8 | 3 | 2 |
+
+Set the site layout to a string from the table and supply that many active
+servers. When writing configs by hand, `ft_ec_data_shards` and
+`ft_ec_parity_shards` must match the binary. A connection checks the EC
+layout and whether the server participates in two-phase updates. Rebuild
+both sides before using 2PC with a new release. Alternate layouts support
+the batched writer, 2PC and temporary replicas. The legacy sponge and
+one-sided RMW benchmarks require the default build.
+
+For hardware recovery tests, add one spare for each expected loss and use
+the final endpoint as the configured standby. For example, RS(6,2) needs
+nine servers to test one failure with full repair. These extra servers are
+only needed for rebuilding to full redundancy after a fault.
+
 ## Full paper experiments
 
 This maintained repository contains the runtime and applications, not the

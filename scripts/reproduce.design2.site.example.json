@@ -1,0 +1,101 @@
+{
+  "compute": {
+    "device": null,
+    "ib_port": null,
+    "app_cores": null,
+    "background_cores": null,
+    "mark_cores": null,
+    "allow_cross_numa": false
+  },
+  "memory": {
+    "mode": "external",
+    "device": "mlx5_0",
+    "ib_port": 1,
+    "servers": [
+      {
+        "address": "192.0.2.1",
+        "port": 19400,
+        "failure_domain": 0
+      },
+      {
+        "address": "192.0.2.2",
+        "port": 19400,
+        "failure_domain": 1
+      },
+      {
+        "address": "192.0.2.3",
+        "port": 19400,
+        "failure_domain": 2
+      },
+      {
+        "address": "192.0.2.4",
+        "port": 19400,
+        "failure_domain": 3
+      },
+      {
+        "address": "192.0.2.5",
+        "port": 19400,
+        "failure_domain": 4
+      },
+      {
+        "address": "192.0.2.6",
+        "port": 19400,
+        "failure_domain": 5
+      }
+    ]
+  },
+  "paths": {
+    "build_dir": "build",
+    "data_dir": "data",
+    "output_dir": "runs"
+  },
+  "remote_backup_budget_pct": 10,
+  "profiles": {
+    "full": {
+      "wordcount": {
+        "server_bytes": 17179869184,
+        "local_resident_budget_bytes": 6442450944,
+        "workload_memory_bytes": 26435523706
+      },
+      "mg": {
+        "server_bytes": 17179869184,
+        "local_resident_budget_bytes": 5153960755,
+        "workload_memory_bytes": 25920127631
+      },
+      "llama": {
+        "server_bytes": 17179869184,
+        "local_resident_budget_bytes": 5153960755
+      },
+      "bfs": {
+        "server_bytes": 17179869184,
+        "local_resident_budget_bytes": 5153960755,
+        "workload_memory_bytes": 28894392483
+      },
+      "nq": {
+        "server_bytes": 17179869184,
+        "local_resident_budget_bytes": 5153960755
+      },
+      "kvb": {
+        "server_bytes": 17179869184,
+        "local_resident_budget_bytes": 3865470566
+      },
+      "kva": {
+        "server_bytes": 17179869184,
+        "local_resident_budget_bytes": 3865470566
+      },
+      "kvs": {
+        "server_bytes": 17179869184,
+        "local_resident_budget_bytes": 3865470566
+      }
+    }
+  },
+  "design2": {
+    "algorithm": 1,
+    "update_protocol": "2pc",
+    "ft_replica_memory_budget_bytes": 1073741824,
+    "ft_replica_bandwidth_budget_bytes_per_sec": 2147483648,
+    "ft_replica_message_budget_per_sec": 1000000,
+    "ft_reclaim_dead_ratio_bp": 2500,
+    "ec_layout": "4+2"
+  }
+}
